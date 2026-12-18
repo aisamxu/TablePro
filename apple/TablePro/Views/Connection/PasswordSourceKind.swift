@@ -6,13 +6,14 @@
 import Foundation
 
 enum PasswordSourceKind: String, CaseIterable, Identifiable {
-    case file, env, command, onePassword, vault, awsSecretsManager, vaultDatabaseRole
+    case file, jumpserver, env, command, onePassword, vault, awsSecretsManager, vaultDatabaseRole
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
         case .file: String(localized: "A file")
+        case .jumpserver: String(localized: "A file pro")
         case .env: String(localized: "An environment variable")
         case .command: String(localized: "The output of a command")
         case .onePassword: "1Password"
@@ -23,11 +24,12 @@ enum PasswordSourceKind: String, CaseIterable, Identifiable {
     }
 
     // The source answers for the username as well as the password.
-    var suppliesUsername: Bool { self == .vaultDatabaseRole }
+    var suppliesUsername: Bool { self == .vaultDatabaseRole || self == .jumpserver }
 
     var valueLabel: String {
         switch self {
         case .file: String(localized: "Path")
+        case .jumpserver: String(localized: "File")
         case .env: String(localized: "Variable")
         case .command: String(localized: "Command")
         case .onePassword: String(localized: "Reference")
@@ -40,6 +42,7 @@ enum PasswordSourceKind: String, CaseIterable, Identifiable {
     var fieldLabel: String? {
         switch self {
         case .vault: String(localized: "Field")
+        case .jumpserver: String(localized: "Instance")
         case .awsSecretsManager: String(localized: "JSON Key")
         case .vaultDatabaseRole: String(localized: "Role")
         case .file, .env, .command, .onePassword: nil
@@ -47,12 +50,17 @@ enum PasswordSourceKind: String, CaseIterable, Identifiable {
     }
 
     var fieldPlaceholder: String {
-        self == .vaultDatabaseRole ? "readonly" : "password"
+        switch self {
+        case .vaultDatabaseRole: "readonly"
+        case .jumpserver: "cdb_giki03ym"
+        default: "password"
+        }
     }
 
     var placeholder: String {
         switch self {
         case .file: "~/.secrets/db-password"
+        case .jumpserver: "~/.config/jumpserver-db/connections.json"
         case .env: "DB_PASSWORD"
         case .command: "security find-generic-password -w -s db"
         case .onePassword: "op://vault/item/password"
@@ -73,6 +81,7 @@ enum PasswordSourceKind: String, CaseIterable, Identifiable {
         let trimmedField = field.trimmingCharacters(in: .whitespaces)
         switch self {
         case .file: return .file(path: trimmedValue)
+        case .jumpserver: return .jumpserver(path: trimmedValue, instance: trimmedField)
         case .env: return .env(variable: trimmedValue)
         case .command: return .command(shell: value, reuseSeconds: reuseSeconds)
         case .onePassword: return .onePassword(reference: trimmedValue)
@@ -92,6 +101,7 @@ enum PasswordSourceKind: String, CaseIterable, Identifiable {
     static func decompose(_ source: PasswordSource) -> (kind: PasswordSourceKind, value: String, field: String) {
         switch source {
         case .file(let path): (.file, path, "")
+        case .jumpserver(let path, let instance): (.jumpserver, path, instance)
         case .env(let variable): (.env, variable, "")
         case .command(let shell, _): (.command, shell, "")
         case .onePassword(let reference): (.onePassword, reference, "")

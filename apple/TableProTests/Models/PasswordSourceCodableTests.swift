@@ -14,6 +14,8 @@ struct PasswordSourceCodableTests {
     @Test("Encodes each kind with the documented field names")
     func encodesDocumentedFieldNames() throws {
         #expect(try shape(.file(path: "p")) == ["kind": "file", "path": "p"])
+        #expect(try shape(.jumpserver(path: "p", instance: "cdb_1"))
+            == ["kind": "jumpserver", "path": "p", "instance": "cdb_1"])
         #expect(try shape(.env(variable: "V")) == ["kind": "env", "variable": "V"])
         #expect(try shape(.command(shell: "s")) == ["kind": "command", "shell": "s"])
         #expect(try shape(.onePassword(reference: "op://v/i/f")) == ["kind": "onePassword", "reference": "op://v/i/f"])
@@ -41,6 +43,7 @@ struct PasswordSourceCodableTests {
     func roundTrips() throws {
         let sources: [PasswordSource] = [
             .file(path: "~/db.pw"),
+            .jumpserver(path: "~/.config/jumpserver-db/connections.json", instance: "cdb_giki03ym"),
             .env(variable: "DB_PASS"),
             .command(shell: "op read op://vault/db/password"),
             .onePassword(reference: "op://vault/db/password"),

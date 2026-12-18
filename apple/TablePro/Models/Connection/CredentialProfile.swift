@@ -145,6 +145,7 @@ extension CredentialPasswordMode {
     // A Vault role also supplies the username, so the row and the connection form name it.
     var displayName: String {
         if case .source(.vaultDatabaseRole) = self { return String(localized: "Vault database role") }
+        if case .source(.jumpserver) = self { return String(localized: "A file pro") }
         return kind.displayName
     }
 

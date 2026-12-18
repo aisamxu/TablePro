@@ -68,6 +68,79 @@ struct PasswordSourceResolverTests {
         #expect(password == "loosesecret")
     }
 
+    @Test("Reads the JumpServer user and password for an instance without trimming the password")
+    func jumpserverReadsUserAndPassword() throws {
+        let password = "  pass with spaces and $ymbols  "
+        let url = try makeJumpServerFile("""
+        {"connections":{"cdb_giki03ym":{"user":"app_reader","password":"\(password)","host":"db"}}}
+        """)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let credentials = try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_giki03ym")
+        #expect(credentials.username == "app_reader")
+        #expect(credentials.password == password)
+    }
+
+    @Test("A JumpServer instance picks up a rotated user and password on the next read")
+    func jumpserverReadsCurrentFileContents() throws {
+        let url = try makeJumpServerFile(#"{"connections":{"cdb_1":{"user":"old","password":"old-pass"}}}"#)
+        defer { try? FileManager.default.removeItem(at: url) }
+        _ = try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_1")
+        try #"{"connections":{"cdb_1":{"user":"new","password":"new-pass"}}}"#
+            .write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let credentials = try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_1")
+        #expect(credentials.username == "new")
+        #expect(credentials.password == "new-pass")
+    }
+
+    @Test("A JumpServer file with group or other access is refused")
+    func jumpserverRejectsLoosePermissions() throws {
+        let url = try makeJumpServerFile(#"{"connections":{"cdb_1":{"user":"u","password":"p"}}}"#)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        #expect(throws: PasswordSourceResolver.ResolutionError.self) {
+            try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_1")
+        }
+    }
+
+    @Test("A symbolic link is not accepted as a JumpServer credentials file")
+    func jumpserverRejectsSymlink() throws {
+        let target = try makeJumpServerFile(#"{"connections":{"cdb_1":{"user":"u","password":"p"}}}"#)
+        let link = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tablepro_jumpserver_link_\(UUID().uuidString).json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        defer {
+            try? FileManager.default.removeItem(at: link)
+            try? FileManager.default.removeItem(at: target)
+        }
+        #expect(throws: PasswordSourceResolver.ResolutionError.self) {
+            try PasswordSourceResolver.jumpserverCredentials(path: link.path, instance: "cdb_1")
+        }
+    }
+
+    @Test("A missing JumpServer instance, a missing field and invalid JSON are reported separately")
+    func jumpserverRejectsBadContents() throws {
+        let url = try makeJumpServerFile(#"{"connections":{"cdb_1":{"user":"u","password":""}}}"#)
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(throws: PasswordSourceResolver.ResolutionError.credentialEntryNotFound(
+            path: url.path,
+            instance: "missing"
+        )) {
+            try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "missing")
+        }
+        #expect(throws: PasswordSourceResolver.ResolutionError.credentialFieldsInvalid(
+            path: url.path,
+            instance: "cdb_1"
+        )) {
+            try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_1")
+        }
+        try "not json".write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        #expect(throws: PasswordSourceResolver.ResolutionError.credentialFileInvalid(path: url.path)) {
+            try PasswordSourceResolver.jumpserverCredentials(path: url.path, instance: "cdb_1")
+        }
+    }
+
     @Test("Reads a password from an environment variable")
     func envHappyPath() async throws {
         let name = uniqueEnvName()
@@ -499,6 +572,14 @@ struct PasswordSourceResolverTests {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("tablepro_pwtest_\(UUID().uuidString).pw")
         try contents.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    private func makeJumpServerFile(_ contents: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tablepro_jumpserver_\(UUID().uuidString).json")
+        try contents.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return url
     }
 

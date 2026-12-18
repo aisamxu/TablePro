@@ -154,7 +154,9 @@ extension ConnectionEditorEngine {
         let methods = (split.usernameControllers + split.passwordControllers).filter(isMethodPicker)
         var rows: [EditorRow] = pluginRows(methods, draft, traits) + [.builtIn(.credentialProfile)]
         rows += pluginRows(split.usernameControllers.filter { !isMethodPicker($0) }, draft, traits)
-        if traits.connectionMode == .network, !hidesUsername(draft, traits) {
+        let sourceSuppliesUsername = draft.credentials.passwordSource
+            .map { PasswordSourceKind.decompose($0).kind.suppliesUsername } ?? false
+        if traits.connectionMode == .network, !hidesUsername(draft, traits), !sourceSuppliesUsername {
             rows.append(.builtIn(.username))
         }
         if !hidesPassword(draft, traits) {

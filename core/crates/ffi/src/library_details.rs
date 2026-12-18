@@ -114,6 +114,7 @@ pub struct DeviceSettingsRecord {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum LocalPasswordSourceRecord {
     File { path: String },
+    JumpServer { path: String, instance: String },
     Command { shell: String, reuse_seconds: Option<u32> },
 }
 
@@ -513,6 +514,10 @@ impl From<&DeviceOnly> for DeviceSettingsRecord {
                 LocalPasswordSource::File { path } => LocalPasswordSourceRecord::File {
                     path: path.display().to_string(),
                 },
+                LocalPasswordSource::JumpServer { path, instance } => LocalPasswordSourceRecord::JumpServer {
+                    path: path.display().to_string(),
+                    instance: instance.clone(),
+                },
                 LocalPasswordSource::Command { shell, reuse_seconds } => LocalPasswordSourceRecord::Command {
                     shell: shell.clone(),
                     reuse_seconds: *reuse_seconds,
@@ -638,6 +643,10 @@ impl From<LocalPasswordSourceRecord> for LocalPasswordSource {
             LocalPasswordSourceRecord::File { path } => Self::File {
                 path: PathBuf::from(path),
             },
+            LocalPasswordSourceRecord::JumpServer { path, instance } => Self::JumpServer {
+                path: PathBuf::from(path),
+                instance,
+            },
             LocalPasswordSourceRecord::Command { shell, reuse_seconds } => Self::Command { shell, reuse_seconds },
         }
     }
@@ -670,6 +679,10 @@ impl From<&CredentialProfile> for CredentialProfileRecord {
                     source: match source {
                         LocalPasswordSource::File { path } => LocalPasswordSourceRecord::File {
                             path: path.display().to_string(),
+                        },
+                        LocalPasswordSource::JumpServer { path, instance } => LocalPasswordSourceRecord::JumpServer {
+                            path: path.display().to_string(),
+                            instance: instance.clone(),
                         },
                         LocalPasswordSource::Command { shell, reuse_seconds } => LocalPasswordSourceRecord::Command {
                             shell: shell.clone(),

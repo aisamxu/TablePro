@@ -165,6 +165,10 @@ pub enum LocalPasswordSource {
     File {
         path: PathBuf,
     },
+    JumpServer {
+        path: PathBuf,
+        instance: String,
+    },
     Command {
         shell: String,
         /// How long a password the command gave is used again, in seconds.

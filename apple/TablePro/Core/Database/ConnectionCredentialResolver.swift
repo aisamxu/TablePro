@@ -118,6 +118,10 @@ enum ConnectionCredentialResolver {
         for connection: DatabaseConnection,
         leaseOwner: UUID
     ) async throws -> ResolvedSignIn {
+        if case let .jumpserver(path, instance) = source {
+            let credentials = try PasswordSourceResolver.jumpserverCredentials(path: path, instance: instance)
+            return ResolvedSignIn(username: credentials.username, password: credentials.password)
+        }
         if case .vaultDatabaseRole(let role) = source {
             return try await VaultDatabaseCredentials.shared.signIn(
                 role,
