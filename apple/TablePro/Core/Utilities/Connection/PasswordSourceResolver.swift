@@ -264,7 +264,10 @@ enum PasswordSourceResolver {
         var info = stat()
         let status = expandedPath.withCString { lstat($0, &info) }
         guard status == 0 else {
-            throw errno == ENOENT ? .fileNotFound(path: expandedPath) : .fileUnreadable(path: expandedPath)
+            if errno == ENOENT {
+                throw ResolutionError.fileNotFound(path: expandedPath)
+            }
+            throw ResolutionError.fileUnreadable(path: expandedPath)
         }
         guard (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == getuid(),

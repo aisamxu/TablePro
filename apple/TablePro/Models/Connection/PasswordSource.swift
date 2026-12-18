@@ -10,6 +10,7 @@ enum PasswordSource: Codable, Hashable, Sendable {
     case file(path: String)
     case jumpserver(path: String, instance: String)
     case env(variable: String)
+    case command(shell: String, reuseSeconds: Int? = nil)
     case onePassword(reference: String)
     case vault(path: String, field: String)
     case awsSecretsManager(secretId: String, jsonKey: String?)
