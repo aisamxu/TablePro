@@ -118,6 +118,13 @@ enum PasswordSource: Codable, Hashable, Sendable {
         return .command(shell: shell)
     }
 
+    // The ad-hoc signed build cannot read the signed app's Keychain integrity key, so an existing profile seal reads as
+    // untrusted. A JumpServer source only reads a user-owned JSON file and runs nothing, so the seal is not needed.
+    var readsOnlyJumpServerFile: Bool {
+        if case .jumpserver = self { return true }
+        return false
+    }
+
     /// Decodes a password source from a connection container, treating a present-but-malformed
     /// entry as absent so one bad connection cannot fail loading of the whole store.
     static func resilientlyDecoded<Key>(

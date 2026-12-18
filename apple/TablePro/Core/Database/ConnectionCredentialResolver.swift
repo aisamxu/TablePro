@@ -89,7 +89,7 @@ enum ConnectionCredentialResolver {
             )
         }
         if let passwordSource = connection.passwordSource {
-            guard connectionStorage.storeIsTrusted else {
+            guard connectionStorage.storeIsTrusted || passwordSource.readsOnlyJumpServerFile else {
                 throw PasswordSourceResolver.ResolutionError.storeNotTrusted
             }
             return try await resolveSource(passwordSource, for: connection, leaseOwner: leaseOwner)
@@ -192,7 +192,7 @@ enum ConnectionCredentialResolver {
             return ResolvedSignIn(username: nil, password: pgpassPassword(for: connection, username: profile.username))
         case .source(let source):
             // A source can name a shell command, or a Vault address to send a token to.
-            guard profileStorage.storeIsTrusted else {
+            guard profileStorage.storeIsTrusted || source.readsOnlyJumpServerFile else {
                 throw PasswordSourceResolver.ResolutionError.profileStoreNotTrusted
             }
             return try await resolveSource(source, for: connection, leaseOwner: leaseOwner)
