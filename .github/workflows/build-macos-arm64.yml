@@ -55,8 +55,11 @@ jobs:
 
       - name: Package the app
         run: |
-          mkdir -p dist
-          scripts/release/dmg.sh build build/release/arm64/TablePro.app dist/TablePro-arm64-dev.dmg
+          mkdir -p dist/staging
+          ditto build/release/arm64/TablePro.app dist/staging/TablePro.app
+          ln -s /Applications dist/staging/Applications
+          hdiutil create -volname TablePro -srcfolder dist/staging -ov -format UDZO dist/TablePro-arm64-dev.dmg
+          hdiutil verify dist/TablePro-arm64-dev.dmg
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
