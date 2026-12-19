@@ -56,12 +56,12 @@ jobs:
       - name: Package the app
         run: |
           mkdir -p dist
-          ditto -c -k --keepParent build/release/arm64/TablePro.app dist/TablePro-arm64-dev.zip
+          scripts/release/dmg.sh build build/release/arm64/TablePro.app dist/TablePro-arm64-dev.dmg
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TablePro-macos-arm64
-          path: apple/dist/TablePro-arm64-dev.zip
+          path: apple/dist/TablePro-arm64-dev.dmg
           if-no-files-found: error
           retention-days: 14
 
