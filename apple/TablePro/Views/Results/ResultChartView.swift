@@ -56,7 +56,7 @@ struct ResultChartView: View {
     }
 
     private var resolved: ResultChartConfiguration.Resolved? {
-        configuration.resolved(in: columns)
+        configuration.resolved(in: columns, rows: tableRows)
     }
 
     private var projectionKey: ResultChartProjectionKey {
@@ -89,7 +89,7 @@ struct ResultChartView: View {
         .task(id: projectionKey) {
             await rebuild(for: projectionKey)
         }
-        .task(id: OptionsKey(tabId: tabId, configuration: configuration, columns: columns)) {
+        .task(id: OptionsKey(tabId: tabId, configuration: configuration, columns: columns, resolved: resolved)) {
             options?.show(configuration: configuration, columns: columns, resolved: resolved)
         }
         .onChange(of: shownProjection?.loadedRowCount) { _ in options?.show(projection: shownProjection) }
@@ -100,6 +100,7 @@ struct ResultChartView: View {
         let tabId: UUID
         let configuration: ResultChartConfiguration
         let columns: [ResultChartColumn]
+        let resolved: ResultChartConfiguration.Resolved?
     }
 
     @ViewBuilder
