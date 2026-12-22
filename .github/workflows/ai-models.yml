@@ -2,15 +2,11 @@ name: AI models
 
 # Publishes the AI model catalog to https://updates.tablepro.app/ai/models-v1.json, where the apps read the model facts
 # a provider's own list leaves out. nightly.yml calls it to regenerate the catalog from models.dev; the generator
-# refuses a result that drops what the published one listed. A push to main that changes the bundled copy publishes
-# that copy as committed, the reviewed way past those guards. A dispatch from another branch only generates.
+# refuses a result that drops what the published one listed. A dispatch from another branch only generates.
 
 on:
   workflow_call:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: [core/crates/ai/ai-models.json]
 
 permissions:
   contents: read

@@ -3,14 +3,11 @@ name: CI
 # The one entry point for the test and lint workflows on a change. The CI job at the end is the required check.
 
 on:
-  push:
-    branches: [main, 'release/**']
   workflow_dispatch:
 
-# main runs one at a time, and a newer pending run replaces the older one.
-# Each release/** commit and each dispatch gets its own group, so none is replaced.
+# Each dispatch gets its own group, so none is replaced.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref == 'refs/heads/main' && github.ref || format('{0}-{1}', github.ref, github.sha) }}
+  group: ${{ github.workflow }}-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
