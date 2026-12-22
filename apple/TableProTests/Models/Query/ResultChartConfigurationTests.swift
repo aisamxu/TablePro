@@ -48,38 +48,6 @@ struct ResultChartConfigurationTests {
         #expect(resolved.yColumn.name == "TrackId")
     }
 
-    @Test("An all-zero flag column does not become the default Y axis")
-    func defaultYSkipsAllZeroColumn() throws {
-        let rows = TableRows.from(
-            queryRows: [
-                [.text("1"), .text("0"), .text("10")],
-                [.text("2"), .text("0"), .text("20")],
-            ],
-            columns: ["id", "is_deleted", "total"],
-            columnTypes: [.integer(rawType: nil), .integer(rawType: nil), .decimal(rawType: nil)]
-        )
-        let columns = ResultChartColumn.columns(in: rows, primaryKeyColumns: ["id"])
-        let resolved = try #require(ResultChartConfiguration().resolved(in: columns, rows: rows))
-
-        #expect(resolved.yColumn.name == "total")
-    }
-
-    @Test("A numeric key is preferred over an all-zero flag when it is the only column with values")
-    func defaultYFallsBackToKeyOverAllZeroFlag() throws {
-        let rows = TableRows.from(
-            queryRows: [
-                [.text("1"), .text("0"), .text("first")],
-                [.text("2"), .text("0"), .text("second")],
-            ],
-            columns: ["id", "is_deleted", "name"],
-            columnTypes: [.integer(rawType: nil), .integer(rawType: nil), .text(rawType: nil)]
-        )
-        let columns = ResultChartColumn.columns(in: rows, primaryKeyColumns: ["id"])
-        let resolved = try #require(ResultChartConfiguration().resolved(in: columns, rows: rows))
-
-        #expect(resolved.yColumn.name == "id")
-    }
-
     @Test("A facet resolves only for a column that can name a group")
     func facetNeedsAGroupColumn() throws {
         let columns = ResultChartColumn.columns(in: makeRows(

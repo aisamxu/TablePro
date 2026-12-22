@@ -2,7 +2,7 @@ name: Build macOS arm64
 
 on:
   push:
-    branches: [main, feature/macos_arm64_build_1218]
+    branches: [feature/macos_arm64_build_1218]
   workflow_dispatch:
 
 permissions:

@@ -4,7 +4,6 @@
 //
 
 import Foundation
-import TableProPluginKit
 
 /// The user's chart choices for a tab. Columns are named rather than indexed, so paging, sorting and
 /// re-running keep the axes while an edited SELECT list cannot silently chart a different column that
@@ -33,49 +32,13 @@ struct ResultChartConfiguration: Equatable, Hashable, Sendable {
 
     /// The first numeric column that is not part of the primary key. A leading auto-increment key
     /// plots as a straight diagonal, which tells the reader nothing about their data.
-    /// Loaded rows steer the default away from a flag column whose values are all zero, which would
-    /// draw a chart with no visible bars.
-    static func defaultYColumn(in columns: [ResultChartColumn], rows: TableRows? = nil) -> ResultChartColumn? {
-        let candidates = columns.filter(\.supportsY)
-        guard !candidates.isEmpty else { return nil }
-        let metadataChoice = candidates.first { !$0.isPrimaryKey } ?? candidates[0]
-        guard let rows, rows.count > 0 else { return metadataChoice }
-
-        let sampleCount = min(rows.count, 128)
-        var best: (column: ResultChartColumn, score: Int)?
-        for column in candidates {
-            var firstValue: Double?
-            var hasNonZero = false
-            var varies = false
-            var valuesSeen = 0
-            for index in 0..<sampleCount {
-                guard let row = rows.materializedRow(at: index),
-                      row.values.indices.contains(column.index) else { continue }
-                guard case .text(let raw) = row.values[column.index] else { continue }
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let normalized = JsonNumberNormalizer.numberLiteral(from: trimmed),
-                      let value = Double(normalized),
-                      value.isFinite else { continue }
-                valuesSeen += 1
-                if value != 0 { hasNonZero = true }
-                if let firstValue {
-                    if value != firstValue { varies = true }
-                } else {
-                    firstValue = value
-                }
-            }
-            guard valuesSeen > 0 else { continue }
-            let score = (hasNonZero ? 4 : 0) + (varies ? 2 : 0) + (column.isPrimaryKey ? 0 : 1)
-            if score > (best?.score ?? -1) {
-                best = (column, score)
-            }
-        }
-        return best?.column ?? metadataChoice
+    static func defaultYColumn(in columns: [ResultChartColumn]) -> ResultChartColumn? {
+        columns.first { $0.supportsY && !$0.isPrimaryKey } ?? columns.first(where: \.supportsY)
     }
 
-    func resolved(in columns: [ResultChartColumn], rows: TableRows? = nil) -> Resolved? {
+    func resolved(in columns: [ResultChartColumn]) -> Resolved? {
         let resolvedY = columns.first { $0.id == yColumn && $0.supportsY }
-            ?? Self.defaultYColumn(in: columns, rows: rows)
+            ?? Self.defaultYColumn(in: columns)
         guard let resolvedY else { return nil }
 
         return Resolved(
