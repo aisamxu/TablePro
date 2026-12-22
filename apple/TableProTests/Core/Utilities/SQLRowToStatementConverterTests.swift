@@ -253,9 +253,9 @@ struct SQLRowToStatementConverterTests {
             """)
     }
 
-    /// The `N` is not decoration: a plain `'…'` is a `varchar` literal, so pasting these
-    /// statements into a database with a non-Unicode collation stores `?` for every character
-    /// outside its code page, whatever the column type is.
+    // The `N` is not decoration: a plain `'…'` is a `varchar` literal, so pasting these
+    // statements into a database with a non-Unicode collation stores `?` for every character
+    // outside its code page, whatever the column type is.
     @Test("MSSQL uses bracket quoting and N-prefixed literals")
     func mssqlUsesBracketQuoting() throws {
         let converter = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect)
@@ -271,6 +271,17 @@ struct SQLRowToStatementConverterTests {
         let updates = converter.generateUpdates(rows: plain([["1", "日本語", "a@b.c"]]))
         #expect(updates.contains("[name] = N'日本語'"))
         #expect(updates.contains("WHERE [id] = N'1'"))
+    }
+
+    @Test("MSSQL: no UPDATE matches on, or writes back, a value holding U+FFFD")
+    func mssqlReplacementCharacterNamesNoRow() throws {
+        let keyed = try makeConverter(databaseType: .mssql, dialect: Self.mssqlDialect)
+        #expect(keyed.generateUpdates(rows: plain([["A\u{FFFD}\u{0301}B", "Alice", "a@b.c"]])) == "")
+        let keyless = try makeConverter(primaryKeyColumn: nil, databaseType: .mssql, dialect: Self.mssqlDialect)
+        #expect(keyless.generateUpdates(rows: plain([["1", "A\u{FFFD}", "a@b.c"]])) == "")
+        #expect(keyed.generateUpdates(rows: plain([["1", "Alice\u{FFFD}", "a@b.c"]])) == "")
+        let postgres = try makeConverter(databaseType: .postgresql, dialect: nil)
+        #expect(postgres.generateUpdates(rows: plain([["A\u{FFFD}", "Alice", "a@b.c"]])).contains("WHERE"))
     }
 
     @Test("PostgreSQL uses double-quote quoting")
@@ -495,6 +506,15 @@ struct SQLRowToStatementConverterTests {
     }
 
     @Test
+    func serverOwnedTextHoldingReplacementCharacterKeepsTheUpdate() throws {
+        let converter = try mssqlConverter(
+            columns: ["code", "ID", "Name"], primaryKeyColumns: ["code"], unwritableColumns: ["ID"]
+        )
+        let result = converter.generateUpdates(rows: plain([["a", "7\u{FFFD}", "Alice"]]))
+        #expect(result == "UPDATE [Enterprise_App_Approved] SET [Name] = N'Alice' WHERE [code] = N'a';")
+    }
+
+    @Test
     func keyedUpdateLeavesAServerOwnedColumnOutOfSet() throws {
         let converter = try mssqlConverter(
             columns: ["code", "ID", "Name"], primaryKeyColumns: ["code"], unwritableColumns: ["ID"]
@@ -693,5 +713,22 @@ struct SQLRowToStatementConverterTests {
         #expect(converter.generateInserts(rows: rows).contains("decode('DEAD', 'hex')"))
         #expect(converter.generateUpdates(rows: rows).contains("\"payload\" = decode('DEAD', 'hex')"))
         #expect(!converter.generateInserts(rows: rows).contains("X'DEAD'"))
+    }
+
+    // DM8 stores `X'DEAD'` as the integer 57005, and reads a bare `0x` as a syntax error.
+    @Test("Dameng copies binary values as 0x constants, and an empty one as an empty string")
+    func damengBinaryStatements() throws {
+        let converter = try makeConverter(
+            tableName: "documents", columns: ["id", "payload"],
+            databaseType: .dameng, dialect: Self.postgresDialect
+        )
+        let rows = plain([[.text("1"), .bytes(Data([0xDE, 0xAD]))]])
+        #expect(converter.generateInserts(rows: rows).contains("VALUES ('1', 0xDEAD)"))
+        #expect(converter.generateUpdates(rows: rows).contains("\"payload\" = 0xDEAD"))
+        #expect(!converter.generateInserts(rows: rows).contains("X'DEAD'"))
+
+        let empty = plain([[.text("1"), .bytes(Data())]])
+        #expect(converter.generateInserts(rows: empty).contains("VALUES ('1', '')"))
+        #expect(converter.generateUpdates(rows: empty).contains("\"payload\" = ''"))
     }
 }

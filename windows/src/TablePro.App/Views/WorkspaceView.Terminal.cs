@@ -8,7 +8,7 @@ namespace TablePro.App.Views;
 // Terminal tabs, while Settings has them on (docs/decisions/0048-terminal-tabs.md).
 public sealed partial class WorkspaceView
 {
-    private readonly List<TabViewItem> _keptShells = [];
+    private readonly List<(TabViewItem Item, ITabContent Content)> _keptShells = [];
 
     // Segoe Fluent Icons' CommandPrompt.
     private const string TerminalGlyph = "";
@@ -133,10 +133,13 @@ public sealed partial class WorkspaceView
     // (docs/decisions/0048-terminal-tabs.md). The strip lets go of them first, so closing the rest leaves them alone.
     private void KeepShells()
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>().Where(item => item.Content is TerminalTabView { HoldsConnection: false }).ToList())
+        foreach (var item in _tabManager.TabItems.Where(item => _tabManager.ContentOf(item) is TerminalTabView { HoldsConnection: false }).ToList())
         {
-            Release(item);
-            _keptShells.Add(item);
+            if (_tabManager.ContentOf(item) is { } content)
+            {
+                Release(item);
+                _keptShells.Add((item, content));
+            }
         }
     }
 
@@ -154,9 +157,9 @@ public sealed partial class WorkspaceView
     {
         if (_keptShells.Count > 0)
         {
-            var item = _keptShells[0];
+            var (item, content) = _keptShells[0];
             _keptShells.RemoveAt(0);
-            Take(item);
+            Take(item, content);
         }
     }
 
@@ -173,9 +176,9 @@ public sealed partial class WorkspaceView
     {
         var kept = _keptShells.ToList();
         _keptShells.Clear();
-        foreach (var item in kept)
+        foreach (var (_, content) in kept)
         {
-            if (item.Content is TerminalTabView shell)
+            if (content is TerminalTabView shell)
             {
                 await shell.CloseAsync().ConfigureAwait(true);
             }
@@ -186,9 +189,9 @@ public sealed partial class WorkspaceView
     internal async Task CloseTerminalTabsAsync()
     {
         await CloseKeptShellsAsync().ConfigureAwait(true);
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>().Where(item => item.Content is TerminalTabView).ToList())
+        foreach (var item in _tabManager.TabItems.Where(item => _tabManager.ContentOf(item) is TerminalTabView).ToList())
         {
-            await CloseTabAsync(item).ConfigureAwait(true);
+            await _tabManager.CloseAsync(item).ConfigureAwait(true);
         }
     }
 
@@ -204,8 +207,7 @@ public sealed partial class WorkspaceView
         {
             Header = view.Title,
             IconSource = source,
-            Content = view,
         };
-        Take(item);
+        Take(item, view);
     }
 }

@@ -9,7 +9,9 @@ use tablepro_core::{
     TlsMode, TransportClass, is_local_socket_host,
 };
 use tablepro_session::RequestTarget;
-use tablepro_storage::{ConnectionIcon, LibraryIcon, SavedConnection, SavedSshAuth, SavedSshConfig};
+use tablepro_storage::{
+    ConnectionIcon, FileEdit, LibraryIcon, SavedConnection, SavedSshAuth, SavedSshConfig, offers_file_access,
+};
 use uuid::Uuid;
 
 use super::form_errors::FormErrors;
@@ -17,7 +19,7 @@ use super::form_field::FormField;
 use crate::services::secret_change::SecretChange;
 use crate::services::secret_changes::SecretChanges;
 use crate::services::secret_labels;
-use crate::ui::error_text::config_message;
+use crate::ui::error_text::{config_message, path_not_text_message};
 use crate::ui::ssh_inputs::{SshFormState, SshInputError, SshSecretToStore};
 
 /// The Security rows as chosen.
@@ -133,6 +135,8 @@ pub struct ConnectForm {
     pub query_timeout_secs: Option<u32>,
     pub ssh: Option<SshFormState>,
     pub file: Option<FileEndpoint>,
+    // Off for every new connection: a file's views and triggers are SQL its author wrote.
+    pub allows_file_access: bool,
     /// The ids of the tags ticked in the Appearance group.
     pub tags: Vec<Uuid>,
     pub icon: Option<ConnectionIcon>,
@@ -169,6 +173,7 @@ impl ConnectForm {
             query_timeout_secs: None,
             ssh: None,
             file: None,
+            allows_file_access: false,
             tags: Vec::new(),
             icon: None,
             options: NetworkOptions::default(),
@@ -190,6 +195,7 @@ impl ConnectForm {
         form.icon = saved.icon.as_ref().and_then(LibraryIcon::named);
         if caps.is_file_based() {
             form.file = FileEndpoint::open_existing(PathBuf::from(&saved.database)).ok();
+            form.allows_file_access = saved.allows_file_access();
         } else {
             form.host = saved.host.clone();
             form.port_edited = caps.default_port() != Some(saved.port);
@@ -252,8 +258,16 @@ impl ConnectForm {
         let mut errors = FormErrors::default();
         if caps.is_file_based() {
             return match &self.file {
+                Some(endpoint) if endpoint.path().to_str().is_none() => {
+                    errors.push(FormField::File, path_not_text_message(endpoint.path()), false);
+                    Err(errors)
+                }
                 Some(endpoint) => Ok(ValidatedForm {
-                    target: RequestTarget::File(endpoint.clone()),
+                    target: RequestTarget::File(
+                        endpoint
+                            .clone()
+                            .allowing_file_access(self.allows_file_access && offers_file_access(&self.driver_id)),
+                    ),
                     ssh: None,
                 }),
                 None => {
@@ -513,7 +527,7 @@ impl ConnectForm {
             RequestTarget::File(endpoint) => (
                 String::new(),
                 0,
-                endpoint.path().display().to_string(),
+                file_text(endpoint),
                 String::new(),
                 TlsConfig::disabled(),
                 AuthMode::Password,
@@ -539,7 +553,7 @@ impl ConnectForm {
                 options.clone(),
             ),
         };
-        SavedConnection {
+        let mut connection = SavedConnection {
             id,
             name: self.display_name(caps),
             driver_id: self.driver_id.clone(),
@@ -579,11 +593,39 @@ impl ConnectForm {
                 (None, _) => None,
             },
             options,
-            // The form shows none of these, so an edit keeps what another device or app set.
+            // The form shows none of these but file access, so an edit keeps what another device or app set.
             details: existing.map(|saved| saved.details.clone()).unwrap_or_default(),
             device: existing.map(|saved| saved.device.clone()).unwrap_or_default(),
             unknown: existing.map(|saved| saved.unknown.clone()).unwrap_or_default(),
+        };
+        let stored_file = existing.map(|saved| saved.database.clone()).unwrap_or_default();
+        let database = std::mem::replace(&mut connection.database, stored_file);
+        match self.file_edit(valid, existing) {
+            None => connection.set_database_file(database),
+            Some(edit) => {
+                // Refused only for one the Mac opens elsewhere, which neither a connect nor the store's write takes.
+                if let Err(error) = connection.apply_file_edit(edit) {
+                    tracing::debug!(%error, "the form's file access was left out");
+                }
+            }
         }
+        connection
+    }
+
+    // What the person did to the database file since the form was filled from `existing`.
+    pub fn file_edit(&self, valid: &ValidatedForm, existing: Option<&SavedConnection>) -> Option<FileEdit> {
+        let RequestTarget::File(endpoint) = &valid.target else {
+            return None;
+        };
+        let opened = existing.filter(|saved| saved.driver_id == self.driver_id);
+        let file = file_text(endpoint);
+        let allowed = endpoint.allows_file_access();
+        let is_left_alone = opened.is_some_and(|saved| saved.database == file && saved.allows_file_access() == allowed);
+        Some(FileEdit {
+            from: opened.map(|saved| saved.database.clone()),
+            file,
+            access: (!is_left_alone).then_some(allowed),
+        })
     }
 
     /// The entry a connect writes over `existing`, the entry the dialog
@@ -752,6 +794,11 @@ impl ConnectForm {
     }
 }
 
+// Empty for a path that is not text, which `validate` has refused.
+fn file_text(endpoint: &FileEndpoint) -> String {
+    endpoint.path().to_str().unwrap_or_default().to_owned()
+}
+
 // A tunnel switched off keeps its settings, as macOS keeps them, and an edit keeps what the SSH rows do not show.
 fn edited_tunnel(valid: &ValidatedForm, stored: Option<&SavedSshConfig>) -> Option<SavedSshConfig> {
     match (valid.ssh.as_ref(), stored) {
@@ -870,6 +917,10 @@ mod tests {
 
     fn sqlite() -> &'static DriverCapabilities {
         caps(&tablepro_driver_sqlite::SqliteDriver)
+    }
+
+    fn duckdb() -> &'static DriverCapabilities {
+        caps(&tablepro_driver_duckdb::DuckDbDriver)
     }
 
     fn redis() -> &'static DriverCapabilities {
@@ -1817,5 +1868,183 @@ mod tests {
             .err()
             .expect("no host list through a tunnel");
         assert!(errors.has(FormField::MoreHosts), "{errors:?}");
+    }
+
+    #[test]
+    fn a_duckdb_file_reaches_other_files_only_when_the_switch_is_on() {
+        let file = FileEndpoint::open_existing(PathBuf::from("/home/me/sales.duckdb")).unwrap();
+        let reach = |form: &ConnectForm| match form.validate(duckdb()).expect("a file").target {
+            RequestTarget::File(endpoint) => endpoint.allows_file_access(),
+            RequestTarget::Network { .. } => panic!("a network target"),
+        };
+        let new = ConnectForm {
+            file: Some(file.clone()),
+            ..ConnectForm::new("duckdb", duckdb())
+        };
+        let allowed = ConnectForm {
+            allows_file_access: true,
+            ..new.clone()
+        };
+
+        let saved_off = new.saved_connection(duckdb(), &new.validate(duckdb()).unwrap(), Uuid::new_v4(), None);
+        let saved_on = allowed.saved_connection(duckdb(), &allowed.validate(duckdb()).unwrap(), Uuid::new_v4(), None);
+
+        assert!(!reach(&new));
+        assert!(reach(&allowed));
+        assert!(!saved_off.allows_file_access());
+        assert_eq!(
+            saved_off
+                .details
+                .additional_fields
+                .get(tablepro_storage::ALLOW_FILE_ACCESS_FIELD)
+                .map(String::as_str),
+            Some("false"),
+            "a new connection writes its choice down"
+        );
+        assert!(saved_on.allows_file_access());
+        assert!(ConnectForm::from_saved(&saved_on, duckdb()).allows_file_access);
+    }
+
+    #[test]
+    fn an_edit_moves_the_mac_s_file_with_this_one_and_a_rename_touches_neither() {
+        let path = |saved: &SavedConnection, field: &str| saved.details.additional_fields.get(field).cloned();
+        let edited = |form: &ConnectForm, saved: &SavedConnection| {
+            form.saved_connection(
+                duckdb(),
+                &form.validate(duckdb()).expect("a file"),
+                saved.id,
+                Some(saved),
+            )
+        };
+        let new = ConnectForm {
+            file: Some(FileEndpoint::open_existing(PathBuf::from("/var/mobile/sales.duckdb")).unwrap()),
+            allows_file_access: true,
+            ..ConnectForm::new("duckdb", duckdb())
+        };
+        let mut from_the_mac = new.saved_connection(duckdb(), &new.validate(duckdb()).unwrap(), Uuid::new_v4(), None);
+        from_the_mac
+            .details
+            .additional_fields
+            .insert("duckdbFilePath".to_owned(), "/srv/sales.duckdb".to_owned());
+        from_the_mac.open_mac_file();
+
+        let form = ConnectForm::from_saved(&from_the_mac, duckdb());
+        assert_eq!(
+            form.file.as_ref().map(FileEndpoint::path),
+            Some(Path::new("/srv/sales.duckdb"))
+        );
+        assert!(!form.allows_file_access, "it was given for another device's file");
+
+        let renamed = edited(
+            &ConnectForm {
+                name: "Store".to_owned(),
+                ..form.clone()
+            },
+            &from_the_mac,
+        );
+        assert_eq!(renamed.recorded_database(), "/var/mobile/sales.duckdb");
+        assert_eq!(path(&renamed, "duckdbFilePath").as_deref(), Some("/srv/sales.duckdb"));
+        assert_eq!(
+            path(&renamed, tablepro_storage::FILE_ACCESS_PATH_FIELD).as_deref(),
+            Some("/var/mobile/sales.duckdb")
+        );
+
+        let moved = edited(
+            &ConnectForm {
+                file: Some(FileEndpoint::open_existing(PathBuf::from("/srv/other.duckdb")).unwrap()),
+                ..form
+            },
+            &from_the_mac,
+        );
+        assert_eq!(
+            (moved.database.as_str(), moved.recorded_database()),
+            ("/srv/other.duckdb", "/srv/other.duckdb")
+        );
+        assert_eq!(path(&moved, "duckdbFilePath").as_deref(), Some("/srv/other.duckdb"));
+        assert_eq!(path(&moved, tablepro_storage::FILE_ACCESS_PATH_FIELD), None);
+    }
+
+    #[test]
+    fn a_file_edit_names_the_file_the_form_was_filled_with_and_only_a_changed_choice() {
+        let new = ConnectForm {
+            file: Some(FileEndpoint::open_existing(PathBuf::from("/srv/sales.duckdb")).unwrap()),
+            ..ConnectForm::new("duckdb", duckdb())
+        };
+        let saved = new.saved_connection(duckdb(), &new.validate(duckdb()).unwrap(), Uuid::new_v4(), None);
+        let form = ConnectForm::from_saved(&saved, duckdb());
+        let edit = |form: &ConnectForm, existing| {
+            form.file_edit(&form.validate(duckdb()).expect("a file"), existing)
+                .expect("a file's edit")
+        };
+        let with = |file: &str, access| FileEdit {
+            from: Some("/srv/sales.duckdb".to_owned()),
+            file: file.to_owned(),
+            access,
+        };
+        let allowing = ConnectForm {
+            allows_file_access: true,
+            ..form.clone()
+        };
+        let moving = ConnectForm {
+            file: Some(FileEndpoint::open_existing(PathBuf::from("/srv/other.duckdb")).unwrap()),
+            ..form.clone()
+        };
+
+        assert_eq!(edit(&form, Some(&saved)), with("/srv/sales.duckdb", None));
+        assert_eq!(edit(&allowing, Some(&saved)), with("/srv/sales.duckdb", Some(true)));
+        assert_eq!(edit(&moving, Some(&saved)), with("/srv/other.duckdb", Some(false)));
+        assert_eq!(
+            edit(&form, None),
+            FileEdit {
+                from: None,
+                ..with("/srv/sales.duckdb", Some(false))
+            }
+        );
+        let server = filled("postgres", postgres());
+        assert_eq!(
+            server.file_edit(&server.validate(postgres()).expect("valid"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_whose_path_is_not_text_is_refused_before_it_names_another_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/home/me/a\xff.duckdb"));
+        let form = ConnectForm {
+            file: Some(FileEndpoint::open_existing(path.to_owned()).unwrap()),
+            allows_file_access: true,
+            ..ConnectForm::new("duckdb", duckdb())
+        };
+
+        let errors = form.validate(duckdb()).err().expect("a path a connection cannot name");
+
+        assert_eq!(
+            errors.shown_on(FormField::File).map(|problem| problem.message.as_str()),
+            Some(
+                "/home/me/a\u{fffd}.duckdb is not valid UTF-8, so a connection cannot name it. Rename the file or its \
+                 folder, then choose it again."
+            )
+        );
+    }
+
+    #[test]
+    fn a_sqlite_file_carries_no_file_access_field() {
+        let form = ConnectForm {
+            file: Some(FileEndpoint::open_existing(PathBuf::from("/home/me/app.db")).unwrap()),
+            allows_file_access: true,
+            ..ConnectForm::new("sqlite", sqlite())
+        };
+        let valid = form.validate(sqlite()).expect("a file");
+        let saved = form.saved_connection(sqlite(), &valid, Uuid::new_v4(), None);
+
+        assert!(
+            !saved
+                .details
+                .additional_fields
+                .contains_key(tablepro_storage::ALLOW_FILE_ACCESS_FIELD)
+        );
+        assert!(matches!(valid.target, RequestTarget::File(endpoint) if !endpoint.allows_file_access()));
     }
 }

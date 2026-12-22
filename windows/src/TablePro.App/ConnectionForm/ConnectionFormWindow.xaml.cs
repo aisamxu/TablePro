@@ -30,7 +30,8 @@ public sealed partial class ConnectionFormWindow : Window
     private readonly SavedConnection? _existing;
     private ConnectionDraft? _draft;
     private DatabaseEngine? _engine;
-    private bool _createFile;
+    // The path New file gave with nothing there yet; another path in the box opens what is there.
+    private string? _newFile;
     private IReadOnlyList<ConnectionGroup> _groups = [];
     private int _groupsRead;
     private bool _groupsShown;
@@ -55,6 +56,7 @@ public sealed partial class ConnectionFormWindow : Window
         Key = Keys(existing?.Id);
         InitializeComponent();
         EngineGrid.ContainerContentChanging += OnEngineContainerChanging;
+        EngineGrid.ChoosingGroupHeaderContainer += OnEngineHeaderChoosing;
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(FormTitleBar);
         Title = Strings.Get(_isNew ? "NewConnectionTitle" : "EditConnectionTitle");
@@ -139,6 +141,9 @@ public sealed partial class ConnectionFormWindow : Window
     internal string Key { get; }
 
     internal static string Keys(Guid? id) => id?.ToString() ?? "new";
+
+    internal static string FileAccessKeys(SessionConnection opened) =>
+        "file/" + (opened.TeamRow is { } row ? row.Team + "/" + row.Item : opened.FilePath)?.ToLowerInvariant();
 
     internal static string TeamKeys(TeamConnectionRow row) => "team/" + row.Team + "/" + row.Id.ToLowerInvariant();
 
@@ -241,7 +246,7 @@ public sealed partial class ConnectionFormWindow : Window
     {
         _engine = engine;
         _draft = draft;
-        _createFile = false;
+        _newFile = null;
         ChooserPage.Visibility = Visibility.Collapsed;
         DetailsPage.Visibility = Visibility.Visible;
         Footer.Visibility = Visibility.Visible;
@@ -289,6 +294,11 @@ public sealed partial class ConnectionFormWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
         LocalOnlySwitch.IsOn = draft.LocalOnly;
+        // The choice stays on the person's own devices, so a team's copy never carries it.
+        FileAccessCard.Visibility = draft.OffersFileAccess && _teamCopy is null ? Visibility.Visible : Visibility.Collapsed;
+        FileAccessSwitch.IsOn = draft.AllowsFileAccess;
+        UpdateFileAccessSwitch();
+        OptionsExpander.IsExpanded |= draft.IsNew && draft.AllowsFileAccess;
         ColorBox.SelectedIndex = Math.Max(0, Array.IndexOf(Colors, draft.Color ?? string.Empty));
         NameBox.PlaceholderText = draft.SuggestedName();
         ClearErrors();
@@ -339,6 +349,7 @@ public sealed partial class ConnectionFormWindow : Window
         draft.Timeout = TimeoutBox.Text;
         draft.ConnectTimeout = ConnectTimeoutBox.Text;
         draft.LocalOnly = LocalOnlySwitch.IsOn;
+        draft.AllowsFileAccess = FileAccessSwitch.IsOn;
         draft.Color = ColorBox.SelectedItem is ComboBoxItem { Tag: string color } && color.Length > 0 ? color : null;
         draft.GroupId = GroupBox.SelectedItem is ComboBoxItem { Tag: Guid group } ? group : null;
         return draft;
@@ -503,6 +514,10 @@ public sealed partial class ConnectionFormWindow : Window
         ConnectButton.IsEnabled = !busy;
         SaveButton.IsEnabled = !busy;
         TestRing.IsActive = busy;
+        if (!busy)
+        {
+            FollowFile();
+        }
     }
 
     private TlsMode SelectedTlsMode => TlsModeBox.SelectedItem is ComboBoxItem { Tag: TlsMode mode }
@@ -620,6 +635,11 @@ public sealed partial class ConnectionFormWindow : Window
             options.Add(Strings.Format("OptionsSummaryTimeout", TimeoutBox.Text.Trim()));
         }
 
+        if (FileAccessCard.Visibility == Visibility.Visible && FileAccessSwitch.IsOn)
+        {
+            options.Add(Strings.Get("OptionsSummaryFileAccess"));
+        }
+
         OptionsExpander.Description = Strings.List(options);
         var color = (ColorBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
         var group = (GroupBox.SelectedItem as ComboBoxItem)?.Content as string ?? string.Empty;
@@ -671,6 +691,41 @@ public sealed partial class ConnectionFormWindow : Window
         }
     }
 
+    private void OnFileChanged(object sender, TextChangedEventArgs e) => FollowFile();
+
+    // Access was given to another file, so the switch shows as it goes off. A save under way keeps the draft it checked.
+    private void FollowFile()
+    {
+        if (_busy || _draft is not { IsFileEngine: true } draft)
+        {
+            return;
+        }
+
+        draft.Database = FileBox.Text;
+        UpdateFileAccessSwitch();
+        if (FileAccessSwitch.IsOn && !draft.AllowsFileAccess)
+        {
+            FileAccessSwitch.IsOn = false;
+            OptionsExpander.IsExpanded = true;
+        }
+    }
+
+    // Access is for a file, so there is none to give before one is chosen.
+    private void UpdateFileAccessSwitch() => FileAccessSwitch.IsEnabled = !string.IsNullOrWhiteSpace(FileBox.Text);
+
+    private void OnFileAccessToggled(object sender, RoutedEventArgs e)
+    {
+        if (_draft is { } draft)
+        {
+            if (!_busy)
+            {
+                draft.AllowsFileAccess = FileAccessSwitch.IsOn;
+            }
+
+            UpdateSummaries();
+        }
+    }
+
     private void OnSshSummaryChanged(object sender, TextChangedEventArgs e)
     {
         if (_draft is not null)
@@ -689,6 +744,22 @@ public sealed partial class ConnectionFormWindow : Window
         {
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(args.ItemContainer, choice.AccessibleName);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(args.ItemContainer, "Engine_" + choice.Engine.Id);
+        }
+    }
+
+    // A header otherwise reads its group's type name, the same for every group.
+    private static void OnEngineHeaderChoosing(ListViewBase sender, ChoosingGroupHeaderContainerEventArgs args)
+    {
+        var group = args.Group switch
+        {
+            EngineGroup own => own,
+            Microsoft.UI.Xaml.Data.ICollectionViewGroup { Group: EngineGroup inner } => inner,
+            _ => null,
+        };
+        if (group is not null)
+        {
+            args.GroupHeaderContainer ??= new GridViewHeaderItem();
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(args.GroupHeaderContainer, group.Title);
         }
     }
 
@@ -768,10 +839,12 @@ public sealed partial class ConnectionFormWindow : Window
         if (result is not null)
         {
             FileBox.Text = result.Path;
-            _createFile = false;
+            _newFile = null;
             SetStatus(string.Empty, null);
         }
     }
+
+    private bool CreatesFile => _newFile is { } path && FileBox.Text == path;
 
     private async void OnNewFile(object sender, RoutedEventArgs e)
     {
@@ -792,8 +865,8 @@ public sealed partial class ConnectionFormWindow : Window
         if (result is not null)
         {
             FileBox.Text = result.Path;
-            _createFile = !File.Exists(result.Path);
-            SetStatus(Strings.Get(_createFile ? "NewFileOnConnect" : "NewFileExists"), null);
+            _newFile = File.Exists(result.Path) ? null : result.Path;
+            SetStatus(Strings.Get(CreatesFile ? "NewFileOnConnect" : "NewFileExists"), null);
         }
     }
 
@@ -831,7 +904,7 @@ public sealed partial class ConnectionFormWindow : Window
         }
 
         var draft = ReadDraft();
-        if (_createFile)
+        if (CreatesFile)
         {
             SetStatus(Strings.Get("NewFileOnConnect"), null);
             return;
@@ -905,7 +978,7 @@ public sealed partial class ConnectionFormWindow : Window
         SetBusy(true);
         try
         {
-            if (_createFile && draft.IsFileEngine)
+            if (CreatesFile && draft.IsFileEngine)
             {
                 await CreateFileAsync(draft).ConfigureAwait(true);
             }
@@ -977,7 +1050,7 @@ public sealed partial class ConnectionFormWindow : Window
 
     private async Task CreateFileAsync(ConnectionDraft draft)
     {
-        var path = draft.Database.Trim();
+        var path = draft.Database;
         try
         {
             var session = await _workbench.Core.OpenFileAsync(new FileOpenOptions(path, draft.EngineId, Create: true)).ConfigureAwait(true);
@@ -990,6 +1063,6 @@ public sealed partial class ConnectionFormWindow : Window
             SetStatus(Strings.Get("NewFileExists"), null);
         }
 
-        _createFile = false;
+        _newFile = null;
     }
 }

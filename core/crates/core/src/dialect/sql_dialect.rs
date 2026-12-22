@@ -35,6 +35,11 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
     /// whatever it contains.
     fn quote_identifier(&self, name: &str) -> String;
 
+    // SAP HANA reads SQL Server's grammar but names its own types.
+    fn data_types(&self) -> &'static [&'static str] {
+        self.grammar().data_types()
+    }
+
     fn database_layout(&self) -> DatabaseLayout {
         DatabaseLayout::Single
     }
@@ -292,6 +297,12 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
     /// The expressions a cell may be set to, each one run against the
     /// engine for the column kinds it lists.
     fn cell_expressions(&self) -> &'static [CellExpression] {
+        &[]
+    }
+
+    /// Statements an import runs on its session before a file's SQL, so
+    /// an engine inside this process keeps the file from the host's files.
+    fn untrusted_script_preamble(&self) -> &'static [&'static str] {
         &[]
     }
 

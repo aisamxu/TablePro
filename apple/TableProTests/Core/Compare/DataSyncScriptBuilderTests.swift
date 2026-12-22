@@ -10,9 +10,9 @@ import XCTest
 
 @testable import TablePro
 
-/// `sqlLiteral(for:)` lives only in a protocol extension, so it is statically dispatched and
-/// cannot be overridden here. These tests assert against the shared default, which emits
-/// numeric-looking text bare unless the target column type says the value is not a number.
+// `sqlLiteral(for:)` lives only in a protocol extension, so it is statically dispatched and
+// cannot be overridden here. These tests assert against the shared default, which emits
+// numeric-looking text bare unless the target column type says the value is not a number.
 private final class PlanQuotingDriver: PluginDriverStub, @unchecked Sendable {
     private let opening: String
     private let closing: String
@@ -77,7 +77,7 @@ private enum PlanSyncFixture {
         switch databaseType {
         case .mssql:
             return PlanQuotingDriver(opening: "[", closing: "]")
-        case .postgresql, .pglite:
+        case .postgresql, .pglite, .dameng:
             return PlanQuotingDriver(opening: "\"", closing: "\"")
         default:
             return PlanQuotingDriver()
@@ -87,11 +87,13 @@ private enum PlanSyncFixture {
     static func makeBuilder(
         plan: DataComparePlan = PlanSyncFixture.makePlan(),
         databaseType: DatabaseType = .mysql,
+        sourceDatabaseType: DatabaseType? = nil,
         options: DataCompareOptions = PlanSyncFixture.makeOptions()
     ) -> DataSyncScriptBuilder {
         DataSyncScriptBuilder(
             targetDriver: driver(for: databaseType),
             targetDatabaseType: databaseType,
+            sourceDatabaseType: sourceDatabaseType,
             options: options,
             plan: plan
         )
@@ -138,8 +140,8 @@ private enum PlanSyncFixture {
         )
     }
 
-    /// One row of each kind, handed over out of order, so a test can assert the buckets and the
-    /// order they flatten in at the same time.
+    // One row of each kind, handed over out of order, so a test can assert the buckets and the
+    // order they flatten in at the same time.
     static func mixedEntries() -> [RowDiffEntry] {
         [
             deleteEntry(["id": .text("3"), "name": .text("z")], key: "3"),
@@ -352,8 +354,8 @@ final class DataSyncScriptBuilderTests: XCTestCase {
         XCTAssertEqual(PlanSyncFixture.verbs(statements), ["INSERT", "UPDATE", "DELETE"])
     }
 
-    /// Every row statement targets exactly one keyed row, so the executor can catch a predicate
-    /// that reached none or several.
+    // Every row statement targets exactly one keyed row, so the executor can catch a predicate
+    // that reached none or several.
     func testEveryRowStatementExpectsExactlyOneAffectedRow() {
         let statements = PlanSyncFixture.build(PlanSyncFixture.mixedEntries())
 
@@ -362,8 +364,8 @@ final class DataSyncScriptBuilderTests: XCTestCase {
 }
 
 final class DataSyncScriptBuilderPlanTests: XCTestCase {
-    /// The source table lives in `staging` and the target in `public`, so qualifying with the
-    /// source schema would aim every write at the table the comparison read from.
+    // The source table lives in `staging` and the target in `public`, so qualifying with the
+    // source schema would aim every write at the table the comparison read from.
     func testStatementsAreQualifiedWithTheTargetSchemaNeverTheSourceSchema() {
         let plan = PlanSyncFixture.makePlan(schema: "staging", targetSchema: "public")
 
@@ -379,8 +381,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         XCTAssertFalse(statements.contains { $0.sql.contains("staging") })
     }
 
-    /// The run-wide options carry no key list at all, so the plan's own scope is the only place a
-    /// key predicate can come from.
+    // The run-wide options carry no key list at all, so the plan's own scope is the only place a
+    // key predicate can come from.
     func testUpdateAndDeleteAreGeneratedFromThePlansKeyColumns() {
         var options = DataCompareOptions()
         options.deleteExtraRows = true
@@ -410,8 +412,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         ])
     }
 
-    /// Without a key there is no predicate that names one row, so an unkeyed table can only be
-    /// inserted into.
+    // Without a key there is no predicate that names one row, so an unkeyed table can only be
+    // inserted into.
     func testUpdateAndDeleteAreSkippedWhenThePlanHasNoKeyColumns() {
         let plan = PlanSyncFixture.makePlan(keys: [])
 
@@ -420,8 +422,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         XCTAssertEqual(PlanSyncFixture.verbs(statements), ["INSERT"])
     }
 
-    /// A bare `007` in a VARCHAR column is stored as `7`, and the source column type is not the
-    /// one that decides: the value lands in the target's column.
+    // A bare `007` in a VARCHAR column is stored as `7`, and the source column type is not the
+    // one that decides: the value lands in the target's column.
     func testTextValuesAreTypedByTheTargetColumnType() {
         let plan = PlanSyncFixture.makePlan(
             columns: [
@@ -454,7 +456,7 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         XCTAssertEqual(statements.map(\.sql), ["INSERT INTO `users` (`id`, `code`) VALUES (1, '007')"])
     }
 
-    /// A bare `007` against a VARCHAR key widens the predicate to every row MySQL coerces to 7.
+    // A bare `007` against a VARCHAR key widens the predicate to every row MySQL coerces to 7.
     func testNumericLookingTextKeyIsQuotedInThePredicate() {
         let plan = PlanSyncFixture.makePlan(
             columns: [
@@ -470,8 +472,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         XCTAssertEqual(statements.map(\.sql), ["DELETE FROM `users` WHERE `code` = '007'"])
     }
 
-    /// Two keys that matched under a case-insensitive collation still differ byte for byte, so the
-    /// predicate has to carry the target's spelling while SET carries the source's.
+    // Two keys that matched under a case-insensitive collation still differ byte for byte, so the
+    // predicate has to carry the target's spelling while SET carries the source's.
     func testUpdateMatchesTheTargetKeyAndAssignsTheSourceKeyWhenItDiffers() {
         let plan = keyedByCode()
         let entry = PlanSyncFixture.updateEntry(
@@ -503,8 +505,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         XCTAssertEqual(statements.map(\.sql), ["UPDATE `users` SET `name` = 'new' WHERE `code` = 'abc'"])
     }
 
-    /// An excluded column is left out of the comparison so an `updated_at` does not make every row
-    /// read as different. It is still carried across.
+    // An excluded column is left out of the comparison so an `updated_at` does not make every row
+    // read as different. It is still carried across.
     func testExcludedColumnIsStillWrittenOnInsertAndUpdate() {
         let plan = PlanSyncFixture.makePlan(
             columns: [
@@ -534,8 +536,8 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
         ])
     }
 
-    /// The engine rejects an explicit value for a generated column, so it is read and compared but
-    /// never written.
+    // The engine rejects an explicit value for a generated column, so it is read and compared but
+    // never written.
     func testColumnGeneratedOnTheTargetIsNeverWritten() {
         let plan = generatedNameUpper()
         let entries = [
@@ -594,7 +596,7 @@ final class DataSyncScriptBuilderPlanTests: XCTestCase {
 }
 
 final class DataSyncScriptBuilderIdentityTests: XCTestCase {
-    /// PostgreSQL and SQL Server both reject an assignment to a `GENERATED ALWAYS` identity column.
+    // PostgreSQL and SQL Server both reject an assignment to a `GENERATED ALWAYS` identity column.
     func testIdentityAlwaysColumnIsExcludedFromUpdateSet() {
         let plan = PlanSyncFixture.makePlan(
             targetSchema: "public",
@@ -631,8 +633,8 @@ final class DataSyncScriptBuilderIdentityTests: XCTestCase {
         }
     }
 
-    /// A `BY DEFAULT` identity accepts an explicit value on its own, so the override would only be
-    /// noise.
+    // A `BY DEFAULT` identity accepts an explicit value on its own, so the override would only be
+    // noise.
     func testPostgresInsertIntoAByDefaultIdentityColumnIsPlain() {
         let plan = identityPlan(targetSchema: "public", identity: .byDefault)
         let entry = PlanSyncFixture.insertEntry(["id": .text("1"), "name": .text("a")])
@@ -679,8 +681,32 @@ final class DataSyncScriptBuilderIdentityTests: XCTestCase {
         XCTAssertEqual(statements.map(\.expectedRowCount), [nil, 1, 1, nil, 1])
     }
 
-    /// SQL Server allows `IDENTITY_INSERT` on one table at a time, so two tables cannot share a
-    /// scope the executor pairs its ON and OFF by.
+    // DM8 takes an explicit identity value only under IDENTITY_INSERT ON and with a column list (-2723 otherwise).
+    func testDamengBracketsTheInsertsWithAPairedIdentityInsertToggle() {
+        let plan = identityPlan(targetSchema: "SYSDBA", type: "INT")
+        let entries = [
+            PlanSyncFixture.insertEntry(["id": .text("1"), "name": .text("a")], key: "1"),
+            PlanSyncFixture.insertEntry(["id": .text("2"), "name": .text("b")], key: "2")
+        ]
+
+        let statements = PlanSyncFixture.build(entries, plan: plan, databaseType: .dameng)
+
+        XCTAssertEqual(statements.map(\.sql), [
+            #"SET IDENTITY_INSERT "SYSDBA"."users" ON"#,
+            #"INSERT INTO "SYSDBA"."users" ("id", "name") VALUES (1, 'a')"#,
+            #"INSERT INTO "SYSDBA"."users" ("id", "name") VALUES (2, 'b')"#,
+            #"SET IDENTITY_INSERT "SYSDBA"."users" OFF"#
+        ])
+        guard case .opens(let openScope, let closingSQL)? = statements.first?.sessionEffect,
+              case .closes(let closeScope)? = statements.last?.sessionEffect else {
+            XCTFail("the ON and OFF statements must open and close one session scope")
+            return
+        }
+        XCTAssertEqual(openScope, closeScope)
+        XCTAssertEqual(closingSQL, statements.last?.sql)
+    }
+
+    // SQL Server allows `IDENTITY_INSERT` on one table at a time, so two tables cannot share a scope.
     func testIdentityInsertScopesDifferPerTable() throws {
         let entry = PlanSyncFixture.insertEntry(["id": .text("1"), "name": .text("a")])
         let plans = [
@@ -740,7 +766,7 @@ final class DataSyncScriptBuilderIdentityTests: XCTestCase {
         XCTAssertEqual(statements.map(\.sql), ["INSERT INTO [dbo].[users] ([id], [name]) VALUES (1, N'a')"])
     }
 
-    /// A generated column is never written, so its identity cannot need an override either.
+    // A generated column is never written, so its identity cannot need an override either.
     func testGeneratedIdentityColumnNeitherOverridesNorIsWritten() {
         let plan = PlanSyncFixture.makePlan(
             targetSchema: "public",
@@ -787,7 +813,7 @@ final class DataSyncScriptBuilderIdentityTests: XCTestCase {
 }
 
 final class DataSyncScriptBuilderColumnTests: XCTestCase {
-    /// PostgreSQL rejects `X'8950'` with "column is of type bytea but expression is of type bit".
+    // PostgreSQL rejects `X'8950'` with "column is of type bytea but expression is of type bit".
     func testBinaryValuesUseTheTargetEnginesSpelling() {
         let statements = PlanSyncFixture.build(
             [binaryInsert()], plan: binaryPlan(targetSchema: "public"), databaseType: .postgresql
@@ -815,8 +841,21 @@ final class DataSyncScriptBuilderColumnTests: XCTestCase {
         XCTAssertEqual(statements.map(\.sql), ["INSERT INTO [dbo].[files] ([id], [blob]) VALUES (1, 0x8950)"])
     }
 
-    /// The three buckets exist so a caller can interleave several tables in dependency order. A
-    /// flat per-table inserts+updates+deletes is only correct for one table.
+    // DM8 stores `X'8950'` as the integer 35152 and reads a bare `0x` as a syntax error.
+    func testDamengWritesBinaryAsAZeroXLiteralAndEmptyAsAnEmptyString() {
+        let plan = binaryPlan(targetSchema: "SYSDBA", blobType: "VARBINARY(100)")
+        let empty = PlanSyncFixture.insertEntry(["id": .text("2"), "blob": .bytes(Data())], key: "2")
+
+        let statements = PlanSyncFixture.build([binaryInsert(), empty], plan: plan, databaseType: .dameng)
+
+        XCTAssertEqual(statements.map(\.sql), [
+            #"INSERT INTO "SYSDBA"."files" ("id", "blob") VALUES (1, 0x8950)"#,
+            #"INSERT INTO "SYSDBA"."files" ("id", "blob") VALUES (2, '')"#
+        ])
+    }
+
+    // The three buckets exist so a caller can interleave several tables in dependency order. A
+    // flat per-table inserts+updates+deletes is only correct for one table.
     func testStatementsAreBucketedByKind() {
         var statements = DataSyncStatements()
         XCTAssertTrue(statements.isEmpty)
@@ -1026,5 +1065,106 @@ struct DataSyncCrossEngineCoercionTests {
         )
         #expect(sql?.contains("0000-00-00") == true)
         #expect(sql?.contains("NULL") == false)
+    }
+}
+
+struct CompareDataColumnMatchTests {
+    private func column(_ name: String, identity: IdentityKind? = nil) -> PluginColumnInfo {
+        PluginColumnInfo(name: name, dataType: "integer", identityKind: identity)
+    }
+
+    @Test("A source column takes the target column spelled the same, even when another differs only in case")
+    func exactSpellingWins() {
+        let matched = CompareRunner.targetColumns(
+            matching: [column("ID")], in: [column("id"), column("ID", identity: .always)]
+        )
+        #expect(matched["ID"]?.name == "ID")
+        #expect(matched["ID"]?.identityKind == .always)
+    }
+
+    @Test("A case-folded match counts only when it is the only one")
+    func foldedMatchMustBeUnique() {
+        let matched = CompareRunner.targetColumns(
+            matching: [column("Id"), column("Name")], in: [column("id"), column("ID"), column("name")]
+        )
+        #expect(matched["Id"] == nil)
+        #expect(matched["Name"]?.name == "name")
+    }
+}
+
+struct DataSyncUnreadableTextTests {
+    private let key: PluginCellValue = .text("A\u{FFFD}B")
+
+    private var plan: DataComparePlan {
+        PlanSyncFixture.makePlan(
+            columns: [
+                CompareColumn(name: "code", targetType: "VARCHAR(10)"),
+                CompareColumn(name: "name", targetType: "VARCHAR(100)")
+            ],
+            keys: ["code"]
+        )
+    }
+
+    private var update: RowDiffEntry {
+        PlanSyncFixture.updateEntry(
+            source: ["code": key, "name": .text("new")],
+            target: ["code": key, "name": .text("old")],
+            changed: ["name"],
+            key: "A\u{FFFD}B"
+        )
+    }
+
+    private func refused(_ statements: [SyncStatement], as kind: SyncHazardKind = .notSupportedByTarget) -> Bool {
+        !statements.isEmpty && statements.allSatisfy { statement in
+            statement.isRefusedByDefault && statement.hazards.contains { $0.kind == kind }
+        }
+    }
+
+    @Test("A SQL Server target refuses an update or delete by a key holding U+FFFD")
+    func sqlServerTarget() {
+        let delete = PlanSyncFixture.deleteEntry(["code": key, "name": .text("old")], key: "A\u{FFFD}B")
+        let statements = PlanSyncFixture.makeBuilder(plan: plan, databaseType: .mssql).build(entries: [update, delete])
+        #expect(statements.count == 2)
+        #expect(refused(statements))
+    }
+
+    @Test("A key a SQL Server source read with U+FFFD refuses the update it pairs on another engine")
+    func sqlServerSource() {
+        let builder = PlanSyncFixture.makeBuilder(plan: plan, databaseType: .postgresql, sourceDatabaseType: .mssql)
+        #expect(refused(builder.build(entries: [update])))
+    }
+
+    @Test("A value a SQL Server source read with U+FFFD is not written to the target")
+    func sqlServerSourceValue() {
+        let builder = PlanSyncFixture.makeBuilder(plan: plan, databaseType: .postgresql, sourceDatabaseType: .mssql)
+        let insert = PlanSyncFixture.insertEntry(["code": .text("A"), "name": .text("Ren\u{FFFD}")], key: "A")
+        let update = PlanSyncFixture.updateEntry(
+            source: ["code": .text("A"), "name": .text("Ren\u{FFFD}")],
+            target: ["code": .text("A"), "name": .text("old")],
+            changed: ["name"],
+            key: "A"
+        )
+        #expect(refused(builder.build(entries: [insert, update]), as: .dataLoss))
+    }
+
+    @Test("An update over SQL Server target text read with U+FFFD carries a warning, not a refusal")
+    func sqlServerTargetValue() {
+        let builder = PlanSyncFixture.makeBuilder(plan: plan, databaseType: .mssql, sourceDatabaseType: .postgresql)
+        let update = PlanSyncFixture.updateEntry(
+            source: ["code": .text("A"), "name": .text("Ren")],
+            target: ["code": .text("A"), "name": .text("Ren\u{FFFD}")],
+            changed: ["name"],
+            key: "A"
+        )
+        let statements = builder.build(entries: [update])
+        #expect(statements.count == 1)
+        #expect(statements.allSatisfy { !$0.isRefusedByDefault })
+        #expect(statements.first?.hazards.contains { $0.kind == .dataLoss && $0.severity == .warning } == true)
+    }
+
+    @Test("Other engines keep U+FFFD as text that names its row")
+    func otherEngines() {
+        let builder = PlanSyncFixture.makeBuilder(plan: plan, databaseType: .postgresql, sourceDatabaseType: .mysql)
+        #expect(builder.build(entries: [update]).first?.hazards == [])
     }
 }

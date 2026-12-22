@@ -598,6 +598,7 @@ impl ConnectDialog {
         let weak = self.downgrade();
         imp.file_row.connect_changed(move |_| {
             if let Some(dialog) = weak.upgrade() {
+                dialog.follow_file();
                 dialog.refresh();
             }
         });
@@ -674,6 +675,7 @@ impl ConnectDialog {
                 .then(|| imp.ssh_section.form_state())
                 .flatten(),
             file: imp.file_row.endpoint(),
+            allows_file_access: imp.file_access_row.is_active(),
             tags: self.picked_tags(),
             icon: self.picked_icon(),
             options: NetworkOptions {
@@ -783,6 +785,7 @@ impl ConnectDialog {
             .set_text(form.options.replica_set.as_deref().unwrap_or_default());
         imp.more_hosts_row.set_text(&form.options.more_hosts.join(", "));
         imp.binding_row.set_active(form.options.channel_binding);
+        imp.file_access_row.set_active(form.allows_file_access);
         imp.auth_database_row
             .set_text(form.options.auth_database.as_deref().unwrap_or_default());
         if imp.password_row.text() != secrecy::ExposeSecret::expose_secret(&form.password) {
@@ -812,6 +815,7 @@ impl ConnectDialog {
         if form.file.is_some() || imp.file_row.endpoint().is_some() {
             imp.file_row.set_endpoint(form.file.clone());
         }
+        self.follow_file();
         if let Some(ssh) = &form.ssh {
             imp.ssh_section.set_state(Some(ssh));
         }
@@ -842,6 +846,8 @@ impl ConnectDialog {
         imp.seed_list_row
             .set_visible(!file_based && caps.offers(NetworkOption::DnsSeedList));
         imp.file_row.set_visible(file_based);
+        imp.file_access_row
+            .set_visible(file_based && tablepro_storage::offers_file_access(&entry.id));
         imp.file_row.set_files(DatabaseFiles::of(entry.driver.as_ref()));
         imp.auth_group.set_visible(!file_based && !caps.auth_modes.is_empty());
         imp.ssh_section.set_visible(!file_based);
@@ -1025,6 +1031,20 @@ impl ConnectDialog {
     }
 
     /// Paint the rows, and allow Connect only on a form that would work.
+    /// Access is given to one file: there is none to give before a file is chosen, and another file starts without.
+    fn follow_file(&self) {
+        let imp = self.imp();
+        let file = imp.file_row.endpoint().map(|endpoint| endpoint.path().to_path_buf());
+        imp.file_access_row.set_sensitive(file.is_some());
+        // By the bytes, as the save compares them: `Path` equality reads `/srv/./a.duckdb` as `/srv/a.duckdb`.
+        let bytes = |path: Option<&std::path::Path>| path.map(std::path::Path::as_os_str).map(ToOwned::to_owned);
+        let is_another = bytes(imp.access_file.borrow().as_deref()) != bytes(file.as_deref());
+        imp.access_file.replace(file);
+        if is_another && !imp.updating.get() {
+            imp.file_access_row.set_active(false);
+        }
+    }
+
     fn refresh(&self) {
         let imp = self.imp();
         if imp.updating.get() {
@@ -1109,10 +1129,11 @@ impl ConnectDialog {
         if existing.is_none() {
             connection.project_id = self.services().and_then(|services| services.new_project);
         }
-        let request = connect_request(&entry, &form, &valid, &connection);
+        let request = connect_request(&entry, &form, &valid, &connection)?;
         let pending_save = PendingSave {
             secrets: form.secrets_to_store(&valid, &connection),
             forget: form.secrets_to_forget(&valid),
+            file: form.file_edit(&valid, existing),
             connection,
             is_new: existing.is_none(),
         };
@@ -1172,6 +1193,7 @@ impl ConnectDialog {
             return;
         };
         let (connection, changes) = self.edited(original, &checked);
+        let file = checked.form.file_edit(&checked.valid, Some(original));
         self.stop_test();
         imp.saving.set(true);
         self.refresh();
@@ -1180,7 +1202,7 @@ impl ConnectDialog {
         let weak = self.downgrade();
         crate::runtime::spawn_and_deliver(
             &services.tasks,
-            async move { editor.update(connection, changes).await },
+            async move { editor.update(connection, file, changes).await },
             move |outcome| {
                 drop(hold);
                 let Some(dialog) = weak.upgrade() else {
@@ -1213,7 +1235,7 @@ impl ConnectDialog {
         };
         let checked = self.checked_form()?;
         let (connection, _) = self.edited(&original, &checked);
-        let request = connect_request(&checked.entry, &checked.form, &checked.valid, &connection);
+        let request = connect_request(&checked.entry, &checked.form, &checked.valid, &connection)?;
         let typed = checked.form.typed_secrets(&checked.valid);
         let kept = self
             .services()
@@ -1288,9 +1310,10 @@ impl ConnectDialog {
             match outcome {
                 Ok(Ok(())) => {
                     if let Some(made) = made
-                        && imp.file_row.endpoint().as_ref() == Some(&made)
+                        && let Some(file) = imp.file_row.endpoint()
+                        && (file.path(), file.mode()) == (made.path(), made.mode())
                     {
-                        imp.file_row.set_endpoint(Some(made.for_reopen()));
+                        imp.file_row.set_endpoint(Some(file.for_reopen()));
                     }
                     dialog.show_toast(&crate::i18n::gettext("Connection works"), None);
                 }
@@ -1339,8 +1362,11 @@ fn connect_request(
     form: &ConnectForm,
     valid: &ValidatedForm,
     connection: &SavedConnection,
-) -> ConnectRequest {
-    ConnectRequest {
+) -> Result<ConnectRequest, String> {
+    if connection.opens_elsewhere() {
+        return Err(crate::ui::error_text::config_message(&ConfigError::DuckDbNotAFile));
+    }
+    Ok(ConnectRequest {
         connect_timeout: connection.connect_timeout(),
         metadata: ConnectionMetadata {
             id: connection.id,
@@ -1352,7 +1378,7 @@ fn connect_request(
         workspace_settings: WorkspaceSettings::workspace(form.safe_mode.blocks_writes())
             .with_editor_timeout(QueryTimeout::from_seconds(form.query_timeout_secs)),
         safe_mode: form.safe_mode,
-    }
+    })
 }
 
 /// The row that fixes a TLS failure.

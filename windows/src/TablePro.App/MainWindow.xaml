@@ -5,29 +5,6 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <Grid x:Name="Root">
-        <VisualStateManager.VisualStateGroups>
-            <VisualStateGroup x:Name="WindowSizeStates">
-                <VisualState x:Name="WideWindow">
-                    <VisualState.StateTriggers>
-                        <AdaptiveTrigger MinWindowWidth="1008" />
-                    </VisualState.StateTriggers>
-                </VisualState>
-                <VisualState x:Name="MediumWindow">
-                    <VisualState.StateTriggers>
-                        <AdaptiveTrigger MinWindowWidth="640" />
-                    </VisualState.StateTriggers>
-                </VisualState>
-                <VisualState x:Name="NarrowWindow">
-                    <VisualState.StateTriggers>
-                        <AdaptiveTrigger MinWindowWidth="0" />
-                    </VisualState.StateTriggers>
-                    <VisualState.Setters>
-                        <Setter Target="Rail.PaneDisplayMode" Value="LeftMinimal" />
-                    </VisualState.Setters>
-                </VisualState>
-            </VisualStateGroup>
-        </VisualStateManager.VisualStateGroups>
-
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -35,34 +12,64 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <TitleBar
-            x:Name="AppTitleBar"
-            AutomationProperties.AutomationId="AppTitleBar"
-            BackRequested="OnBackRequested"
-            PaneToggleRequested="OnPaneToggleRequested">
-            <TitleBar.IconSource>
-                <ImageIconSource ImageSource="ms-appx:///Assets/AppIcon.png" />
-            </TitleBar.IconSource>
-            <!-- Set in code only while it holds something, since any right header makes the title bar taller. -->
-            <TitleBar.RightHeader>
-                <StackPanel x:Name="TitleBarEnd" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border x:Name="EnvironmentHost" />
-                    <Button
-                        x:Uid="TitleBarSupportButton"
-                        x:Name="SupportButton"
-                        Width="40"
-                        Height="32"
-                        Padding="0"
-                        Margin="0,0,12,0"
-                        Style="{StaticResource SubtleButtonStyle}"
-                        AutomationProperties.AutomationId="WorkspaceSupportButton"
-                        Click="OnSupportButton"
-                        Visibility="Collapsed">
-                        <FontIcon x:Name="SupportHeart" Glyph="&#xEB52;" FontSize="16" />
-                    </Button>
+        <Grid x:Name="TitleBarGrid" Height="40">
+            <TabView
+                x:Name="TitleBarTabs"
+                x:Uid="TitleBarTabs"
+                AutomationProperties.AutomationId="Tabs"
+                IsAddTabButtonVisible="True"
+                TabWidthMode="Equal"
+                CanReorderTabs="True"
+                CanDragTabs="False"
+                AddTabButtonClick="OnTitleBarAddTab"
+                TabCloseRequested="OnTitleBarTabCloseRequested"
+                SelectionChanged="OnTitleBarTabSelectionChanged"
+                VerticalAlignment="Stretch">
+                <TabView.TabStripHeader>
+                    <Grid Background="Transparent" Padding="8,0,0,0" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Image Source="ms-appx:///Assets/AppIcon.png" Width="16" Height="16" />
+                            <TextBlock
+                                x:Name="TitleBarConnectionName"
+                                AutomationProperties.AutomationId="TitleBarConnectionName"
+                                VerticalAlignment="Center"
+                                Style="{StaticResource CaptionTextBlockStyle}" />
+                        </StackPanel>
+                    </Grid>
+                </TabView.TabStripHeader>
+                <TabView.TabStripFooter>
+                    <Grid x:Name="DragRegion" Background="Transparent" MinWidth="48">
+                        <StackPanel x:Name="TitleBarEnd" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Border x:Name="EnvironmentHost" />
+                            <Button
+                                x:Uid="TitleBarSupportButton"
+                                x:Name="SupportButton"
+                                Width="40"
+                                Height="32"
+                                Padding="0"
+                                Margin="0,0,4,0"
+                                Style="{StaticResource SubtleButtonStyle}"
+                                AutomationProperties.AutomationId="WorkspaceSupportButton"
+                                Click="OnSupportButton"
+                                Visibility="Collapsed">
+                                <FontIcon x:Name="SupportHeart" Glyph="&#xEB52;" FontSize="16" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </TabView.TabStripFooter>
+            </TabView>
+
+            <Grid x:Name="TitleBarPlain" Background="Transparent" Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" Spacing="8" Padding="12,0" VerticalAlignment="Center">
+                    <Image Source="ms-appx:///Assets/AppIcon.png" Width="16" Height="16" />
+                    <TextBlock
+                        x:Name="TitleBarAppName"
+                        AutomationProperties.AutomationId="TitleBarAppName"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource CaptionTextBlockStyle}" />
                 </StackPanel>
-            </TitleBar.RightHeader>
-        </TitleBar>
+            </Grid>
+        </Grid>
 
         <MenuBar x:Name="AppMenuBar" Grid.Row="1" AutomationProperties.AutomationId="AppMenuBar" AutomationProperties.LandmarkType="Navigation">
             <MenuBarItem x:Uid="FileMenu" x:Name="FileMenu">
@@ -95,11 +102,11 @@
                 </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <!-- The keymap gives the managed items their keys and labels in code (docs/decisions/0025), so one press never runs twice. -->
-                <MenuFlyoutItem x:Uid="MenuSaveChanges" x:Name="MenuSaveChanges" Click="OnSaveChanges" IsEnabled="False">
+                <MenuFlyoutItem x:Uid="MenuSaveChanges" x:Name="MenuSaveChanges" AutomationProperties.AutomationId="MenuSaveChanges" Click="OnSaveChanges" IsEnabled="False">
                     <MenuFlyoutItem.Icon><SymbolIcon Symbol="Save" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutItem x:Uid="MenuSaveAs" x:Name="MenuSaveAs" Click="OnSaveAs" IsEnabled="False" />
-                <MenuFlyoutItem x:Uid="MenuDiscardChanges" x:Name="MenuDiscardChanges" Click="OnDiscardChanges" IsEnabled="False" />
+                <MenuFlyoutItem x:Uid="MenuDiscardChanges" x:Name="MenuDiscardChanges" AutomationProperties.AutomationId="MenuDiscardChanges" Click="OnDiscardChanges" IsEnabled="False" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem x:Uid="MenuExportResults" x:Name="MenuExportResults" Click="OnExportResults" IsEnabled="False">
                     <MenuFlyoutItem.Icon><SymbolIcon Symbol="Download" /></MenuFlyoutItem.Icon>
@@ -230,7 +237,7 @@
                 <!-- Its text names the connection's client, set in code. -->
                 <MenuFlyoutItem x:Name="MenuRunFile" AutomationProperties.AutomationId="MenuRunFile" Click="OnRunFile" Visibility="Collapsed" />
                 <MenuFlyoutItem x:Uid="MenuStop" x:Name="MenuStop" Click="OnStop" IsEnabled="False">
-                    <MenuFlyoutItem.Icon><SymbolIcon Symbol="Stop" /></MenuFlyoutItem.Icon>
+                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE15B;" /></MenuFlyoutItem.Icon>
                 </MenuFlyoutItem>
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem x:Uid="MenuFormatQuery" x:Name="MenuFormatQuery" Click="OnFormatQuery" IsEnabled="False" />
@@ -273,6 +280,22 @@
         </MenuBar>
 
         <StackPanel Grid.Row="2" AutomationProperties.LandmarkType="Custom" AutomationProperties.LocalizedLandmarkType="Notifications">
+            <InfoBar
+                x:Name="CrashBar"
+                x:Uid="CrashBar"
+                AutomationProperties.AutomationId="CrashBar"
+                AutomationProperties.LiveSetting="Polite"
+                IsOpen="False"
+                Severity="Warning"
+                Closed="OnCrashBarClosed">
+                <InfoBar.ActionButton>
+                    <Button
+                        x:Uid="CrashBarShowReport"
+                        AutomationProperties.AutomationId="CrashBarShowReport"
+                        Click="OnCrashBarShowReport" />
+                </InfoBar.ActionButton>
+            </InfoBar>
+
             <InfoBar
                 x:Name="UpdateBar"
                 AutomationProperties.AutomationId="UpdateBar"

@@ -324,6 +324,9 @@
   <data name="RefreshTableButton.Label" xml:space="preserve">
     <value>Refresh</value>
   </data>
+  <data name="ResultsShimmer.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>Loading</value>
+  </data>
   <data name="ResultsGrid.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
     <value>Results</value>
   </data>
@@ -788,6 +791,15 @@
   <data name="ConnectionTimeoutBox.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
     <value>Query timeout in seconds</value>
   </data>
+  <data name="FileAccessCard.Header" xml:space="preserve">
+    <value>Allow file access</value>
+  </data>
+  <data name="FileAccessCard.Description" xml:space="preserve">
+    <value>Let SQL read and write files outside this database. Turn it on only for a database you trust.</value>
+  </data>
+  <data name="FileAccessSwitch.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>Allow file access</value>
+  </data>
   <data name="LocalOnlyCard.Header" xml:space="preserve">
     <value>Local only</value>
   </data>
@@ -1187,6 +1199,9 @@
   <data name="OptionsSummaryTimeout" xml:space="preserve">
     <value>query timeout {0} s</value>
   </data>
+  <data name="OptionsSummaryFileAccess" xml:space="preserve">
+    <value>file access allowed</value>
+  </data>
   <data name="OptionsSummaryConnectTimeout" xml:space="preserve">
     <value>connect timeout {0} s</value>
   </data>
@@ -1230,6 +1245,13 @@
   <data name="Error_driver_file_access_denied" xml:space="preserve">
     <value>Windows refused access to the file.</value>
   </data>
+  <data name="Error_driver_file_access_off" xml:space="preserve">
+    <value>This connection keeps SQL from files outside its database. Turn on Allow file access in the connection's options to let it.</value>
+  </data>
+  <data name="Error_driver_file_access_off_path" xml:space="preserve">
+    <value>This connection keeps SQL from files outside its database, so {0} wasn't opened. Turn on Allow file access in the connection's options to let it.</value>
+    <comment>{0} is the path of the file.</comment>
+  </data>
   <data name="Error_driver_file_io" xml:space="preserve">
     <value>The file couldn't be read.</value>
   </data>
@@ -1258,7 +1280,7 @@
     <value>The connection was lost.</value>
   </data>
   <data name="Error_driver_server" xml:space="preserve">
-    <value>The server returned an error.</value>
+    <value>The statement failed.</value>
   </data>
   <data name="Error_driver_read_only" xml:space="preserve">
     <value>This connection is read only.</value>
@@ -1286,6 +1308,9 @@
   </data>
   <data name="Error_config_relative_path" xml:space="preserve">
     <value>Enter the full path of the file.</value>
+  </data>
+  <data name="Error_config_duckdb_not_a_file" xml:space="preserve">
+    <value>This connection opens DuckDB on a server or in MotherDuck, which TablePro for Windows can't do yet. Open it in TablePro on a Mac.</value>
   </data>
   <data name="Error_config_empty_host" xml:space="preserve">
     <value>Enter a host.</value>
@@ -1394,6 +1419,9 @@
   </data>
   <data name="Error_storage_connection_not_found" xml:space="preserve">
     <value>The connection is gone. It may have been deleted.</value>
+  </data>
+  <data name="Error_storage_connection_file_moved" xml:space="preserve">
+    <value>This connection no longer opens that file, so nothing was changed.</value>
   </data>
   <data name="Error_group_name_empty" xml:space="preserve">
     <value>Enter a name.</value>
@@ -3030,6 +3058,9 @@ New fingerprint: {2}</value>
   </data>
   <data name="StructureRetryButton.Content" xml:space="preserve">
     <value>Try again</value>
+  </data>
+  <data name="StructureFileAccessButton.Content" xml:space="preserve">
+    <value>Allow file access...</value>
   </data>
   <data name="StructureLoadingRing.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
     <value>Reading the structure</value>
@@ -4683,6 +4714,30 @@ New fingerprint: {2}</value>
   </data>
   <data name="ColorSchemeDefault" xml:space="preserve">
     <value>Default</value>
+  </data>
+  <data name="AllowFileAccess" xml:space="preserve">
+    <value>Allow file access...</value>
+  </data>
+  <data name="AllowFileAccessTitle" xml:space="preserve">
+    <value>Allow file access?</value>
+  </data>
+  <data name="AllowFileAccessText" xml:space="preserve">
+    <value>SQL on {0} will be able to read and write files outside {1}, and so will the views and triggers stored in that database. Allow this only for a database you trust. The connection reconnects.</value>
+    <comment>{0} is the connection's name, {1} the path of its database file.</comment>
+  </data>
+  <data name="AllowFileAccessConfirm" xml:space="preserve">
+    <value>Allow and reconnect</value>
+  </data>
+  <data name="DatabaseOpenElsewhereTitle" xml:space="preserve">
+    <value>{0} has this database open</value>
+    <comment>{0} is another connection's name.</comment>
+  </data>
+  <data name="DatabaseOpenElsewhereText" xml:space="preserve">
+    <value>The change is saved, but the database is already open another way, with or without file access or as read only. Disconnect {0}, then connect again.</value>
+    <comment>{0} is another connection's name.</comment>
+  </data>
+  <data name="AllowFileAccessFailedTitle" xml:space="preserve">
+    <value>File access wasn't saved</value>
   </data>
   <data name="GoToError" xml:space="preserve">
     <value>Go to Error</value>
@@ -7043,6 +7098,15 @@ New fingerprint: {2}</value>
   <data name="UpdateAvailableMessage" xml:space="preserve">
     <value>TablePro {0} is available.</value>
   </data>
+  <data name="CrashBar.Title" xml:space="preserve">
+    <value>TablePro quit unexpectedly last time</value>
+  </data>
+  <data name="CrashBar.Message" xml:space="preserve">
+    <value>A report of the crash is saved on this PC.</value>
+  </data>
+  <data name="CrashBarShowReport.Content" xml:space="preserve">
+    <value>Show Report</value>
+  </data>
   <data name="UpdatedMessage" xml:space="preserve">
     <value>TablePro was updated to {0}</value>
   </data>
@@ -7704,6 +7768,9 @@ New fingerprint: {2}</value>
   <data name="PaletteScopeCommands.Text" xml:space="preserve">
     <value>Commands</value>
   </data>
+  <data name="PaletteScopeSettings.Text" xml:space="preserve">
+    <value>Settings</value>
+  </data>
   <data name="PaletteHintOpen.Text" xml:space="preserve">
     <value>Enter Open</value>
   </data>
@@ -7711,7 +7778,7 @@ New fingerprint: {2}</value>
     <value>Ctrl+Enter New tab</value>
   </data>
   <data name="PaletteHintScope.Text" xml:space="preserve">
-    <value>Ctrl+1-6 Scope</value>
+    <value>Ctrl+1-7 Scope</value>
   </data>
   <data name="PaletteHintClose.Text" xml:space="preserve">
     <value>Esc Close</value>
@@ -7770,6 +7837,9 @@ New fingerprint: {2}</value>
   </data>
   <data name="PaletteSection_Command" xml:space="preserve">
     <value>Commands</value>
+  </data>
+  <data name="PaletteSection_Setting" xml:space="preserve">
+    <value>Settings</value>
   </data>
   <data name="SyncHeader.Text" xml:space="preserve">
     <value>Sync</value>
@@ -12120,5 +12190,14 @@ New fingerprint: {2}</value>
   </data>
   <data name="DiagramBadgePrimaryForeign" xml:space="preserve">
     <value>PK FK</value>
+  </data>
+  <data name="SidebarToggleButton.[using:Microsoft.UI.Xaml.Controls]ToolTipService.ToolTip" xml:space="preserve">
+    <value>Toggle sidebar</value>
+  </data>
+  <data name="SidebarToggleButton.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>Toggle sidebar</value>
+  </data>
+  <data name="TitleBarTabs.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve">
+    <value>Tabs</value>
   </data>
 </root>
