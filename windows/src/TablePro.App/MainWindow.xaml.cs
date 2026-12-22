@@ -92,7 +92,6 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         InitializeComponent();
         Prepare();
         Title = Strings.Get("AppDisplayName");
-        AppTitleBar.Title = Title;
         _saves = new SessionWriter(workbench.Sessions);
         _saveTimer = DispatcherQueue.CreateTimer();
         _saveTimer.Interval = SaveDelay;
@@ -131,7 +130,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     }
 
     private MainWindow(
-        Workbench workbench, MainWindow primary, OpenConnection connection, WindowPlacement? placement, bool spare)
+        Workbench workbench, MainWindow primary, OpenConnection connection, WindowPlacement? placement, bool spare,
+        bool createQuery = true)
     {
         _workbench = workbench;
         _primary = primary;
@@ -150,9 +150,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             WindowInterop.Cloak(this, true);
         }
 
-        AppTitleBar.IsPaneToggleButtonVisible = false;
         Add(connection);
-        Show(connection);
+        Show(connection, createQuery);
     }
 
     private static readonly string[] SqlSuffixes = [".sql", ".psql", ".pgsql"];
@@ -430,7 +429,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             async () => await ManageProjectsAsync());
         if (_home is not null && ReferenceEquals(Rail.Content, _home))
         {
-            AppTitleBar.Subtitle = ProjectSubtitle();
+            Title = ProjectTitle();
         }
     }
 
@@ -439,8 +438,12 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     // The item clicked checked itself; the menu goes back to the project the lists show.
     private void OnScopeReadFailed(object? sender, ScopeReadFailedEventArgs e) => ShowProjects();
 
-    // All connections adds nothing to the title, so a library with no project looks as it did.
-    private string ProjectSubtitle() => _workbench.ActiveProjectRecord?.Name ?? string.Empty;
+    private string ProjectTitle()
+    {
+        var app = Strings.Get("AppDisplayName");
+        var project = _workbench.ActiveProjectRecord?.Name;
+        return string.IsNullOrEmpty(project) ? app : $"{app} - {project}";
+    }
 
     private async Task NewProjectAsync()
     {
@@ -649,12 +652,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
     }
 
-    private void ShowSetupBack()
+    private static void ShowSetupBack()
     {
-        if (_setup is { } setup && ReferenceEquals(Rail.Content, setup))
-        {
-            AppTitleBar.IsBackButtonVisible = setup.CanGoBack;
-        }
     }
 
     public async Task ExportConnectionsAsync()
@@ -807,7 +806,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
 
         DropSpare();
-        _spare = new MainWindow(_workbench, this, connection.Adopt(), placement: null, spare: true);
+        _spare = new MainWindow(_workbench, this, connection.Adopt(), placement: null, spare: true, createQuery: false);
         return _spare.AppWindow.Id;
     }
 
@@ -827,8 +826,14 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             _tabWindows.Add(target);
         }
 
-        WorkspaceView.HolderOf(tab)?.Release(tab);
-        workspace.Take(tab);
+        var source = WorkspaceView.HolderOf(tab);
+        if (source is null || source.ContentOf(tab) is not { } content)
+        {
+            return;
+        }
+
+        source.Release(tab);
+        workspace.Take(tab, content);
         if (promoted)
         {
             workspace.Start();
@@ -849,6 +854,12 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             return;
         }
 
+        var tabContent = source.ContentOf(tab);
+        if (tabContent is null)
+        {
+            return;
+        }
+
         // Cascaded from the window the tab leaves, at the size that window has when restored.
         var placement = WindowInterop.Placement(from) is { } bounds
             ? bounds with
@@ -858,9 +869,9 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
                 Maximized = false,
             }
             : null;
-        var window = OpenTabWindow(connection.Adopt(), placement);
+        var window = OpenTabWindow(connection.Adopt(), placement, createQuery: false);
         source.Release(tab);
-        window.Workspace?.Take(tab);
+        window.Workspace?.Take(tab, tabContent);
         window.Workspace?.Start();
         window.Activate();
     }
@@ -872,12 +883,10 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         _presenter.PreferredMinimumHeight = (int)(480 * scale);
         AppWindow.SetPresenter(_presenter);
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        // The title bar sizes a header's click-through area when the header is set, not when its content resizes.
-        TitleBarEnd.SizeChanged += (_, _) => AppTitleBar.RecomputeDragRegions();
-        // Pink sets the heart apart from the window's commands; a contrast theme keeps its own colours.
+        SetTitleBar(TitleBarGrid);
+        UpdateCaptionPadding();
         EngineIcons.Tint(SupportHeart, "pink");
-        AppTitleBar.SizeChanged += (_, args) =>
+        TitleBarGrid.SizeChanged += (_, args) =>
         {
             if (args.NewSize.Width != args.PreviousSize.Width)
             {
@@ -885,6 +894,12 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             }
         };
         ShowTitleBarEnd();
+        TitleBarTabs.Loaded += (_, _) => CollapseTabContent(TitleBarTabs);
+        TitleBarTabs.TabTearOutWindowRequested += OnTitleBarTabTearOutWindowRequested;
+        TitleBarTabs.TabTearOutRequested += OnTitleBarTabTearOutRequested;
+        TitleBarTabs.ExternalTornOutTabsDropping += OnTitleBarExternalTornOutTabsDropping;
+        TitleBarTabs.ExternalTornOutTabsDropped += OnTitleBarExternalTornOutTabsDropped;
+        TitleBarTabs.LayoutUpdated += (_, _) => _front?.View.TabStripLayoutUpdated();
         var tabContextMenu = new WindowContextMenu(
             this,
             point => Workspace?.ShowTabContextMenu(point) == true,
@@ -907,6 +922,12 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             height));
         Themes.Apply(this, _workbench.Settings.Theme);
         Root.ActualThemeChanged += (_, _) => ShowCue(_cue);
+        Root.SizeChanged += (_, args) =>
+        {
+            Rail.PaneDisplayMode = args.NewSize.Width < 640
+                ? NavigationViewPaneDisplayMode.LeftMinimal
+                : NavigationViewPaneDisplayMode.LeftCompact;
+        };
         // Another program may have changed an open .sql file while the window was in the background.
         Activated += async (_, args) =>
         {
@@ -942,9 +963,9 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         Closed += (_, _) => _primary.NoteActivation(this, active: false);
     }
 
-    private MainWindow OpenTabWindow(OpenConnection connection, WindowPlacement? placement)
+    private MainWindow OpenTabWindow(OpenConnection connection, WindowPlacement? placement, bool createQuery = true)
     {
-        var window = new MainWindow(_workbench, this, connection, placement, spare: false);
+        var window = new MainWindow(_workbench, this, connection, placement, spare: false, createQuery);
         _tabWindows.Add(window);
         return window;
     }
@@ -1258,11 +1279,13 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
 
     private OpenConnection Add(OpenConnection open)
     {
+        open.View.BindTabs(TitleBarTabs);
         open.StateChanged += (_, _) => UpdateCommands();
         open.Cancelled += async (_, _) => await CloseConnectionAsync(open);
         open.View.CommandsChanged += (_, _) => UpdateCommands();
         open.View.SessionChanged += (_, _) => SessionChanged();
         open.View.EditRequested += async (_, _) => await EditAsync(open);
+        open.View.FileAccessRequested += async (_, _) => await AllowFileAccessAsync(open);
         open.View.DatabaseRequested += (_, database) => OpenDatabase(open, database);
         open.View.FileUsed += (_, path) => _workbench.UseFile(path);
         open.View.OpenFilesRequested += async (_, paths) =>
@@ -1310,16 +1333,32 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
     }
 
-    private void Show(OpenConnection open)
+    private void Show(OpenConnection open, bool createQuery = true)
     {
+        _front?.View.RememberSelectedTab();
         _front = open;
+        if (!ReferenceEquals(Rail.SelectedItem, open.RailItem))
+        {
+            _choosingRail = true;
+            Rail.SelectedItem = open.RailItem;
+            _choosingRail = false;
+        }
+
         open.View.ApplyPaneWidth();
         SetContent(open.View);
         ShowName(open);
-        AppTitleBar.IsBackButtonVisible = false;
+        TitleBarTabs.Visibility = Visibility.Visible;
+        TitleBarPlain.Visibility = Visibility.Collapsed;
+        TitleBarConnectionName.Text = open.Title;
+        open.View.UpdateTearOut();
+        open.View.RestoreSelectedTab();
         if (open.State == ConnectionState.NotConnected)
         {
             _ = open.ConnectAsync();
+        }
+        else if (createQuery && !open.View.HasTabs)
+        {
+            open.View.NewQueryTab();
         }
 
         UpdateCommands();
@@ -1329,17 +1368,11 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     private void Show(UIElement page)
     {
         SetContent(page);
-        AppTitleBar.Subtitle = ReferenceEquals(page, _home) ? ProjectSubtitle() : string.Empty;
+        Title = ReferenceEquals(page, _home) ? ProjectTitle() : Strings.Get("AppDisplayName");
+        TitleBarTabs.Visibility = Visibility.Collapsed;
+        TitleBarPlain.Visibility = Visibility.Visible;
+        TitleBarAppName.Text = Title;
         ShowCue(null);
-        // The keyboard page always leads back to Settings; while the rail is hidden, Settings is reached from the
-        // Connections page, so the title bar leads back from it too.
-        AppTitleBar.IsBackButtonVisible = page is SetupView setup
-            ? setup.CanGoBack
-            : ReferenceEquals(page, _keyboard)
-                || ReferenceEquals(page, _keys)
-                || ReferenceEquals(page, _teamKeys)
-                || ReferenceEquals(page, _approvalsPage)
-                || (!Rail.IsPaneVisible && ReferenceEquals(page, _settings));
         UpdateCommands();
     }
 
@@ -1365,37 +1398,36 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     // A tab window is named for its connection in the taskbar and in Alt+Tab, once it shows.
     private void ShowName(OpenConnection open)
     {
-        AppTitleBar.Subtitle = IsPrimary || _isSpare ? open.Title : string.Empty;
+        Title = IsPrimary || _isSpare ? Strings.Get("AppDisplayName") : Strings.Format("TabWindowTitle", open.Title);
         ShowCue(open);
-        if (!IsPrimary && !_isSpare)
-        {
-            AppTitleBar.Title = Strings.Format("TabWindowTitle", open.Title);
-        }
     }
 
-    // The connection in front tints the title bar and the menu bar, and the title bar names its tags.
     private void ShowCue(OpenConnection? open)
     {
         _cue = open;
         var theme = Root.ActualTheme;
         var tint = open is null ? null : ConnectionCue.Tint(theme, open.Color);
-        ConnectionCue.Paint(AppTitleBar, tint);
+        ConnectionCue.Paint(TitleBarGrid, tint);
         ConnectionCue.Paint(AppMenuBar, tint);
         EnvironmentHost.Child = open is null ? null : ConnectionCue.Label(open.Tags, theme);
         ShowTitleBarEnd();
     }
 
-    // Support TablePro is the workspace's alone; the Connections page has its own link, and the Help menu keeps it.
+    private void UpdateCaptionPadding()
+    {
+        var scale = WindowInterop.Scale(this);
+        var rightInset = AppWindow.TitleBar.RightInset;
+        var padding = rightInset > 0 ? rightInset / scale : 138;
+        DragRegion.Padding = new Thickness(0, 0, padding, 0);
+    }
+
     private void ShowTitleBarEnd()
     {
         SupportButton.Visibility = _cue is not null
-            && AppTitleBar.ActualWidth >= SupportButtonMinimumWidth
+            && TitleBarGrid.ActualWidth >= SupportButtonMinimumWidth
             && SupportPrompt.Shows(_workbench.HasPaid)
             ? Visibility.Visible
             : Visibility.Collapsed;
-        AppTitleBar.RightHeader = EnvironmentHost.Child is null && SupportButton.Visibility == Visibility.Collapsed
-            ? null
-            : TitleBarEnd;
     }
 
     private void ShowHome()
@@ -1426,12 +1458,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
 
         var visible = _open.Count > 0;
         Rail.IsPaneVisible = visible;
-        AppTitleBar.IsPaneToggleButtonVisible = visible;
         _home.SetSettingsButtonVisible(!visible);
-        if (!visible && ReferenceEquals(Rail.Content, _settings))
-        {
-            AppTitleBar.IsBackButtonVisible = true;
-        }
     }
 
     // Disconnect asks about held transactions in either window, and about a running query in neither, as Reconnect.
@@ -1443,19 +1470,19 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             return;
         }
 
-        if (!await ConfirmDisconnectAsync(open))
+        var wasShown = false;
+        if (!await LetGoAsync(open, keepTabs: false, leaving: () =>
+            {
+                wasShown = ReferenceEquals(Rail.Content, open.View);
+                if (wasShown)
+                {
+                    open.View.Leave();
+                }
+            }))
         {
             return;
         }
 
-        DropSpare();
-        var wasShown = ReferenceEquals(Rail.Content, open.View);
-        if (wasShown)
-        {
-            open.View.Leave();
-        }
-
-        await open.DisconnectAsync();
         _open.Remove(open);
         _linkTargets.Remove(open);
         _drainingLinks.Remove(open);
@@ -1490,8 +1517,87 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
         catch (TableProException exception)
         {
-            open.View.ShowFailed(Strings.Error(exception.Error), exception.Error.Message);
+            await AppLinkDialogs.TellAsync(Root, Strings.Get("EditConnectionTitle"), Strings.Error(exception.Error));
         }
+    }
+
+    // With no saved connection of the person's to hold the choice, a new one to the file starts with it on.
+    private async Task AllowFileAccessAsync(OpenConnection open)
+    {
+        if (open.ConnectionId is not { } id)
+        {
+            if (open.Session is { FilePath: { } path } session && _workbench.Engine(session.EngineId) is { } engine)
+            {
+                ShowForm(null, ConnectionDraft.AllowingFileAccess(path, engine, session.SafeMode), open);
+            }
+
+            return;
+        }
+
+        SavedConnection saved;
+        string? refused = null;
+        try
+        {
+            while (true)
+            {
+                var snapshot = await _workbench.Library.GetSnapshotAsync();
+                if (snapshot.Connections.FirstOrDefault(connection => connection.Id == id) is not { } stored)
+                {
+                    return;
+                }
+
+                // Turned down for the file it still names, so it opens no DuckDB file here and asking again would not end.
+                if (stored.Database == refused)
+                {
+                    await AppLinkDialogs.TellAsync(
+                        Root, Strings.Get("AllowFileAccessFailedTitle"), Strings.Get("Error_storage_connection_file_moved"));
+                    return;
+                }
+
+                if (!await ConfirmFileAccessAsync(stored))
+                {
+                    return;
+                }
+
+                // The person allows one file, so a connection edited to another while the question showed asks again.
+                if (await _workbench.Library.AllowFileAccessAsync(id, stored.Database) is { } allowed)
+                {
+                    saved = allowed;
+                    break;
+                }
+
+                refused = stored.Database;
+            }
+        }
+        catch (TableProException exception)
+        {
+            await AppLinkDialogs.TellAsync(
+                Root, Strings.Get("AllowFileAccessFailedTitle"), Strings.Error(exception.Error));
+            return;
+        }
+
+        _workbench.NotifyLibraryChanged();
+        _primary.ShowOpenDifferently(saved);
+        await ReconnectAsync(open);
+    }
+
+    private async Task<bool> ConfirmFileAccessAsync(SavedConnection connection)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            RequestedTheme = Root.ActualTheme,
+            Title = Strings.Get("AllowFileAccessTitle"),
+            Content = new TextBlock
+            {
+                Text = Strings.Format("AllowFileAccessText", connection.Name, connection.Database),
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = Strings.Get("AllowFileAccessConfirm"),
+            CloseButtonText = Strings.Get("Cancel"),
+            DefaultButton = ContentDialogButton.Close,
+        };
+        return await WindowDialogs.ShowAsync(dialog, Root) == ContentDialogResult.Primary;
     }
 
     public void EditTeamConnection(TeamConnectionRow row)
@@ -1541,18 +1647,21 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     }
 
     // A draft from a URL goes to the new connection's form, open or not, which then shows what the URL names.
-    private void ShowForm(SavedConnection? existing, ConnectionDraft? draft = null)
+    // One that allows a file access has a form of its own, so it never replaces what the person is typing.
+    private void ShowForm(SavedConnection? existing, ConnectionDraft? draft = null, OpenConnection? allowing = null)
     {
         if (!IsPrimary)
         {
-            _primary.ShowForm(existing, draft);
+            _primary.ShowForm(existing, draft, allowing);
             return;
         }
 
-        var key = ConnectionFormWindow.Keys(existing?.Id);
+        var key = allowing is null
+            ? ConnectionFormWindow.Keys(existing?.Id)
+            : ConnectionFormWindow.FileAccessKeys(allowing.Origin);
         if (_forms.TryGetValue(key, out var shown))
         {
-            if (draft is not null)
+            if (draft is not null && allowing is null)
             {
                 shown.ShowDraft(draft);
             }
@@ -1564,12 +1673,20 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         var form = new ConnectionFormWindow(_workbench, this, existing, draft);
         _forms[key] = form;
         form.Closed += (_, _) => _forms.Remove(key);
-        form.Completed += async (_, result) => await OnFormCompletedAsync(result);
+        form.Completed += async (_, result) => await OnFormCompletedAsync(result, allowing);
         form.Activate();
     }
 
-    private async Task OnFormCompletedAsync(FormResult result)
+    private async Task OnFormCompletedAsync(FormResult result, OpenConnection? allowing)
     {
+        // The window kept ready for a dragged tab shows what its source showed before the save.
+        DropSpare();
+        foreach (var each in allowing is null ? [] : OpenedAlone(result.Saved, allowing))
+        {
+            each.Become(result.Saved);
+            SessionChanged();
+        }
+
         // Each database the connection is open in takes the new name, and with Connect each connects again.
         foreach (var each in _open.Where(item => item.Matches(result.Saved.Id, null)))
         {
@@ -1587,7 +1704,23 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             RestartConnects(result.Saved);
         }
 
-        await ApplySafeModeAsync(result.Saved, reconnecting);
+        var crossed = SetSafeMode(result.Saved);
+        if (!result.Connect && crossed.Count == 0)
+        {
+            // A save alone reconnects nothing, so a session still open another way says so.
+            ShowOpenDifferently(result.Saved);
+            return;
+        }
+
+        if (IsHeldAnotherWay(result.Saved))
+        {
+            await FollowOneWayAsync(result);
+            return;
+        }
+
+        crossed.RemoveAll(each =>
+            ReferenceEquals(each.Open, reconnecting) || each.Open.State != ConnectionState.Connected);
+        await ReconnectCrossedAsync(crossed, result.Saved);
         if (!result.Connect)
         {
             return;
@@ -1595,38 +1728,35 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
 
         if (reconnecting is not null)
         {
-            if (!await ConfirmDisconnectAsync(reconnecting, offerSave: result.Saved.SafeMode != SafeMode.ReadOnly))
+            if (!await LetGoAsync(reconnecting, offerSave: result.Saved.SafeMode != SafeMode.ReadOnly))
             {
                 ShowChangesOnConnect(reconnecting, result.Saved);
                 return;
             }
-
-            DropSpare();
-            await reconnecting.DisconnectAsync(keepTabs: true);
         }
 
         Connect(result.Saved);
-        await ReconnectDatabasesAsync(result.Saved);
+        ShowOpenDifferently(result.Saved);
+        await ReconnectDatabasesAsync(result.Saved, [.. crossed.Select(each => each.Open)]);
     }
 
     // The connection's other databases connect again with what was saved too, each keeping its database and its tabs.
-    private async Task ReconnectDatabasesAsync(SavedConnection saved)
+    private async Task ReconnectDatabasesAsync(SavedConnection saved, List<OpenConnection> asked)
     {
         var databases = _open
             .Where(item => item.Matches(saved.Id, null)
                 && item.Database is not null
+                && !asked.Contains(item)
                 && item.State is ConnectionState.Connected or ConnectionState.Failed)
             .ToList();
         foreach (var each in databases)
         {
-            if (!await ConfirmDisconnectAsync(each, offerSave: saved.SafeMode != SafeMode.ReadOnly))
+            if (!await LetGoAsync(each, offerSave: saved.SafeMode != SafeMode.ReadOnly))
             {
                 ShowChangesOnConnect(each, saved);
                 continue;
             }
 
-            DropSpare();
-            await each.DisconnectAsync(keepTabs: true);
             await each.ConnectAsync();
         }
 
@@ -1635,6 +1765,172 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             && _open.FirstOrDefault(item => item.Matches(saved.Id, null) && item.Database is null) is { } own)
         {
             Select(own);
+        }
+    }
+
+    // DuckDB holds a file open one way for the whole app, with or without access to other files and read only or not.
+    private bool OpensOneWay(SavedConnection saved) => _workbench.Engine(saved.EngineId) is { OffersFileAccess: true };
+
+    // Any other change leaves the windows that share the file alone, with their temporary tables and their runs.
+    private bool IsHeldAnotherWay(SavedConnection saved) =>
+        OpensOneWay(saved) && OpenElsewhere(saved, concerned: _ => false) is not null;
+
+    private async Task FollowOneWayAsync(FormResult result)
+    {
+        var saved = result.Saved;
+        if (!await ReopenTogetherAsync(saved) || !result.Connect)
+        {
+            return;
+        }
+
+        if (_open.FirstOrDefault(item => item.Matches(saved.Id, null) && item.Database is null) is { } own)
+        {
+            Select(own);
+        }
+        else
+        {
+            Connect(saved);
+        }
+    }
+
+    // Every window lets go of the file before any opens it again, or none does.
+    private async Task<bool> ReopenTogetherAsync(SavedConnection saved)
+    {
+        List<MainWindow> windows = [this, .. _tabWindows];
+        bool Concerned(OpenConnection open) => open.Matches(saved.Id, null);
+
+        // A question another window still asks, as Save does about its statements, is answered before its tabs can go.
+        if (_checkingClose
+            || windows.Any(window => window._open.Any(Concerned) && WindowDialogs.IsOpen(window.Content.XamlRoot)))
+        {
+            ShowChangesOnConnect(saved);
+            return false;
+        }
+
+        List<OpenConnection> holding;
+        _checkingClose = true;
+        RefreshTabTransfers();
+        try
+        {
+            DropSpare();
+            if (OpenElsewhere(saved, Concerned) is { } other)
+            {
+                Activate();
+                ShowChangesOnConnect(saved);
+                await AppLinkDialogs.TellAsync(
+                    Root,
+                    Strings.Format("DatabaseOpenElsewhereTitle", other.Title),
+                    Strings.Format("DatabaseOpenElsewhereText", other.Title));
+                return false;
+            }
+
+            if (!await ConfirmTabsAsync(windows, [], Concerned, offerSave: saved.SafeMode != SafeMode.ReadOnly))
+            {
+                ShowChangesOnConnect(saved);
+                return false;
+            }
+
+            holding = [.. windows
+                .SelectMany(window => window._open)
+                .Where(open => Concerned(open) && open.State != ConnectionState.NotConnected)];
+            foreach (var open in holding)
+            {
+                await open.DisconnectAsync(keepTabs: true);
+            }
+        }
+        finally
+        {
+            _checkingClose = false;
+            RefreshTabTransfers();
+        }
+
+        SessionChanged();
+        foreach (var open in holding)
+        {
+            // A window can close while another connects.
+            if (AllWindows.Any(window => !window._closing && window._open.Contains(open)))
+            {
+                await open.ConnectAsync();
+            }
+        }
+
+        return true;
+    }
+
+    // The workspace file access was asked from becomes the connection saved for it, in each window it is open in.
+    private List<OpenConnection> OpenedAlone(SavedConnection saved, OpenConnection allowing)
+    {
+        List<MainWindow> windows = [this, .. _tabWindows];
+        var all = windows.SelectMany(window => window._open).ToList();
+        if (saved.AllowsFileAccess != true || all.Any(open => open.Matches(saved.Id, null)))
+        {
+            return [];
+        }
+
+        var wanted = FileHold.Of(saved);
+        return [.. all.Where(open => open.ConnectionId is null && open.IsSame(allowing.Origin) && RunsOnlyOn(open))];
+
+        // One tab on another file would send its statements to this one once the workspace reconnects.
+        bool RunsOnlyOn(OpenConnection open) =>
+            HoldsOf(open, saved).ToList() is { Count: > 0 } holds && holds.TrueForAll(wanted.IsOf);
+    }
+
+    // A workspace, but for those the caller reconnects, that holds the file open a way the connection does not.
+    private OpenConnection? OpenElsewhere(SavedConnection saved, Func<OpenConnection, bool> concerned)
+    {
+        var wanted = FileHold.Of(saved);
+        List<MainWindow> windows = [this, .. _tabWindows];
+        return windows.SelectMany(window => window._open)
+            .FirstOrDefault(open => !concerned(open) && HoldsOf(open, saved).Any(hold => hold.KeepsOut(wanted)));
+    }
+
+    private static IEnumerable<FileHold> HoldsOf(OpenConnection open, SavedConnection saved) =>
+        open.View.Sessions
+            .Where(session => session.EngineId == saved.EngineId)
+            .Select(FileHold.Of)
+            .OfType<FileHold>();
+
+    private bool OpensDifferently(OpenConnection open, SavedConnection saved) =>
+        OpensOneWay(saved) && HoldsOf(open, saved).Any(hold => !hold.IsAs(FileHold.Of(saved)));
+
+    private void ShowOpenDifferently(SavedConnection saved)
+    {
+        List<MainWindow> windows = [this, .. _tabWindows];
+        foreach (var open in windows.SelectMany(window => window._open)
+            .Where(open => open.Matches(saved.Id, null) && OpensDifferently(open, saved)))
+        {
+            ShowChangesOnConnect(open, saved);
+        }
+    }
+
+    // Reconnecting one window alone would find the file still held the old way by another.
+    private async Task<SavedConnection?> SavedToReopenAsync(OpenConnection open)
+    {
+        if (open.ConnectionId is not { } id)
+        {
+            return null;
+        }
+
+        try
+        {
+            var saved = (await _workbench.Library.GetSnapshotAsync()).Connections
+                .FirstOrDefault(connection => connection.Id == id);
+            return saved is not null && IsHeldAnotherWay(saved) ? saved : null;
+        }
+        catch (TableProException)
+        {
+            // The connect reads the library again and words what failed.
+            return null;
+        }
+    }
+
+    private void ShowChangesOnConnect(SavedConnection saved)
+    {
+        List<MainWindow> windows = [this, .. _tabWindows];
+        foreach (var open in windows.SelectMany(window => window._open)
+            .Where(open => open.Session is not null && open.Matches(saved.Id, null)))
+        {
+            ShowChangesOnConnect(open, saved);
         }
     }
 
@@ -1650,9 +1946,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     }
 
     // A saved level reaches every window's open sessions of the connection at once, as on Linux. Read only is set
-    // as a connection opens, so a change across it reconnects once held transactions may go, or waits for the next
-    // connect.
-    private async Task ApplySafeModeAsync(SavedConnection saved, OpenConnection? reconnecting)
+    // as a connection opens, so the sessions a change crosses it on come back, for a reconnect.
+    private List<(MainWindow Window, OpenConnection Open)> SetSafeMode(SavedConnection saved)
     {
         var crossed = new List<(MainWindow Window, OpenConnection Open)>();
         List<MainWindow> windows = [this, .. _tabWindows];
@@ -1660,30 +1955,35 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         {
             foreach (var each in window._open.Where(item => item.Matches(saved.Id, null)))
             {
-                if (each.Session is not { } session)
+                var kept = each.View.Sessions.Where(session => !session.SetSafeMode(saved.SafeMode)).ToList();
+                if (kept.Count == 0)
                 {
-                    continue;
-                }
+                    if (!OpensDifferently(each, saved))
+                    {
+                        each.View.HideChangesOnConnect();
+                    }
 
-                if (session.SetSafeMode(saved.SafeMode))
-                {
-                    each.View.HideChangesOnConnect();
                     continue;
                 }
 
                 // Until a new connection opens read only, every write on this one is asked about.
                 if (saved.SafeMode == SafeMode.ReadOnly)
                 {
-                    _ = session.SetSafeMode(SafeMode.ConfirmWrites);
+                    foreach (var session in kept)
+                    {
+                        _ = session.SetSafeMode(SafeMode.ConfirmWrites);
+                    }
                 }
 
-                if (!ReferenceEquals(each, reconnecting))
-                {
-                    crossed.Add((window, each));
-                }
+                crossed.Add((window, each));
             }
         }
 
+        return crossed;
+    }
+
+    private static async Task ReconnectCrossedAsync(List<(MainWindow Window, OpenConnection Open)> crossed, SavedConnection saved)
+    {
         foreach (var (window, each) in crossed)
         {
             if (each.State != ConnectionState.Connected)
@@ -1692,10 +1992,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             }
 
             // Pending edits are not written on a connection the user is making read only.
-            if (await window.ConfirmDisconnectAsync(each, offerSave: saved.SafeMode != SafeMode.ReadOnly))
+            if (await window.LetGoAsync(each, offerSave: saved.SafeMode != SafeMode.ReadOnly))
             {
-                DropSpare();
-                await each.DisconnectAsync(keepTabs: true);
                 await each.ConnectAsync();
             }
             else
@@ -1705,8 +2003,37 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
     }
 
-    private static void ShowChangesOnConnect(OpenConnection open, SavedConnection saved) =>
-        open.View.ShowChangesOnConnect(saved.SafeMode == SafeMode.ReadOnly && open.Session is { IsReadOnly: false });
+    private static void ShowChangesOnConnect(OpenConnection open, SavedConnection saved)
+    {
+        var writable = open.View.Sessions.Where(session => !session.IsReadOnly).ToList();
+        open.View.ShowChangesOnConnect(
+            saved.SafeMode == SafeMode.ReadOnly
+            && writable.Count > 0
+            && writable.TrueForAll(session => session.SafeMode == SafeMode.ConfirmWrites));
+    }
+
+    // Nothing is edited from the first question until the workspace let go, or the edit would go unasked.
+    private async Task<bool> LetGoAsync(
+        OpenConnection open, bool offerSave = true, bool keepTabs = true, Action? leaving = null)
+    {
+        open.View.HoldEditing(open, held: true);
+        try
+        {
+            if (!await ConfirmDisconnectAsync(open, offerSave))
+            {
+                return false;
+            }
+
+            _primary.DropSpare();
+            leaving?.Invoke();
+            await open.DisconnectAsync(keepTabs);
+            return true;
+        }
+        finally
+        {
+            open.View.HoldEditing(open, held: false);
+        }
+    }
 
     // Disconnecting ends each tab's own connection and its pending edits, so both are asked about first, as closing a
     // tab asks. The connection shows first, since the question names one of its tabs.
@@ -1752,27 +2079,153 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         }
     }
 
-    private void OnBackRequested(TitleBar sender, object args)
+    private void OnTitleBarAddTab(TabView sender, object args)
     {
-        if (Rail.Content is SetupView setup)
+        if (Workspace is { } workspace)
         {
-            setup.Back();
+            workspace.NewQueryTab();
             return;
         }
 
-        if (Rail.Content is KeyboardShortcutsView or AccountKeysView or TeamKeysView or SyncApprovalsView)
+        if (_front is { } front)
         {
-            Show(Settings());
-            return;
-        }
-
-        if (_home is not null)
-        {
-            Show(_home);
+            Select(front);
+            front.View.NewQueryTab();
         }
     }
 
-    private void OnPaneToggleRequested(TitleBar sender, object args) => Rail.IsPaneOpen = !Rail.IsPaneOpen;
+#pragma warning disable CA1822 // XAML event handler
+    private void OnTitleBarTabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
+#pragma warning restore CA1822
+    {
+        if (args.Tab is TabViewItem item && TabManager.HolderOf(item) is { } workspace)
+        {
+            workspace.CloseTab(item);
+        }
+    }
+
+    private void OnTitleBarTabSelectionChanged(object sender, SelectionChangedEventArgs args)
+    {
+        foreach (var removed in args.RemovedItems.OfType<TabViewItem>()
+            .Select(WorkspaceView.HolderOf).OfType<WorkspaceView>().Distinct())
+        {
+            removed.ShowActiveTabContent();
+        }
+
+        if (args.AddedItems.Count == 0)
+        {
+            Workspace?.ShowActiveTabContent();
+            return;
+        }
+
+        if (args.AddedItems[0] is TabViewItem item && TabManager.HolderOf(item) is { } workspace)
+        {
+            var open = _open.FirstOrDefault(o => ReferenceEquals(o.View, workspace));
+            if (open is not null && !ReferenceEquals(open, _front))
+            {
+                Show(open);
+            }
+
+            workspace.ActiveTabSelected();
+        }
+    }
+
+    private void OnTitleBarTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
+    {
+        var source = args.Tabs.OfType<TabViewItem>().Select(WorkspaceView.HolderOf).FirstOrDefault();
+        source?.TearOutWindowRequested(args);
+    }
+
+    private void OnTitleBarTabTearOutRequested(TabView sender, TabViewTabTearOutRequestedEventArgs args)
+    {
+        foreach (var tab in args.Tabs.OfType<TabViewItem>())
+        {
+            WorkspaceView.HolderOf(tab)?.TearOutRequested(tab);
+        }
+    }
+
+    private void OnTitleBarExternalTornOutTabsDropping(TabView sender, TabViewExternalTornOutTabsDroppingEventArgs args)
+    {
+        var dragged = args.Tabs.OfType<TabViewItem>().ToList();
+        var (target, _) = DropTarget(sender, args.DropIndex, dragged);
+        args.AllowDrop = target is not null;
+    }
+
+    private void OnTitleBarExternalTornOutTabsDropped(TabView sender, TabViewExternalTornOutTabsDroppedEventArgs args)
+    {
+        var dragged = args.Tabs.OfType<TabViewItem>().ToList();
+        var (target, index) = DropTarget(sender, args.DropIndex, dragged);
+        target?.ReceiveTornTabs(dragged, index);
+    }
+
+    private (WorkspaceView? Target, int Index) DropTarget(
+        TabView strip, int dropIndex, List<TabViewItem> dragged)
+    {
+        var items = strip.TabItems.OfType<TabViewItem>().ToList();
+        if (items.Count == 0 || dragged.Count == 0)
+        {
+            return (null, 0);
+        }
+
+        dropIndex = Math.Clamp(dropIndex, 0, items.Count);
+        foreach (var candidate in _open.Select(open => open.View).Distinct())
+        {
+            if (!candidate.AcceptsTornTabs(dragged))
+            {
+                continue;
+            }
+
+            var own = items.Where(item => ReferenceEquals(TabManager.HolderOf(item), candidate)).ToList();
+            if (own.Count == 0)
+            {
+                continue;
+            }
+
+            var first = items.IndexOf(own[0]);
+            var last = items.IndexOf(own[^1]);
+            if (dropIndex < first || dropIndex > last + 1)
+            {
+                continue;
+            }
+
+            return (candidate, own.Count(item => items.IndexOf(item) < dropIndex));
+        }
+
+        return (null, 0);
+    }
+
+    private static void CollapseTabContent(TabView tabs)
+    {
+        for (var i = 0; i < Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(tabs); i++)
+        {
+            var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(tabs, i);
+            if (child is Border border && border.Name == "TabContentBorder")
+            {
+                border.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (child is FrameworkElement fe)
+            {
+                CollapseTabContentInner(fe);
+            }
+        }
+    }
+
+    private static void CollapseTabContentInner(DependencyObject parent)
+    {
+        for (var i = 0; i < Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+            if (child is Border border && border.Name == "TabContentBorder")
+            {
+                border.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            CollapseTabContentInner(child);
+        }
+    }
 
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
@@ -1854,13 +2307,19 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
     }
 
     // Held transactions and unsaved changes, tab by tab in every window; a save chosen there runs before the close.
-    private static async Task<bool> ConfirmTabsAsync(List<MainWindow> windows, HashSet<IWorkspaceTab> confirmed)
+    private static async Task<bool> ConfirmTabsAsync(
+        List<MainWindow> windows,
+        HashSet<IWorkspaceTab> confirmed,
+        Func<OpenConnection, bool>? only = null,
+        bool offerSave = true)
     {
-        while (windows.SelectMany(window => window._open).Any(open => open.View.HasUnconfirmed(confirmed)))
+        bool Asks(OpenConnection open) => only?.Invoke(open) != false && open.View.HasUnconfirmed(confirmed);
+
+        while (windows.SelectMany(window => window._open).Any(Asks))
         {
             foreach (var window in windows)
             {
-                foreach (var open in window._open.Where(open => open.View.HasUnconfirmed(confirmed)).ToList())
+                foreach (var open in window._open.Where(Asks).ToList())
                 {
                     window.Activate();
                     if (window.IsPrimary)
@@ -1872,7 +2331,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
                         window.Show(open);
                     }
 
-                    if (!await open.View.ConfirmCloseAsync(confirmed))
+                    if (!await open.View.ConfirmCloseAsync(confirmed, offerSave))
                     {
                         return false;
                     }
@@ -1941,6 +2400,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
             foreach (var open in window._open)
             {
                 open.View.UpdateTearOut();
+                open.View.HoldEditing(_primary, _primary._checkingClose);
             }
 
             window.UpdateCommands();
@@ -2237,9 +2697,11 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
 
     private void UpdateCommands()
     {
-        var workspace = Workspace;
+        // A save the close waits for can still be stopped; nothing else starts until its questions are over.
+        var running = Workspace?.ActiveTab;
+        var workspace = Workspace is { EditingHeld: false } free ? free : null;
         var tab = workspace?.ActiveTab;
-        var front = Rail.Content is WorkspaceView ? _front : null;
+        var front = Rail.Content is WorkspaceView { EditingHeld: false } ? _front : null;
         MenuNewQueryTab.IsEnabled = workspace is not null;
         ShowTerminalCommands(workspace, tab);
         MenuCloseTab.IsEnabled = tab is not null;
@@ -2273,7 +2735,7 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         MenuRun.IsEnabled = tab is QueryTabView { IsRunning: false } or TableTabView { IsRunning: false };
         MenuRunStatement.IsEnabled = tab is QueryTabView { IsRunning: false };
         MenuFormatQuery.IsEnabled = tab?.Editor is { CanFormat: true };
-        MenuStop.IsEnabled = tab is QueryTabView { IsRunning: true } or TableTabView { IsRunning: true }
+        MenuStop.IsEnabled = running is QueryTabView { IsRunning: true } or TableTabView { IsRunning: true }
             or KeyTabView { IsRunning: true } or ProcessesTabView { IsRunning: true };
         var editor = tab?.Editor is not null;
         MenuSwitchDatabase.IsEnabled = workspace?.CanSwitchDatabase ?? false;
@@ -2433,6 +2895,8 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
         _paletteCommands = invoke;
         items.AddRange(commands);
 
+        items.AddRange(PaletteSettings.Build());
+
         model.SetItems(items);
     }
 
@@ -2474,6 +2938,10 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
                 break;
             case PaletteItemKind.History when e.Item.HistoryId is { } id:
                 _ = OpenPastQueryAsync(e.Item, id);
+                break;
+            case PaletteItemKind.Setting when e.Item.Action is { } cardKey:
+                ShowSettings();
+                Settings().ShowCard(cardKey);
                 break;
             default:
                 Workspace?.CommitPalette(e.Item, e.Intent);
@@ -2871,10 +3339,22 @@ public sealed partial class MainWindow : Window, IShell, IWorkspaceHost
 
     private async void OnReconnect(object sender, RoutedEventArgs e)
     {
-        if (_front is { } open && await ConfirmDisconnectAsync(open))
+        if (_front is { } open)
         {
-            _primary.DropSpare();
-            await open.DisconnectAsync(keepTabs: true);
+            await ReconnectAsync(open);
+        }
+    }
+
+    private async Task ReconnectAsync(OpenConnection open)
+    {
+        if (await _primary.SavedToReopenAsync(open) is { } saved)
+        {
+            await _primary.ReopenTogetherAsync(saved);
+            return;
+        }
+
+        if (await LetGoAsync(open))
+        {
             await open.ConnectAsync(byPerson: true);
         }
     }

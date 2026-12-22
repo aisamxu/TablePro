@@ -307,9 +307,10 @@ async fn a_new_machine_starts_signed_out_and_the_app_is_told() {
     let profile = opened.service.profile().await;
 
     assert_eq!(opened.service.status().state, AccountStateTag::SignedOut);
+    // This personal build reports every feature as available while the account stays signed out.
     assert_eq!(
         opened.service.feature_access("shared_links".to_owned()),
-        FeatureAccessTag::SignedOut
+        FeatureAccessTag::Available
     );
     assert_eq!(profile.unwrap_err().code(), "account.signed_out");
 }

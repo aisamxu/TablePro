@@ -8,6 +8,7 @@ import os
 
 enum PasswordSource: Codable, Hashable, Sendable {
     case file(path: String)
+    case jumpserver(path: String, instance: String)
     case env(variable: String)
     case command(shell: String, reuseSeconds: Int? = nil)
     case onePassword(reference: String)
@@ -21,11 +22,11 @@ enum PasswordSource: Codable, Hashable, Sendable {
     private static let logger = Logger(subsystem: "com.TablePro", category: "PasswordSource")
 
     private enum CodingKeys: String, CodingKey {
-        case kind, path, variable, shell, reuseSeconds, reference, field, secretId, jsonKey
+        case kind, path, instance, variable, shell, reuseSeconds, reference, field, secretId, jsonKey
     }
 
     private enum Kind: String {
-        case file, env, command, onePassword, vault, awsSecretsManager, vaultDatabaseRole
+        case file, jumpserver, env, command, onePassword, vault, awsSecretsManager, vaultDatabaseRole
     }
 
     init(from decoder: Decoder) throws {
@@ -34,6 +35,11 @@ enum PasswordSource: Codable, Hashable, Sendable {
         switch kind {
         case Kind.file.rawValue:
             self = .file(path: try container.decode(String.self, forKey: .path))
+        case Kind.jumpserver.rawValue:
+            self = .jumpserver(
+                path: try container.decode(String.self, forKey: .path),
+                instance: try container.decode(String.self, forKey: .instance)
+            )
         case Kind.env.rawValue:
             self = .env(variable: try container.decode(String.self, forKey: .variable))
         case Kind.command.rawValue:
@@ -70,6 +76,10 @@ enum PasswordSource: Codable, Hashable, Sendable {
         case let .file(path):
             try container.encode(Kind.file.rawValue, forKey: .kind)
             try container.encode(path, forKey: .path)
+        case let .jumpserver(path, instance):
+            try container.encode(Kind.jumpserver.rawValue, forKey: .kind)
+            try container.encode(path, forKey: .path)
+            try container.encode(instance, forKey: .instance)
         case let .env(variable):
             try container.encode(Kind.env.rawValue, forKey: .kind)
             try container.encode(variable, forKey: .variable)
@@ -106,6 +116,13 @@ enum PasswordSource: Codable, Hashable, Sendable {
     var withoutReuse: PasswordSource {
         guard case .command(let shell, _) = self else { return self }
         return .command(shell: shell)
+    }
+
+    // The ad-hoc signed build cannot read the signed app's Keychain integrity key, so an existing profile seal reads as
+    // untrusted. A JumpServer source only reads a user-owned JSON file and runs nothing, so the seal is not needed.
+    var readsOnlyJumpServerFile: Bool {
+        if case .jumpserver = self { return true }
+        return false
     }
 
     /// Decodes a password source from a connection container, treating a present-but-malformed

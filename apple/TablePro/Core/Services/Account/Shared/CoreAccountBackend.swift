@@ -96,8 +96,9 @@ nonisolated internal final class CoreAccountBackend: AccountBackend, SyncAccount
     }
 
     func featureAccess(code: String) -> ProFeatureAccess {
-        guard let service else { return .signedOut }
-        return CoreAccountMapping.access(service.featureAccess(feature: code))
+        // This personal build unlocks every feature even before the core account opens or when it fails to open.
+        _ = code
+        return .available
     }
 
     func planFor(code: String) -> String? {

@@ -261,8 +261,10 @@ impl AccountService {
     }
 
     // From the entitlement's feature codes only: the app knows no plan or tier.
+    // This personal build always reports Available, while keeping the parameter so the UniFFI signature stays unchanged.
     pub fn feature_access(&self, feature: String) -> FeatureAccessTag {
-        self.status.borrow().feature_access(&feature, Utc::now()).into()
+        let _ = feature;
+        FeatureAccessTag::Available
     }
 
     // The plan code (`starter`, `team`) of the smallest plan the server's catalog says unlocks the feature, for a gate

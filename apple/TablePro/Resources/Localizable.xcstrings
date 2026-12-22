@@ -6245,6 +6245,10 @@
         }
       }
     },
+    "%@ holds text the server sent in a form that could not be read, so the row cannot be found." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "%@ holds values that cannot be compared, so the row cannot be found again." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
@@ -8634,6 +8638,10 @@
     },
     "%@ takes rows from two files, so Delete existing rows before import would remove the first file's rows." : {
 
+    },
+    "%@ The connection was closed, so the transaction was rolled back." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "%@ to %@ characters" : {
       "localizations" : {
@@ -22020,6 +22028,10 @@
         }
       }
     },
+    "A client certificate needs its private key file." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "A Cloudflare tunnel already exists for connection: %@" : {
       "localizations" : {
         "fr" : {
@@ -25889,6 +25901,10 @@
     "A transaction is still open on this connection. Commit or roll it back." : {
 
     },
+    "A transfer is reading this database. Try again once it ends." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "A tunnel forwards one address, and the node Sentinel names is on the server's own network, so Sentinel mode cannot run through one. Connect to a data node directly, or turn the tunnel off." : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -26004,6 +26020,9 @@
     "A value holds a NUL character, which a command line cannot carry." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
+    },
+    "A value holds text the server sent in a form that could not be read, so the row cannot be restored exactly." : {
+
     },
     "A value in the file that means no value (NULL), for example \\N." : {
       "extractionState" : "manual",
@@ -33873,6 +33892,10 @@
         }
       }
     },
+    "Allow File Access" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Allow NULL" : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -35398,6 +35421,10 @@
     },
     "An earlier change from this Mac just reached the server, so nothing new started. Check your keys, then try again if you still need to." : {
 
+    },
+    "An earlier page stopped at the read limit before it was complete. Refresh that page until it completes, then move past it." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "An empty list was started. Nothing was deleted: the old file was kept as “%@”." : {
       "localizations" : {
@@ -47597,6 +47624,10 @@
         }
       }
     },
+    "Built in" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Built-in" : {
       "localizations" : {
         "fr" : {
@@ -53594,6 +53625,9 @@
       }
     },
     "Check Constraint" : {
+
+    },
+    "Check constraint %@ is not enforced on existing rows. Changing it here would drop it and add it back enforced, so change it in SQL instead." : {
 
     },
     "Check constraint must have a name and an expression" : {
@@ -78733,6 +78767,9 @@
     "Couldn't Open redis-cli" : {
 
     },
+    "Couldn't Open Referenced Row" : {
+
+    },
     "Couldn't Open sqlcmd" : {
 
     },
@@ -80028,6 +80065,9 @@
           }
         }
       }
+    },
+    "Couldn't Reconnect" : {
+
     },
     "Couldn't refresh" : {
       "localizations" : {
@@ -84922,6 +84962,14 @@
     "Cycle" : {
 
     },
+    "Dameng cannot add IDENTITY to an existing column or remove it from one." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "Dameng cannot change the seed or increment of an existing IDENTITY column." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Dameng cannot store a text value that contains a null character." : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -84933,6 +84981,10 @@
           }
         }
       }
+    },
+    "Dameng created the object with compilation errors, so it is invalid and every call to it fails. Fix the code and run it again." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "Dameng did not return the table definition." : {
       "extractionState" : "manual",
@@ -99329,6 +99381,10 @@
           }
         }
       }
+    },
+    "DuckDB did not switch to the database %@. A schema of the same name in the current database takes its place." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "DuckDB opened %d catalogs and none of them is current" : {
       "extractionState" : "manual",
@@ -135962,6 +136018,9 @@
         }
       }
     },
+    "It applies to “%@” only, not to another file this connection opens later. Turn it on only for a database you trust. TablePro reconnects to apply it." : {
+
+    },
     "It asked for your keys at %@. Approve it only if you're signing in to it right now." : {
 
     },
@@ -136849,6 +136908,10 @@
           }
         }
       }
+    },
+    "its trigger %@ could not be read, so the table is left out" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "Its uncommitted changes are discarded." : {
 
@@ -182019,6 +182082,10 @@
       "extractionState" : "manual",
       "generatesSymbol" : false
     },
+    "Packages" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Page" : {
       "localizations" : {
         "fr" : {
@@ -184416,6 +184483,9 @@
           }
         }
       }
+    },
+    "Passwords are shown as %@. Save Changes sends the ones you typed. Fill them in if you copy the SQL or open it in the editor." : {
+
     },
     "Passwords go to the team once an owner or admin confirms your keys. Publish again after that." : {
 
@@ -198242,6 +198312,10 @@
         }
       }
     },
+    "Reading definitions: %1$lld of %2$lld" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Reading Privileges…" : {
       "localizations" : {
         "fr" : {
@@ -198361,6 +198435,14 @@
           }
         }
       }
+    },
+    "Reading stopped at the read limit before every partition was read, so the result is incomplete. Run the query again to read further." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "Reading stopped at the read limit, so messages can be missing. Refresh to read further." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "Reading Tables" : {
       "localizations" : {
@@ -211384,6 +211466,26 @@
       "extractionState" : "manual",
       "generatesSymbol" : false
     },
+    "Row %@ in %@ holds text the server sent in a form that could not be read, so the target would get other text." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Row %1$@ in %2$@ holds text the server sent in a form that could not be read, so the target would get other text."
+          }
+        }
+      }
+    },
+    "Row %@ in %@ holds text the target server sent in a form that could not be read, so the update replaces it with the source's text." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Row %1$@ in %2$@ holds text the target server sent in a form that could not be read, so the update replaces it with the source's text."
+          }
+        }
+      }
+    },
     "Row %@ is not an object." : {
       "localizations" : {
         "fr" : {
@@ -222595,6 +222697,10 @@
     },
     "Select a column" : {
 
+    },
+    "Select a database before exporting view %@. With none selected, MySQL writes its definition for the source database." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "Select a database in the sidebar to check its tables." : {
 
@@ -239182,6 +239288,14 @@
         }
       }
     },
+    "SQL Server cannot add IDENTITY to an existing column or remove it from one." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "SQL Server cannot change the seed or increment of an existing IDENTITY column." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "SQL Server counts most emoji as two characters toward an NVARCHAR length, so a value that fills its length with them is refused." : {
       "localizations" : {
         "fr" : {
@@ -247631,6 +247745,14 @@
         }
       }
     },
+    "Synonym" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "Synonyms" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "Syntax" : {
       "extractionState" : "manual",
       "generatesSymbol" : false
@@ -250383,6 +250505,10 @@
         }
       }
     },
+    "TablePro could not find where the body of trigger %@ starts, so it cannot keep the trigger's status in its definition." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "TablePro could not look up “%@” in DNS to find the AWS endpoint it points to. Check the network and try again." : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -252020,6 +252146,10 @@
     },
     "TablePro relaunches to load them and reopens your connections." : {
 
+    },
+    "TablePro reopens this DuckDB database with access to the files you picked, and could not. %@" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "TablePro runs a small query on each open connection so it can notice a dropped one and reconnect before you hit it. Only when I use the connection stops that background traffic, which is what a database that sleeps when idle, or bills per query, needs; TablePro then checks the connection the first time you use it after a pause." : {
       "localizations" : {
@@ -257880,6 +258010,10 @@
         }
       }
     },
+    "The Cassandra driver checks Verify Identity against the server's IP address, and %@ is a host name. Enter the server's IP address, or set SSL Mode to Verify CA." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "The catalog location is not a folder: %@" : {
       "localizations" : {
         "fr" : {
@@ -257933,6 +258067,10 @@
       }
     },
     "The Certificate Fingerprint is not a SHA-256 fingerprint. Enter the 64 hex digits that quack_server_list() shows on the server, with or without colons." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The certificate is not trusted." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
     },
@@ -258062,6 +258200,10 @@
           }
         }
       }
+    },
+    "The check constraint %@ cannot be written as SQL." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "The CHECK on column %@ names column %@, which this save renames. Save the rename on its own first." : {
       "extractionState" : "manual",
@@ -258237,6 +258379,10 @@
           }
         }
       }
+    },
+    "The client key path holds a colon, which PostgreSQL reads as an OpenSSL engine and not as a file. Move or rename the key." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "The client private key could not be read. It may be malformed or in an unsupported format." : {
       "extractionState" : "manual",
@@ -260127,6 +260273,14 @@
         }
       }
     },
+    "The Dameng catalog has more rows than can be read at once." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The Dameng connection closed while the transaction was committing, so whether it committed is unknown. Check the data before running it again." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "The Dameng connection is closed." : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -260186,6 +260340,26 @@
           }
         }
       }
+    },
+    "The Dameng server asks for an encryption TablePro does not support: GMSSL or a COMM_ENCRYPT_NAME cipher. Use ENABLE_ENCRYPT 1 with TLS instead." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The Dameng server certificate was not accepted: %@" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The Dameng server does not offer TLS, and this connection's SSL mode requires it. Set ENABLE_ENCRYPT to 1 on the server, or set the SSL mode to Preferred." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The Dameng server requires TLS. Set the SSL mode to Preferred or higher." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The Dameng server uses TLS only to check certificates (ENABLE_ENCRYPT 2), so the session would not be encrypted. Set ENABLE_ENCRYPT to 1 on the server, or set the SSL mode to Preferred." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "The data changed after it was read." : {
       "extractionState" : "manual",
@@ -260401,6 +260575,10 @@
           }
         }
       }
+    },
+    "The database is in memory, and reopening it would empty it. Reconnect, then try again." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "The database isn't allowed to connect to TablePro at %@ (ORA-24247). A DBA can allow it with DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE and the jdwp privilege." : {
       "extractionState" : "manual",
@@ -260671,6 +260849,10 @@
       "generatesSymbol" : false
     },
     "The default of column %@ is not one SQL expression, so it cannot be written." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The definition of function-based index %@ could not be read." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
     },
@@ -262176,6 +262358,10 @@
         }
       }
     },
+    "The folder holds %@, which is not a regular file or folder. A DuckDB export holds only those." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "The folder with the server's socket, or the socket file. SHOW unix_socket_directories in psql lists the folders." : {
 
     },
@@ -262371,6 +262557,10 @@
         }
       }
     },
+    "The host cannot be passed to MySQL. Use a host name or an IP address, without “=”, “;” or “/”." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "The host is not valid in a URL." : {
       "extractionState" : "manual",
       "generatesSymbol" : false,
@@ -262431,6 +262621,10 @@
       }
     },
     "The identity of column %@ is not a whole-number seed and increment: %@" : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "The identity seed and increment of column %@ could not be read." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
     },
@@ -262950,6 +263144,16 @@
     "The key changed on the server after it was read. Refresh and try again." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
+    },
+    "The key of row %@ in %@ holds text the server sent in a form that could not be read, so the statement could change another row." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "The key of row %1$@ in %2$@ holds text the server sent in a form that could not be read, so the statement could change another row."
+          }
+        }
+      }
     },
     "The key reset ended without changing your keys." : {
 
@@ -267865,6 +268069,9 @@
     "The server computes this column, so it is left out." : {
 
     },
+    "The server could not be read to check this review, so nothing was applied. %@" : {
+
+    },
     "The server couldn't start the debugger." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
@@ -267917,6 +268124,12 @@
     "The server did not say which InfluxDB version it runs." : {
       "extractionState" : "manual",
       "generatesSymbol" : false
+    },
+    "The server did not turn IDENTITY_INSERT off, so TablePro closed the session. It could not confirm whether the rows it wrote were kept. Check the target before you run this again." : {
+
+    },
+    "The server did not turn IDENTITY_INSERT off, so TablePro closed the session. The rows written in its open transaction were rolled back." : {
+
     },
     "The server does not accept encrypted connections but TablePro is configured to require TLS." : {
       "extractionState" : "manual",
@@ -273925,6 +274138,14 @@
         }
       }
     },
+    "This connection keeps SQL from reaching files outside the database, so DuckDB did not open %@. Turn on Allow File Access for the connection to let it." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
+    "This connection keeps SQL from reaching files outside the database. Turn on Allow File Access for the connection to let it." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "This connection link could not be read: %@" : {
 
     },
@@ -275625,6 +275846,10 @@
         }
       }
     },
+    "This DuckDB database defines macros named like DuckDB's own functions: %@. TablePro does not open it, because its own queries would run those macros in their place." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
+    },
     "This element is not valid JSON" : {
       "localizations" : {
         "fr" : {
@@ -276028,6 +276253,10 @@
           }
         }
       }
+    },
+    "This export spans %lld databases or schemas. Create them on the target before you restore it." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "This export spans %lld databases or schemas. Table references are qualified, but CREATE TABLE comes from the server unqualified, so restore it into the matching database or schema." : {
       "extractionState" : "manual",
@@ -276874,6 +277103,9 @@
       }
     },
     "This key change was already settled on this Mac." : {
+
+    },
+    "This key holds text the server sent in a form that could not be read, so its row cannot be found." : {
 
     },
     "This key is a %@, not binary data" : {
@@ -285707,6 +285939,9 @@
         }
       }
     },
+    "Turn it on only for a database you trust. TablePro reconnects to apply it." : {
+
+    },
     "Turn loaded query results into native bar, line, area, and scatter charts." : {
       "localizations" : {
         "fr" : {
@@ -285853,6 +286088,22 @@
           }
         }
       }
+    },
+    "Turn on %@ for “%@”?" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Turn on %1$@ for “%2$@”?"
+          }
+        }
+      }
+    },
+    "Turn On %@…" : {
+
+    },
+    "Turn On and Reconnect" : {
+
     },
     "Turn on Apple Intelligence in System Settings > Apple Intelligence & Siri." : {
 
@@ -286033,6 +286284,9 @@
       }
     },
     "Turned off" : {
+
+    },
+    "Turning on %@ for this connection lets the statement run." : {
 
     },
     "Turning this off needs the Pro plan." : {
@@ -288959,6 +289213,9 @@
       }
     },
     "Unpin Tab" : {
+
+    },
+    "Unreadable text" : {
 
     },
     "unsaved changes" : {
@@ -293216,6 +293473,9 @@
         }
       }
     },
+    "Users, roles or their privileges changed on the server since the list was read. Nothing was applied. Refresh, then review the changes again." : {
+
+    },
     "Uses another copy" : {
 
     },
@@ -295336,6 +295596,10 @@
           }
         }
       }
+    },
+    "Verify CA needs a CA certificate file." : {
+      "extractionState" : "manual",
+      "generatesSymbol" : false
     },
     "Verify CA needs a CA certificate. Choose the CA certificate that signed the server's certificate." : {
       "extractionState" : "manual",

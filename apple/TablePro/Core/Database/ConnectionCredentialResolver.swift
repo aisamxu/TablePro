@@ -89,7 +89,7 @@ enum ConnectionCredentialResolver {
             )
         }
         if let passwordSource = connection.passwordSource {
-            guard connectionStorage.storeIsTrusted else {
+            guard connectionStorage.storeIsTrusted || passwordSource.readsOnlyJumpServerFile else {
                 throw PasswordSourceResolver.ResolutionError.storeNotTrusted
             }
             return try await resolveSource(passwordSource, for: connection, leaseOwner: leaseOwner)
@@ -118,6 +118,10 @@ enum ConnectionCredentialResolver {
         for connection: DatabaseConnection,
         leaseOwner: UUID
     ) async throws -> ResolvedSignIn {
+        if case let .jumpserver(path, instance) = source {
+            let credentials = try PasswordSourceResolver.jumpserverCredentials(path: path, instance: instance)
+            return ResolvedSignIn(username: credentials.username, password: credentials.password)
+        }
         if case .vaultDatabaseRole(let role) = source {
             return try await VaultDatabaseCredentials.shared.signIn(
                 role,
@@ -188,7 +192,7 @@ enum ConnectionCredentialResolver {
             return ResolvedSignIn(username: nil, password: pgpassPassword(for: connection, username: profile.username))
         case .source(let source):
             // A source can name a shell command, or a Vault address to send a token to.
-            guard profileStorage.storeIsTrusted else {
+            guard profileStorage.storeIsTrusted || source.readsOnlyJumpServerFile else {
                 throw PasswordSourceResolver.ResolutionError.profileStoreNotTrusted
             }
             return try await resolveSource(source, for: connection, leaseOwner: leaseOwner)

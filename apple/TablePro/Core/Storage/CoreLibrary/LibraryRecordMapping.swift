@@ -668,6 +668,8 @@ nonisolated enum LibraryRecordMapping {
         switch local {
         case let .file(path)?:
             return .file(path: path)
+        case let .jumpServer(path, instance)?:
+            return .jumpserver(path: path, instance: instance)
         case let .command(shell, reuseSeconds)?:
             return .command(shell: shell, reuseSeconds: reuseSeconds.map(Int.init))
         case nil:
@@ -695,6 +697,8 @@ nonisolated enum LibraryRecordMapping {
         switch source {
         case let .file(path)?:
             return (nil, .file(path: path))
+        case let .jumpserver(path, instance)?:
+            return (nil, .jumpServer(path: path, instance: instance))
         case let .command(shell, reuseSeconds)?:
             return (nil, .command(shell: shell, reuseSeconds: reuseSeconds.map { UInt32(clamping: $0) }))
         case let .env(variable)?:

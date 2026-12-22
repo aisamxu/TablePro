@@ -67,7 +67,7 @@ struct GeneralCredentialsRows: View {
                     context: { store.passwordSourceContext() },
                     leaseOwner: { profile.id },
                     refusal: {
-                        store.services.credentialProfileStorage.storeIsTrusted
+                        store.services.credentialProfileStorage.storeIsTrusted || source.readsOnlyJumpServerFile
                             ? nil : PasswordSourceResolver.ResolutionError.profileStoreNotTrusted
                     }
                 )
@@ -235,7 +235,8 @@ struct GeneralPasswordSourceRows: View {
                 context: { store.passwordSourceContext() },
                 leaseOwner: { store.isNew ? nil : store.connectionId },
                 refusal: {
-                    store.storage.storeIsTrusted ? nil : PasswordSourceResolver.ResolutionError.storeNotTrusted
+                    store.storage.storeIsTrusted || source.readsOnlyJumpServerFile
+                        ? nil : PasswordSourceResolver.ResolutionError.storeNotTrusted
                 }
             )
         }

@@ -268,7 +268,7 @@ let package = Package(
         ),
         .target(
             name: "TableProConnectionLibrary",
-            dependencies: [],
+            dependencies: ["TableProDuckDBCore"],
             path: "Sources/TableProConnectionLibrary"
         ),
         .target(
@@ -613,7 +613,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TableProPluginKitTests",
-            dependencies: ["TableProPluginKit", "TableProSQLQuoting"],
+            dependencies: ["TableProPluginKit", "TableProSQLQuoting", "TableProTLSTestFixtures"],
             path: "Tests/TableProPluginKitTests"
         ),
         .testTarget(

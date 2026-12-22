@@ -149,10 +149,21 @@ public sealed partial class LocalizationTests
 
     // The core refuses these connections here, since this PC cannot run what they open through.
     [Theory]
+    [InlineData("config.duckdb_not_a_file")]
     [InlineData("transport.tunnel_command_unsupported")]
     [InlineData("ssh.open_ssh_client_missing")]
     public void EveryCodeForAConnectionThisPcCannotOpenIsWorded(string code) =>
         Assert.Contains("Error_" + code.Replace('.', '_'), s_strings.Value);
+
+    [Fact]
+    public void AChoiceForAFileTheConnectionLeftIsWorded() =>
+        Assert.Contains("Error_storage_connection_file_moved", s_strings.Value);
+
+    [Theory]
+    [InlineData("Error_driver_file_access_off")]
+    [InlineData("Error_driver_file_access_off_path")]
+    public void AStatementKeptFromAnotherFileSaysWhichOptionLetsIt(string name) =>
+        Assert.Contains(s_strings.Value["FileAccessCard.Header"], s_strings.Value[name], StringComparison.Ordinal);
 
     [Fact]
     public void EveryPluralFormHasTheOtherForm()

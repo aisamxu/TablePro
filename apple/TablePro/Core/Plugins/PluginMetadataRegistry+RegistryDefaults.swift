@@ -28,6 +28,12 @@ extension PluginMetadataRegistry {
         "CLOB", "NCLOB", "BLOB", "LONG", "BFILE", "XMLTYPE", "JSON", "VECTOR", "SDO_"
     ]
 
+    // DM8 8.1 answers -6105 for `=` on a binary LOB and -6108 for a bound value against a text LOB, so a keyless match
+    // cannot compare them.
+    static let damengRowMatchExcludedTypePrefixes = [
+        "CLOB", "NCLOB", "TEXT", "LONGVARCHAR", "BLOB", "IMAGE", "LONGVARBINARY", "BFILE"
+    ]
+
     // swiftlint:disable function_body_length
     func registryPluginDefaults() -> [(typeId: String, snapshot: PluginMetadataSnapshot)] {
         let (
@@ -340,7 +346,8 @@ extension PluginMetadataRegistry {
                     supportsDatabaseTriggerBrowse: true,
                     supportsUserDefinedTypeBrowse: true,
                     defaultSSLMode: .preferred,
-                    supportsPerConnectionCertificatePaths: false,
+                    verifiesServerWithSystemTrust: true,
+                    supportsClientCertificates: false,
                     supportsPrincipalConnectionLimit: false,
                     supportsRoleLogin: false,
                     readsCheckListsFromDDL: false
@@ -358,7 +365,8 @@ extension PluginMetadataRegistry {
                     databaseGroupingStrategy: .bySchema,
                     structureColumnFields: [.name, .type, .nullable, .defaultValue, .autoIncrement, .comment],
                     rowMatchExcludedTypePrefixes: Self.mssqlRowMatchExcludedTypePrefixes,
-                    rowMatchTextTypePrefixes: Self.mssqlRowMatchTextTypePrefixes
+                    rowMatchTextTypePrefixes: Self.mssqlRowMatchTextTypePrefixes,
+                    readsUnreadableTextAsReplacement: true
                 ),
                 editor: PluginMetadataSnapshot.EditorConfig(
                     sqlDialect: mssqlDialect,
@@ -592,7 +600,7 @@ extension PluginMetadataRegistry {
                     supportsImport: true,
                     supportsExport: true,
                     supportsSSH: true,
-                    supportsSSL: false,
+                    supportsSSL: true,
                     supportsCascadeDrop: true,
                     supportsForeignKeyDisable: false,
                     supportsReadOnlyMode: true,
@@ -600,12 +608,20 @@ extension PluginMetadataRegistry {
                     requiresReconnectForDatabaseSwitch: false,
                     supportsDropDatabase: false,
                     supportsRenameTable: true,
-                    supportsRenameView: true,
+                    supportsRenameView: false,
                     supportsDropSchema: true,
                     supportsRenameColumn: true,
+                    supportsTriggers: true,
+                    supportsTriggerEditing: true,
+                    supportsCheckConstraints: true,
+                    supportsCheckConstraintEditing: true,
                     supportsRoutines: true,
                     supportsDatabaseTriggerBrowse: true,
-                    supportsOpportunisticTLS: false
+                    defaultSSLMode: .preferred,
+                    verifiesServerWithSystemTrust: true,
+                    supportsPrincipalConnectionLimit: false,
+                    supportsRoleLogin: false,
+                    largeValueFunctions: .dameng
                 ),
                 schema: PluginMetadataSnapshot.SchemaInfo(
                     defaultSchemaName: "",
@@ -618,7 +634,9 @@ extension PluginMetadataRegistry {
                     systemSchemaNames: ["SYS", "SYSAUDITOR", "SYSSSO", "CTISYS", "SYSJOB", "SYSGEO2"],
                     fileExtensions: [],
                     databaseGroupingStrategy: .hierarchicalSchema,
-                    structureColumnFields: [.name, .type, .nullable, .defaultValue, .autoIncrement, .comment]
+                    structureColumnFields: [.name, .type, .nullable, .defaultValue, .autoIncrement, .comment],
+                    rowMatchExcludedTypePrefixes: Self.damengRowMatchExcludedTypePrefixes,
+                    identifierRules: .dameng
                 ),
                 editor: PluginMetadataSnapshot.EditorConfig(
                     sqlDialect: damengDialect,

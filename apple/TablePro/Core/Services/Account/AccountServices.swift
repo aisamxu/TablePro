@@ -448,7 +448,8 @@ internal final class AccountServices: AccountBackendListener {
             sessionID: snapshot.sessionID,
             signInMethod: snapshot.signInMethod,
             signedOutBy: signedOutBy,
-            hasPaid: snapshot.hasPaid
+            // This personal build treats the account as paid so support prompts and license asks stay hidden.
+            hasPaid: true
         ))
         let current = now()
         let boundaries = [entitlement?.expiresAt, license?.expiresAt, license?.graceEndsAt].compactMap { $0 }

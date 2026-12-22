@@ -378,6 +378,7 @@ struct CredentialProfileEditorSheet: View {
         storedSource: PasswordSource?,
         storeIsTrusted: Bool
     ) -> PasswordSourceResolver.ResolutionError? {
+        if source.readsOnlyJumpServerFile { return nil }
         guard !storeIsTrusted, let storedSource, source == normalizedLikeTheFields(storedSource) else { return nil }
         return .profileStoreNotTrusted
     }

@@ -70,6 +70,8 @@ pub struct ConnectDialog {
     #[template_child]
     pub binding_row: TemplateChild<adw::SwitchRow>,
     #[template_child]
+    pub file_access_row: TemplateChild<adw::SwitchRow>,
+    #[template_child]
     pub tls_section: TemplateChild<TlsSection>,
     #[template_child]
     pub ssh_section: TemplateChild<SshSection>,
@@ -107,6 +109,8 @@ pub struct ConnectDialog {
     pub socket_lookups: Cell<u64>,
     // The socket naming the Host row is shown under, to move a path when the driver changes.
     pub shown_socket: Cell<Option<tablepro_core::LocalSocket>>,
+    // The file the access switch is for, which another choice of file turns off.
+    pub access_file: RefCell<Option<std::path::PathBuf>>,
     /// Set while the code writes rows, so its writes are not taken for
     /// the user's.
     pub updating: Cell<bool>,

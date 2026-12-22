@@ -106,6 +106,12 @@ public sealed record SavedConnection(
 
     // How long the whole connect may take, 1 to 600 seconds; null for the core's own bounds. A save writes it as given.
     public int? ConnectTimeoutSeconds { get; init; }
+
+    // Whether SQL may reach files outside the database. Null on a save keeps the stored choice, off for a new connection.
+    public bool? AllowsFileAccess { get; init; }
+
+    // On a save, the file an edit was filled with: one still on it keeps the file the connection opens by then.
+    public string? EditedFrom { get; init; }
 }
 
 // A null secret keeps what is stored; an empty one is stored as empty, for a server that takes none.

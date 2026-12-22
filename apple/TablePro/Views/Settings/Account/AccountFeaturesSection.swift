@@ -5,7 +5,7 @@ internal struct AccountFeaturesPage: View {
     @ObservedObject var access: FeatureAccess
 
     nonisolated static func purchaseOffer(state: AccountState) -> LicensePurchaseOffer? {
-        guard state.server.isProduction, !state.isSignedIn, state.entitlement == nil else { return nil }
+        guard state.server.isProduction, !state.isSignedIn, state.entitlement == nil, !state.hasPaid else { return nil }
         return LicensePurchase.offer(.settings, state: state)
     }
 

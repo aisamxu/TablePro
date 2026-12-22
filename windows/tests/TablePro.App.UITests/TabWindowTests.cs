@@ -274,6 +274,65 @@ public sealed partial class ShellTests
             AppSession.Wait, throwOnTimeout: false).Success);
     }
 
+    [Theory]
+    [MemberData(nameof(Themes))]
+    public void TheRailFollowsATabFromAnotherConnection(string theme)
+    {
+        var folder = AppSession.NewDataFolder(theme);
+        var first = AppSession.SampleDatabase(folder);
+        var second = Path.Combine(folder, "second.sqlite");
+        File.Copy(first, second);
+        var state = new
+        {
+            connections = new[]
+            {
+                new { filePath = first, name = "First", engineId = "sqlite",
+                    tabs = new[] { new { kind = "Query", title = "FirstQuery", sql = "SELECT 1" } } },
+                new { filePath = second, name = "Second", engineId = "sqlite",
+                    tabs = new[] { new { kind = "Query", title = "SecondQuery", sql = "SELECT 2" } } },
+            },
+            front = 0,
+        };
+        File.WriteAllText(Path.Combine(folder, "session.json"), JsonSerializer.Serialize(state));
+        using var app = AppSession.Relaunch(folder, theme);
+        app.Find("SqlEditor");
+        Assert.True(app.Find("Rail_First").Patterns.SelectionItem.Pattern.IsSelected.Value);
+
+        app.Find("Rail_Second").Patterns.SelectionItem.Pattern.Select();
+        Assert.True(Retry.WhileFalse(
+            () => AppSession.EditorText(app.Find("SqlEditor")) == "SELECT 2",
+            AppSession.Wait,
+            throwOnTimeout: false).Success);
+
+        var firstTab = Retry.WhileNull(
+            () => Tab(app.Find("Tabs"), "FirstQuery"), AppSession.Wait, throwOnTimeout: false).Result;
+        Assert.NotNull(firstTab);
+        app.Click(firstTab, () => AppSession.Holds(
+            () => app.Find("Rail_First").Patterns.SelectionItem.Pattern.IsSelected.Value));
+        Assert.Equal("SELECT 1", AppSession.EditorText(app.Find("SqlEditor")));
+    }
+
+    [Theory]
+    [MemberData(nameof(Themes))]
+    public void PickingATabInTheStripPutsTheKeyboardInItsEditor(string theme)
+    {
+        using var app = AppSession.Launch(theme);
+        app.OpenSampleFromHelp();
+        app.FindByName("Track", app.Find("ObjectTree"));
+        var tabs = app.Find("Tabs");
+        app.Chord(() => Tab(tabs, "Query 2") is not null, VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_T);
+        app.FindEditor("Query 2");
+
+        var first = Retry.WhileNull(() => Tab(tabs, "Query 1"), AppSession.Wait, throwOnTimeout: false).Result;
+        Assert.NotNull(first);
+        first.Patterns.SelectionItem.Pattern.Select();
+        var editor = app.FindEditor("Query 1");
+        Assert.True(Retry.WhileFalse(
+            () => editor.Properties.HasKeyboardFocus.ValueOrDefault,
+            AppSession.Wait,
+            throwOnTimeout: false).Success);
+    }
+
     private static void OpenTrack(AppSession app)
     {
         app.OpenSampleFromHelp();

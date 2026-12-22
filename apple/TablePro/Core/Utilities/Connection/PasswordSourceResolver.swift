@@ -3,6 +3,7 @@
 //  TablePro
 //
 
+import Darwin
 import Foundation
 import os
 import TableProProcess
@@ -13,10 +14,15 @@ enum PasswordSourceResolver {
 
     private static let commandTimeoutSeconds: UInt64 = 30
     private static let maxOutputBytes = 1_048_576
+    private static let maxCredentialFileBytes = 8 * 1_024 * 1_024
 
     enum ResolutionError: LocalizedError, Equatable {
         case fileNotFound(path: String)
         case fileUnreadable(path: String)
+        case credentialFileInsecure(path: String)
+        case credentialFileInvalid(path: String)
+        case credentialEntryNotFound(path: String, instance: String)
+        case credentialFieldsInvalid(path: String, instance: String)
         case environmentVariableNotSet(name: String)
         case commandFailed(exitCode: Int32, stderr: String)
         case commandTimedOut
@@ -36,6 +42,25 @@ enum PasswordSourceResolver {
                 return String(format: String(localized: "Password file not found: %@"), path)
             case let .fileUnreadable(path):
                 return String(format: String(localized: "Could not read password file: %@"), path)
+            case let .credentialFileInsecure(path):
+                return String(
+                    format: String(localized: "The credentials file must be a regular file owned by you with no group or other access: %@"),
+                    path
+                )
+            case let .credentialFileInvalid(path):
+                return String(format: String(localized: "The credentials file is not valid JumpServer JSON: %@"), path)
+            case let .credentialEntryNotFound(path, instance):
+                return String(
+                    format: String(localized: "Instance %@ was not found in the credentials file: %@"),
+                    instance,
+                    path
+                )
+            case let .credentialFieldsInvalid(path, instance):
+                return String(
+                    format: String(localized: "Instance %@ needs non-empty user and password strings in the credentials file: %@"),
+                    instance,
+                    path
+                )
             case let .environmentVariableNotSet(name):
                 return String(
                     format: String(localized: """
@@ -114,6 +139,10 @@ enum PasswordSourceResolver {
             }
             return signIn.username.map { "\($0) / \(signIn.password)" } ?? signIn.password
         }
+        if case let .jumpserver(path, instance) = source {
+            let credentials = try jumpserverCredentials(path: path, instance: instance)
+            return "\(credentials.username) / \(credentials.password)"
+        }
         return try await resolve(source.withoutReuse, for: context, tools: tools)
     }
 
@@ -127,6 +156,8 @@ enum PasswordSourceResolver {
         switch source {
         case let .file(path):
             return try resolveFile(path: path)
+        case let .jumpserver(path, instance):
+            return try jumpserverCredentials(path: path, instance: instance).password
         case let .env(variable):
             return try resolveEnvironment(variable: variable, in: environment)
         case let .command(shell, reuseSeconds):
@@ -171,7 +202,7 @@ enum PasswordSourceResolver {
     ) async throws -> ProcessCommand? {
         let tool: (name: String, arguments: [String])
         switch source {
-        case .file, .env, .command, .vaultDatabaseRole:
+        case .file, .jumpserver, .env, .command, .vaultDatabaseRole:
             return nil
         case let .onePassword(reference):
             tool = ("op", ["read", "--no-newline", "--", reference])
@@ -222,6 +253,54 @@ enum PasswordSourceResolver {
             throw ResolutionError.emptyPassword
         }
         return try await run(command, timeoutSeconds: commandTimeoutSeconds)
+    }
+
+    // Reads the JumpServer file directly so an external rotation becomes visible on the next sign-in.
+    static func jumpserverCredentials(
+        path: String,
+        instance: String
+    ) throws -> (username: String, password: String) {
+        let expandedPath = (path as NSString).expandingTildeInPath
+        var info = stat()
+        let status = expandedPath.withCString { lstat($0, &info) }
+        guard status == 0 else {
+            if errno == ENOENT {
+                throw ResolutionError.fileNotFound(path: expandedPath)
+            }
+            throw ResolutionError.fileUnreadable(path: expandedPath)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              (info.st_mode & 0o077) == 0 else {
+            throw ResolutionError.credentialFileInsecure(path: expandedPath)
+        }
+        guard info.st_size >= 0, info.st_size <= Int64(maxCredentialFileBytes) else {
+            throw ResolutionError.credentialFileInvalid(path: expandedPath)
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: expandedPath))
+        } catch {
+            throw ResolutionError.fileUnreadable(path: expandedPath)
+        }
+        guard data.count <= maxCredentialFileBytes else {
+            throw ResolutionError.credentialFileInvalid(path: expandedPath)
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let root = object as? [String: Any],
+              let connections = root["connections"] as? [String: Any] else {
+            throw ResolutionError.credentialFileInvalid(path: expandedPath)
+        }
+        guard let entry = connections[instance] as? [String: Any] else {
+            throw ResolutionError.credentialEntryNotFound(path: expandedPath, instance: instance)
+        }
+        guard let username = entry["user"] as? String,
+              let password = entry["password"] as? String,
+              !username.isEmpty,
+              !password.isEmpty else {
+            throw ResolutionError.credentialFieldsInvalid(path: expandedPath, instance: instance)
+        }
+        return (username, password)
     }
 
     private static func resolveFile(path: String) throws -> String {

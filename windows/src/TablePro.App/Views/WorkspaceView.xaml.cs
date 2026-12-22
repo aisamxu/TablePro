@@ -20,16 +20,21 @@ using Windows.System;
 namespace TablePro.App.Views;
 
 // The closing and reopening of tabs is WorkspaceTabs'; the tree, the bars and the strip's moves are drawn here.
-public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabViewItem>
+public sealed partial class WorkspaceView : UserControl
 {
     private const double SidePaneWidth = 320;
     private const double NarrowBreakpoint = 640;
+    private const double LargeBreakpoint = 1008;
 
     private readonly Workbench _workbench;
     private readonly OpenConnection _connection;
-    private readonly WorkspaceTabs<TabViewItem> _tabs;
+    private TabManager _tabManager = null!;
+    private TabViewItem? _lastSelectedTab;
+    private bool _restoringTab;
     private SessionShare<DatabaseSession>? _share;
     private DatabaseSession? _session;
+    private Control? _focusBeforeHold;
+    private readonly HashSet<object> _editingHolders = [];
     private ObjectCatalog? _everyObject;
 
     // Bumped as the catalog is dropped, so a read started before a refresh or a reconnect is not kept.
@@ -52,12 +57,12 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     private readonly Dictionary<ITabContent, (long Version, LineEnding Ending, SessionTab Tab)> _snapshots = [];
     private CancellationTokenSource? _watching;
     private CancellationTokenSource? _loadingTree;
-    private Windows.Foundation.Point _stripOrigin;
     private WindowId _tearOutWindow;
     private CancellationTokenSource? _recoveringHostKey;
     private HostKeyFailure? _hostKeyFailure;
-    private bool _narrowLayout;
+    private LayoutSize _layoutSize;
     private bool _objectsVisibleBeforeNarrow = true;
+    private readonly ObservableCollection<BreadcrumbItem> _breadcrumbItems = [];
 
     // The pane reads one connection's runs, so a session of another id builds a new one.
     private HistoryPane? _historyPane;
@@ -78,18 +83,10 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     private string? _listedOwnDatabase;
     private CancellationTokenSource? _listingDatabases;
 
-    // One rename at a time; starting another commits this one.
-    private TabRename? _renaming;
-
-    // A caption double-click renames only the tab both presses hit, never one that slid under a closed tab's X.
-    private TabViewItem? _pressedTab;
-
     internal WorkspaceView(Workbench workbench, OpenConnection connection)
     {
         _workbench = workbench;
         _connection = connection;
-        _tabs = new WorkspaceTabs<TabViewItem>(this);
-        _tabs.Emptied += (_, _) => Emptied?.Invoke(this, EventArgs.Empty);
         _pending.Changed += OnPendingChanged;
         InitializeComponent();
         DisplaySettings.FollowKeys(
@@ -115,13 +112,12 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         ActualThemeChanged += (_, _) =>
         {
             ShowCue(_cueColor);
-            UpdateTabIconColors();
+            _tabManager.UpdateIconColors(ActualTheme, ConnectionColorBrush);
         };
         ApplyPaneWidth();
-        Tabs.Loaded += (_, _) => UpdateTearOut();
-        // Settings can clear every connection's history while this workspace's pane shows some of it.
         Loaded += (_, _) =>
         {
+            UpdateTearOut();
             _workbench.HistoryCleared -= OnHistoryRecorded;
             _workbench.HistoryCleared += OnHistoryRecorded;
             _workbench.ScopeChanged -= OnScopeChanged;
@@ -151,12 +147,30 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             _workbench.SavedQueriesChanged -= OnSavedQueriesChanged;
             _workbench.SettingsChanged -= OnSettingsChanged;
         };
-        Tabs.LayoutUpdated += OnTabsLayoutUpdated;
+    }
+
+    internal void BindTabs(TabView sharedTabs)
+    {
+        _tabManager = new TabManager(sharedTabs, this);
+        _tabManager.Emptied += (_, _) => Emptied?.Invoke(this, EventArgs.Empty);
+        _tabManager.CommandsChanged += (_, _) =>
+        {
+            UpdateElsewhereBar();
+            CommandsChanged?.Invoke(this, EventArgs.Empty);
+        };
+        _tabManager.SessionChanged += (_, _) => SessionChanged?.Invoke(this, EventArgs.Empty);
+        _tabManager.TabAttaching += OnTabAttaching;
+        _tabManager.TabDetaching += OnTabDetaching;
+        _tabManager.ContextMenuRequested += (item, point) =>
+            ShowTabContextMenu(item, point);
+        _tabManager.RenameFinished += (_, _) => UpdateTearOut();
+        _tabManager.ConfirmCloseHeldRequested = ConfirmCloseHeldAsync;
     }
 
     public event EventHandler? EditRequested;
 
-    // Another of the server's databases, where each holds schemas of its own: the window opens it beside this one.
+    internal event EventHandler? FileAccessRequested;
+
     public event EventHandler<string>? DatabaseRequested;
 
     // Files dropped on an editor; the window opens a .sql file here and a database file as a connection.
@@ -175,10 +189,10 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     internal IWorkspaceHost? Host { get; set; }
 
-    public int TabCount => Tabs.TabItems.Count;
+    public int TabCount => _tabManager.Count;
 
     // A tab may leave a window that keeps another, or the window with the rail.
-    public bool CanMoveActiveTab => Host is { CanMoveTabs: true } && ActiveTab is not null && (Host is { IsPrimary: true } || TabCount > 1);
+    public bool CanMoveActiveTab => Host is { CanMoveTabs: true } && !EditingHeld && ActiveTab is not null && (Host is { IsPrimary: true } || TabCount > 1);
 
     public ObservableCollection<ObjectNode> Objects { get; } = [];
 
@@ -188,7 +202,54 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     public bool ObjectsVisible => ObjectsPane.Visibility == Visibility.Visible;
 
-    public bool CanReopenTab => _session is not null && _tabs.ClosedCount > 0;
+    internal bool HasTabs => _tabManager.Count > 0;
+
+    public bool CanReopenTab => _session is not null && _tabManager.ClosedCount > 0;
+
+    internal void ShowActiveTabContent()
+    {
+        if (_tabManager.SelectedItem is { } item && _tabManager.ContentOf(item) is UIElement view)
+        {
+            TabContentHost.Child = view;
+        }
+        else
+        {
+            TabContentHost.Child = null;
+        }
+    }
+
+    internal void RememberSelectedTab()
+    {
+        if (_tabManager.SelectedItem is { } item)
+        {
+            _lastSelectedTab = item;
+        }
+    }
+
+    internal void RestoreSelectedTab()
+    {
+        if (_tabManager.SelectedItem is null)
+        {
+            var item = _lastSelectedTab is not null && _tabManager.TabItems.Contains(_lastSelectedTab)
+                ? _lastSelectedTab
+                : _tabManager.TabItems.FirstOrDefault();
+            if (item is not null)
+            {
+                // Coming back to a connection from the rail leaves the keyboard on the rail.
+                _restoringTab = true;
+                try
+                {
+                    _tabManager.SelectedItem = item;
+                }
+                finally
+                {
+                    _restoringTab = false;
+                }
+            }
+        }
+
+        ShowActiveTabContent();
+    }
 
     public bool HistoryVisible => SideHost.Visibility == Visibility.Visible && SideHost.Child is HistoryPane;
 
@@ -220,13 +281,12 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     // Read on every command update, so the editor's text is read only when the share starts.
     public bool CanShareQuery => _session is not null && ActiveTab is QueryTabView;
 
-    internal ITabContent? ActiveTab => (Tabs.SelectedItem as TabViewItem)?.Content as ITabContent;
+    internal ITabContent? ActiveTab => _tabManager.ActiveContent;
 
     // The connection's colour behind the tab strip, the cue the title bar and the menu bar carry too.
     public void ShowCue(string? color)
     {
         _cueColor = color;
-        ConnectionCue.Paint(Tabs, ConnectionCue.Tint(ActualTheme, color));
     }
 
     // Every workspace shares the width the last one was given.
@@ -335,9 +395,9 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
         // A definition this build cannot read again is left out, which can leave no tab at all. The index itself, not
         // Ctrl+number's rule, which reads 9 as the last tab.
-        if (Tabs.TabItems.Count > 0)
+        if (_tabManager.Count > 0)
         {
-            Tabs.SelectedIndex = Math.Clamp(selected, 0, Tabs.TabItems.Count - 1);
+            _tabManager.SelectedIndex = Math.Clamp(selected, 0, _tabManager.Count - 1);
         }
         else
         {
@@ -378,15 +438,15 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             return origin;
         }
 
-        var tabs = Tabs.TabItems.OfType<TabViewItem>()
-            .Select(item => item.Content)
+        var tabs = _tabManager.TabItems
+            .Select(item => _tabManager.ContentOf(item))
             .OfType<ITabContent>()
             .Select(content => withWork ? content.WithPendingWork(SnapshotOf(content)) : SnapshotOf(content))
             .ToList();
         return origin with
         {
             Tabs = tabs,
-            SelectedTab = Math.Max(0, Tabs.SelectedIndex),
+            SelectedTab = Math.Max(0, _tabManager.SelectedIndex),
             DefaultDatabase = _defaultDatabase,
         };
     }
@@ -412,29 +472,30 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     }
 
     // A held transaction or unsaved changes the close has not been answered about.
-    internal bool HasUnconfirmed(ISet<IWorkspaceTab> confirmed) => _tabs.HasUnconfirmed(confirmed) || HasPendingChanges;
+    // A save of the pending changes that runs now is not asked about again, or the question would never end.
+    internal bool HasUnconfirmed(ISet<IWorkspaceTab> confirmed) => _tabManager.HasUnconfirmed(confirmed) || CanChangePending;
 
     // Truncate and Drop waiting for Save are unsaved too, so sign-out and restart ask about them.
     internal PendingWork Pending()
     {
-        var tabs = _tabs.Pending();
+        var tabs = _tabManager.Pending();
         return HasPendingChanges ? tabs with { UnsavedChanges = true } : tabs;
     }
 
-    internal IReadOnlyList<IWorkspaceTab> RunningQueries() => _tabs.RunningQueries();
+    internal IReadOnlyList<IWorkspaceTab> RunningQueries() => _tabManager.RunningQueries();
 
-    internal bool IsBusy => _tabs.AnyRunning;
+    internal bool IsBusy => _tabManager.AnyRunning;
 
     internal void KeepClosed(IReadOnlyList<SessionTab> tabs)
     {
-        _tabs.KeepClosed(tabs);
+        _tabManager.KeepClosed(tabs);
         CommandsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     // Without Save when the connection is being made read only.
     // The tabs first, then Truncate and Drop waiting for Save, which Don't save drops so a second ask finds none.
     internal async Task<bool> ConfirmCloseAsync(ISet<IWorkspaceTab> confirmed, bool offerSave = true) =>
-        await _tabs.ConfirmCloseAsync(confirmed, offerSave).ConfigureAwait(true)
+        await _tabManager.ConfirmCloseAsync(confirmed, offerSave).ConfigureAwait(true)
         && await ConfirmPendingAsync(offerSave).ConfigureAwait(true);
 
     public async Task CloseTabsAsync(bool keepClosed = false)
@@ -456,8 +517,8 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         _pending.Clear();
         EndAssistant();
         _exporting?.Cancel();
-        FinishRename(commit: false, focus: false);
-        Tabs.CanTearOutTabs = false;
+        _tabManager.FinishRename(commit: false, focus: false);
+        _tabManager.Leave();
         _watching?.Cancel();
         _watching = null;
         _loadingTree?.Cancel();
@@ -469,8 +530,9 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         HealthBar.IsOpen = false;
         ElsewhereBar.IsOpen = false;
         HideChangesOnConnect();
-        await _tabs.CloseAllAsync(keepClosed).ConfigureAwait(true);
-        Tabs.TabItems.Clear();
+        await _tabManager.CloseAllAsync(keepClosed).ConfigureAwait(true);
+        _tabManager.ClearAll();
+        UpdateTearOut();
         _snapshots.Clear();
         Objects.Clear();
         ObjectList.ItemsSource = null;
@@ -529,12 +591,12 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             return false;
         }
 
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is QueryTabView { FilePath: { } open } && string.Equals(
+            if (_tabManager.ContentOf(item) is QueryTabView { FilePath: { } open } && string.Equals(
                     Path.GetFullPath(open), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return true;
             }
         }
@@ -580,11 +642,11 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     // The open tab of the table is brought forward rather than a second one opened.
     private TableTabView? OpenTable(ObjectEntry entry)
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is TableTabView view && view.Shows(entry.Schema, entry.Name))
+            if (_tabManager.ContentOf(item) is TableTabView view && view.Shows(entry.Schema, entry.Name))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return view;
             }
         }
@@ -623,31 +685,28 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     // The created table takes the new table tab's place, on its Structure, once the tree lists it.
     private async void OnTableCreated(object? sender, TableName table)
     {
-        if (Tabs.TabItems.OfType<TabViewItem>().FirstOrDefault(item => ReferenceEquals(item.Content, sender)) is not { } item)
+        if (_tabManager.FindByContent(sender!) is not { } item)
         {
             return;
         }
 
         await RefreshAsync().ConfigureAwait(true);
-        // A tab moved to another window meanwhile is that window's now, and stays as it is.
-        var index = Tabs.TabItems.IndexOf(item);
-        if (index < 0 || !ReferenceEquals(item.Content, sender))
+        var index = _tabManager.IndexOf(item);
+        if (index < 0 || !ReferenceEquals(_tabManager.ContentOf(item), sender))
         {
             return;
         }
 
-        // The table's tab goes in beside it first, so a window whose only tab this was never empties and closes.
         if (AddTable(table.Schema, table.Name, ObjectKind.Table, index + 1, null) is not { } created)
         {
             return;
         }
 
         created.ShowStructure();
-        await _tabs.DiscardAsync(item).ConfigureAwait(true);
-        // Removing the draft's tab moves the strip's selection, so the table's own tab is shown again.
-        if (Tabs.TabItems.OfType<TabViewItem>().FirstOrDefault(tab => ReferenceEquals(tab.Content, created)) is { } shown)
+        await _tabManager.DiscardAsync(item).ConfigureAwait(true);
+        if (_tabManager.FindByContent(created) is { } shown)
         {
-            Tabs.SelectedItem = shown;
+            _tabManager.SelectedItem = shown;
         }
     }
 
@@ -655,11 +714,11 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OpenDefinition(ObjectEntry entry)
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is DefinitionTabView view && view.Shows(entry))
+            if (_tabManager.ContentOf(item) is DefinitionTabView view && view.Shows(entry))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return;
             }
         }
@@ -669,11 +728,11 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OpenKey(ObjectEntry entry)
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is KeyTabView view && view.Shows(entry.Name))
+            if (_tabManager.ContentOf(item) is KeyTabView view && view.Shows(entry.Name))
             {
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return;
             }
         }
@@ -729,6 +788,9 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             case { Kind: TabKind.Processes }:
                 AddProcesses(index);
                 break;
+            case { Kind: TabKind.Diagram }:
+                AddDiagram(tab.Schema, tab.DiagramPlaces, index);
+                break;
             case { Kind: TabKind.Terminal }:
                 // A terminal's program ended with the tab, so a reconnect does not start another.
                 break;
@@ -740,36 +802,110 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     public void CloseActiveTab()
     {
-        if (Tabs.SelectedItem is TabViewItem item)
+        if (_tabManager.SelectedItem is { } item)
         {
-            _ = CloseTabAsync(item);
+            _ = _tabManager.CloseAsync(item);
         }
     }
 
+    internal void CloseTab(TabViewItem item) => _ = _tabManager.CloseAsync(item);
+
     public void ToggleObjects()
     {
-        if (_narrowLayout)
+        var show = !ObjectsVisible;
+        ObjectsPane.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        ObjectsSplitter.Visibility = ObjectsPane.Visibility;
+
+        if (show)
+        {
+            ObjectsColumn.MaxWidth = _layoutSize == LayoutSize.Large
+                ? ObjectPane.MaxWidth
+                : ObjectPane.CompactMaxWidth;
+            ObjectsColumn.MinWidth = ObjectPane.MinWidth;
+            var width = _layoutSize == LayoutSize.Large
+                ? _workbench.ObjectPaneWidth
+                : ObjectPane.ClampCompact(_workbench.ObjectPaneWidth);
+            ObjectsColumn.Width = new GridLength(width);
+        }
+        else
+        {
+            ObjectsColumn.MinWidth = 0;
+            ObjectsColumn.Width = new GridLength(0);
+        }
+
+        SidebarToggleIcon.Glyph = show ? "\uE89F" : "\uE8A0";
+    }
+
+    private void OnSidebarToggle(object sender, RoutedEventArgs e) => ToggleObjects();
+
+    private void OnBreadcrumbItemClicked(BreadcrumbBar sender, BreadcrumbBarItemClickedEventArgs args)
+    {
+        if (args.Item is not BreadcrumbItem crumb)
         {
             return;
         }
 
-        var show = !ObjectsVisible;
-        ObjectsPane.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        ObjectsSplitter.Visibility = ObjectsPane.Visibility;
-        ObjectsColumn.MinWidth = show ? ObjectPane.MinWidth : 0;
-        ObjectsColumn.Width = show ? new GridLength(_workbench.ObjectPaneWidth) : new GridLength(0);
+        if (crumb.TreeNode is { } treeNode)
+        {
+            ObjectTree.SelectedNode = treeNode;
+        }
+
+        UpdateBreadcrumb();
+    }
+
+    internal void UpdateBreadcrumb()
+    {
+        _breadcrumbItems.Clear();
+        var database = DatabaseButtonText.Text;
+        if (!string.IsNullOrEmpty(database))
+        {
+            _breadcrumbItems.Add(new BreadcrumbItem(database, null));
+        }
+
+        if (ObjectTree.SelectedNode is { } selectedTreeNode)
+        {
+            CollectTreePath(selectedTreeNode);
+        }
+
+        ObjectBreadcrumb.ItemsSource = _breadcrumbItems;
+        ObjectBreadcrumb.Visibility = _breadcrumbItems.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void CollectTreePath(TreeViewNode treeNode)
+    {
+        var ancestors = new List<TreeViewNode>();
+        var current = treeNode.Parent;
+        while (current is not null)
+        {
+            ancestors.Add(current);
+            current = current.Parent;
+        }
+
+        ancestors.Reverse();
+        foreach (var ancestor in ancestors)
+        {
+            if (ancestor.Content is ObjectNode node && node.Kind is ObjectNodeKind.Schema or ObjectNodeKind.Folder)
+            {
+                _breadcrumbItems.Add(new BreadcrumbItem(node.Title, ancestor));
+            }
+        }
+
+        if (treeNode.Content is ObjectNode selected)
+        {
+            _breadcrumbItems.Add(new BreadcrumbItem(selected.Title, treeNode));
+        }
     }
 
     public void ReopenClosedTab()
     {
-        if (_share is null || _tabs.TakeClosed() is not { } closed)
+        if (_share is null || _tabManager.TakeClosed() is not { } closed)
         {
             return;
         }
 
         // A new tab may have taken the closed one's number meanwhile, as the lowest free one.
         var tab = QueryTitles.Reopened(closed.Tab, TakenQueryTitles(), Strings.Get("QueryTabTitle"));
-        Restore(tab, Math.Min(closed.Index, Tabs.TabItems.Count));
+        Restore(tab, Math.Min(closed.Index, _tabManager.Count));
         CommandsChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -903,6 +1039,7 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     private void ShowSidePane(UserControl pane)
     {
         SideHost.Child = pane;
+        ApplyHold(pane);
         SideColumn.Width = new GridLength(SidePaneWidth);
         SideHost.Visibility = Visibility.Visible;
         CommandsChanged?.Invoke(this, EventArgs.Empty);
@@ -1137,14 +1274,14 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             if (result.TableChanged)
             {
                 // Taken before the first refresh, since a tab can open, close or move while one runs.
-                var views = Tabs.TabItems.OfType<TabViewItem>()
-                    .Select(item => item.Content)
+                var views = _tabManager.TabItems
+                    .Select(item => _tabManager.ContentOf(item))
                     .OfType<TableTabView>()
                     .Where(view => view.Shows(entry.Schema, entry.Name))
                     .ToList();
                 foreach (var view in views)
                 {
-                    if (Tabs.TabItems.OfType<TabViewItem>().Any(item => ReferenceEquals(item.Content, view)))
+                    if (_tabManager.FindByContent(view) is not null)
                     {
                         await view.RefreshRowsAsync().ConfigureAwait(true);
                     }
@@ -1230,18 +1367,18 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         }
 
         int? index = null;
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>().ToList())
+        foreach (var item in _tabManager.TabItems.ToList())
         {
-            if (item.Content is TableTabView view && view.Model.ShowsReference(reference))
+            if (_tabManager.ContentOf(item) is TableTabView view && view.Model.ShowsReference(reference))
             {
                 view.ShowData();
-                Tabs.SelectedItem = item;
+                _tabManager.SelectedItem = item;
                 return;
             }
 
-            if (ReferenceEquals(item.Content, sender))
+            if (ReferenceEquals(_tabManager.ContentOf(item), sender))
             {
-                index = Tabs.TabItems.IndexOf(item) + 1;
+                index = _tabManager.IndexOf(item) + 1;
             }
         }
 
@@ -1303,34 +1440,33 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     {
         if (command is VimExCommand.CloseTab)
         {
-            var typedIn = Tabs.TabItems.OfType<TabViewItem>().FirstOrDefault(item => ReferenceEquals(item.Content, sender));
+            var typedIn = _tabManager.FindByContent(sender!);
             if (typedIn is not null)
             {
-                _ = CloseTabAsync(typedIn);
+                _ = _tabManager.CloseAsync(typedIn);
             }
         }
-        else if (VimCommandLine.TargetTab(command, Tabs.SelectedIndex, Tabs.TabItems.Count) is { } target)
+        else if (VimCommandLine.TargetTab(command, _tabManager.SelectedIndex, _tabManager.Count) is { } target)
         {
-            Tabs.SelectedIndex = target;
+            _tabManager.SelectedIndex = target;
         }
     }
 
     private bool SelectTab(int position)
     {
-        var count = Tabs.TabItems.Count;
+        var count = _tabManager.Count;
         if (count == 0)
         {
             return false;
         }
 
-        // Ctrl+9 goes to the last tab, as in a browser.
         var index = position == 9 ? count - 1 : position - 1;
         if (index >= count)
         {
             return false;
         }
 
-        Tabs.SelectedIndex = index;
+        _tabManager.SelectedIndex = index;
         return true;
     }
 
@@ -1345,8 +1481,7 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             ? host.WorkspacesOf(session).Append(this).Distinct()
             : [this];
         var tabs = workspaces
-            .SelectMany(workspace => workspace.Tabs.TabItems.OfType<TabViewItem>())
-            .Select(item => item.Content)
+            .SelectMany(workspace => workspace._tabManager.TabItems.Select(item => workspace._tabManager.ContentOf(item)))
             .OfType<QueryTabView>();
         if (leaving is not null)
         {
@@ -1371,108 +1506,67 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             source.Foreground = brush;
         }
 
-        var item = new TabViewItem
-        {
-            Header = content.Title,
-            IconSource = source,
-            Content = content,
-        };
-        Take(item, index);
+        _tabManager.AddTab(content, source, index);
     }
 
     private SolidColorBrush? ConnectionColorBrush(IPaneContent pane) =>
         EngineIcons.Brush(ActualTheme, pane.ConnectionColor);
 
-    private void UpdateTabIconColors()
+    internal static WorkspaceView? HolderOf(TabViewItem tab) => TabManager.HolderOf(tab);
+
+    internal void Take(TabViewItem item, ITabContent content, int? index = null) => _tabManager.Take(item, content, index);
+
+    internal ITabContent? ContentOf(TabViewItem item) => _tabManager.ContentOf(item);
+
+    internal int IndexOf(TabViewItem item) => _tabManager.IndexOf(item);
+
+    internal void Release(TabViewItem item) => _tabManager.Release(item);
+
+    private void OnTabAttaching(TabViewItem item)
     {
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        ApplyHold(_tabManager.ContentOf(item) as Control);
+        if (_tabManager.ContentOf(item) is { } content)
         {
-            if (item.Content is not IPaneContent pane)
+            content.StateChanged += OnSnapshotInvalidated;
+            if (content.Editor is { } editor)
             {
-                continue;
-            }
-
-            var brush = ConnectionColorBrush(pane);
-            switch (item.IconSource)
-            {
-                case SymbolIconSource symbol:
-                    if (brush is not null)
-                    {
-                        symbol.Foreground = brush;
-                    }
-                    else
-                    {
-                        symbol.ClearValue(SymbolIconSource.ForegroundProperty);
-                    }
-
-                    break;
-                case FontIconSource font:
-                    if (brush is not null)
-                    {
-                        font.Foreground = brush;
-                    }
-                    else
-                    {
-                        font.ClearValue(FontIconSource.ForegroundProperty);
-                    }
-
-                    break;
+                editor.TextChanged += OnEditorHasTextChanged;
+                editor.FoldsChanged += OnEditorFoldsInvalidated;
+                _editorHasText[editor] = HasText(editor.Document);
             }
         }
-    }
 
-    // The workspace whose strip a tab is in, which moves with the tab between windows.
-    internal static WorkspaceView? HolderOf(TabViewItem tab) => tab.Tag as WorkspaceView;
-
-    internal void Take(TabViewItem item, int? index = null)
-    {
-        item.Tag = this;
-        // A tab that is not shown is out of the tree, so its questions are asked from here, as a held transaction's are.
-        if (item.Content is TableTabView table)
+        if (_tabManager.ContentOf(item) is TableTabView table)
         {
             table.DialogOwner = this;
+            table.ReferenceRequested += OnReferenceRequested;
+            table.DraftChanged += OnDraftChanged;
+            table.SessionWriteRequested += OnSessionWriteRequested;
         }
 
-        if (item.Content is NewTableTabView newTable)
+        if (_tabManager.ContentOf(item) is NewTableTabView newTable)
         {
             newTable.DialogOwner = this;
             newTable.Created += OnTableCreated;
             newTable.CreatedOnClose += OnTableCreatedOnClose;
         }
 
-        item.ContextRequested += OnTabContextRequested;
-        item.KeyDown += OnTabKeyDown;
-        item.DoubleTapped += OnTabDoubleTapped;
-        if (item.Content is ITabContent content)
-        {
-            content.StateChanged += OnTabStateChanged;
-            if (content.Editor is { } editor)
-            {
-                editor.TextChanged += OnEditorTextChanged;
-                editor.FoldsChanged += OnEditorFoldsChanged;
-                _editorHasText[editor] = HasText(editor.Document);
-            }
-        }
-
-        // A tab asks the workspace that holds it now, which a move to another window changes.
-        if (item.Content is IShareSource source)
+        if (_tabManager.ContentOf(item) is IShareSource source)
         {
             source.ShareRequested += OnShareRequested;
         }
 
-        if (item.Content is IExportSource exports)
+        if (_tabManager.ContentOf(item) is IExportSource exports)
         {
             exports.ExportRequested += OnExportRequested;
         }
 
-        if (item.Content is TableTabView tableTab)
+        if (_tabManager.ContentOf(item) is IFileAccessSource confined)
         {
-            tableTab.ReferenceRequested += OnReferenceRequested;
-            tableTab.DraftChanged += OnEditorTextChanged;
-            tableTab.SessionWriteRequested += OnSessionWriteRequested;
+            confined.FileAccessRequested += OnFileAccessRequested;
         }
 
-        if (item.Content is QueryTabView query)
+        if (_tabManager.ContentOf(item) is QueryTabView query)
         {
             query.DialogOwner = this;
             query.HistoryRecorded += OnHistoryRecorded;
@@ -1481,92 +1575,66 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             query.OpenFilesRequested += OnOpenFilesRequested;
             query.FileSaved += OnFileSaved;
             query.RunEnded += OnRunEnded;
-            query.TabCount = () => Tabs.TabItems.Count;
+            query.TabCount = () => _tabManager.Count;
             query.TabCommandRequested += OnTabCommandRequested;
             AttachAssistant(query);
         }
-        else if (item.Content is DefinitionTabView definition)
+        else if (_tabManager.ContentOf(item) is DefinitionTabView definition)
         {
             definition.OpenInEditorRequested += OnOpenInEditor;
         }
-        else if (item.Content is TerminalTabView terminal)
+        else if (_tabManager.ContentOf(item) is TerminalTabView terminal)
         {
             terminal.NotificationSent += OnTerminalNotification;
         }
-
-        ShowHeader(item);
-        if (index is { } at && at >= 0 && at <= Tabs.TabItems.Count)
-        {
-            Tabs.TabItems.Insert(at, item);
-        }
-        else
-        {
-            Tabs.TabItems.Add(item);
-        }
-
-        Tabs.SelectedItem = item;
-        UpdateElsewhereBar();
-        CommandsChanged?.Invoke(this, EventArgs.Empty);
-        SessionChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    // The tab keeps its content, its connection and its run; only this workspace lets go of it.
-    internal void Release(TabViewItem item) => Release(item, closed: false);
-
-    // closed: the tab closed, rather than moving to another strip.
-    private void Release(TabViewItem item, bool closed)
+    private void OnTabDetaching(TabViewItem item, bool closed)
     {
-        if (ReferenceEquals(_renaming?.Item, item))
-        {
-            // A move keeps what was typed, as focus leaving the box would.
-            FinishRename(commit: !closed, focus: false);
-        }
+        var view = _tabManager.ContentOf(item);
 
-        if (ReferenceEquals(_pressedTab, item))
+        if (view is ITabContent content)
         {
-            _pressedTab = null;
-        }
-
-        item.ContextRequested -= OnTabContextRequested;
-        item.KeyDown -= OnTabKeyDown;
-        item.DoubleTapped -= OnTabDoubleTapped;
-        if (item.Content is ITabContent content)
-        {
-            content.StateChanged -= OnTabStateChanged;
+            content.StateChanged -= OnSnapshotInvalidated;
             if (content.Editor is { } editor)
             {
-                editor.TextChanged -= OnEditorTextChanged;
-                editor.FoldsChanged -= OnEditorFoldsChanged;
+                editor.TextChanged -= OnEditorHasTextChanged;
+                editor.FoldsChanged -= OnEditorFoldsInvalidated;
                 _editorHasText.Remove(editor);
             }
 
             _snapshots.Remove(content);
         }
 
-        if (item.Content is IShareSource source)
+        if (view is IShareSource source)
         {
             source.ShareRequested -= OnShareRequested;
         }
 
-        if (item.Content is IExportSource exports)
+        if (view is IExportSource exports)
         {
             exports.ExportRequested -= OnExportRequested;
         }
 
-        if (item.Content is NewTableTabView newTable)
+        if (view is IFileAccessSource confined)
+        {
+            confined.FileAccessRequested -= OnFileAccessRequested;
+        }
+
+        if (view is NewTableTabView newTable)
         {
             newTable.Created -= OnTableCreated;
             newTable.CreatedOnClose -= OnTableCreatedOnClose;
         }
 
-        if (item.Content is TableTabView tableTab)
+        if (view is TableTabView tableTab)
         {
             tableTab.ReferenceRequested -= OnReferenceRequested;
-            tableTab.DraftChanged -= OnEditorTextChanged;
+            tableTab.DraftChanged -= OnDraftChanged;
             tableTab.SessionWriteRequested -= OnSessionWriteRequested;
         }
 
-        if (item.Content is QueryTabView query)
+        if (view is QueryTabView query)
         {
             query.HistoryRecorded -= OnHistoryRecorded;
             query.SaveQueryRequested -= OnSaveQueryRequested;
@@ -1577,135 +1645,122 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             query.TabCommandRequested -= OnTabCommandRequested;
             DetachAssistant(query);
         }
-        else if (item.Content is DefinitionTabView definition)
+        else if (view is DefinitionTabView definition)
         {
             definition.OpenInEditorRequested -= OnOpenInEditor;
         }
-        else if (item.Content is TerminalTabView terminal)
+        else if (view is TerminalTabView terminal)
         {
             terminal.NotificationSent -= OnTerminalNotification;
         }
 
-        var leaving = closed ? null : item.Content as QueryTabView;
-        Tabs.TabItems.Remove(item);
-        // Native tear-out cannot drop back into an empty primary strip.
-        if (Tabs.TabItems.Count == 0 && Host is { IsPrimary: true })
+        // TabManager raises this before the tab leaves the strip; native tear-out cannot drop back into an empty primary strip.
+        if (!closed && _tabManager.Count == 1 && Host is { IsPrimary: true })
         {
-            NewQueryTab(title: NextQueryTitle(leaving));
+            NewQueryTab(title: NextQueryTitle(view as QueryTabView));
         }
-
-        UpdateElsewhereBar();
-        CommandsChanged?.Invoke(this, EventArgs.Empty);
-        SessionChanged?.Invoke(this, EventArgs.Empty);
     }
+
+    private void OnDraftChanged(object? sender, EventArgs e) => _tabManager.NoteContentChanged(sender);
 
     public void MoveActiveTabToNewWindow()
     {
-        if (CanMoveActiveTab && Tabs.SelectedItem is TabViewItem item)
+        if (CanMoveActiveTab && _tabManager.SelectedItem is { } item)
         {
             Host?.MoveToNewWindow(item);
         }
     }
 
     // Before the workspace leaves its window, while TabView can still reach the window to unmark its strip.
-    public void Leave()
-    {
-        FinishRename(commit: true, focus: false);
-        Tabs.CanTearOutTabs = false;
-    }
+    public void Leave() => _tabManager.Leave();
 
-    // A rename keeps it off: the box would be a caption, where a press drags the tab instead of placing the caret.
-    internal void UpdateTearOut()
-    {
-        Tabs.CanTearOutTabs = false;
-        if (_renaming is null && Tabs.IsLoaded && _session is not null && Host is { CanMoveTabs: true })
-        {
-            Tabs.CanTearOutTabs = true;
-            _stripOrigin = Tabs.TransformToVisual(null).TransformPoint(default);
-        }
-    }
+    internal void TabStripLayoutUpdated() => _tabManager?.OnLayoutUpdated();
 
-    // TabView marks its strip as the window's caption, to drag tabs out, and marks it again only when the strip
-    // resizes; a bar opening above it or the object pane resizing moves it, so it is set again to mark the new place.
-    private void OnTabsLayoutUpdated(object? sender, object e)
+    internal void UpdateTearOut() => _tabManager?.UpdateTearOut();
+
+    internal bool GivesUpTabs => _session is not null && !EditingHeld && !_tabManager.IsRenaming;
+
+    internal bool EditingHeld => _editingHolders.Count > 0;
+
+    // An edit to a tab already answered for would be lost unasked; what stops a save that runs stays on.
+    internal void HoldEditing(object holder, bool held)
     {
-        if (!Tabs.CanTearOutTabs || !Tabs.IsLoaded)
+        var wasHeld = EditingHeld;
+        _ = held ? _editingHolders.Add(holder) : _editingHolders.Remove(holder);
+        if (wasHeld == EditingHeld)
         {
             return;
         }
 
-        var origin = Tabs.TransformToVisual(null).TransformPoint(default);
-        if (!origin.Equals(_stripOrigin))
+        var focused = !wasHeld && IsLoaded ? FocusManager.GetFocusedElement(XamlRoot) as Control : _focusBeforeHold;
+        foreach (var content in _tabManager.TabItems.Select(_tabManager.ContentOf))
         {
-            _stripOrigin = origin;
-            Tabs.CanTearOutTabs = false;
-            Tabs.CanTearOutTabs = true;
+            ApplyHold(content as Control);
+        }
+
+        ApplyHold(SideHost.Child as Control);
+        UpdatePendingButtons();
+        UpdateTearOut();
+        _focusBeforeHold = EditingHeld ? focused : null;
+        if (!EditingHeld && focused is not null)
+        {
+            _ = RefocusAsync(focused);
+        }
+
+        CommandsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    // A cancelled question's dialog gives the focus back as its closing transition ends, so this waits for that.
+    private async Task RefocusAsync(Control focused)
+    {
+        await WindowDialogs.WhenFreeAsync().ConfigureAwait(true);
+        if (!EditingHeld)
+        {
+            _ = focused.Focus(FocusState.Programmatic);
         }
     }
+
+    private void ApplyHold(Control? content)
+    {
+        if (content is not null)
+        {
+            content.IsEnabled = !EditingHeld;
+        }
+    }
+
+    // A tab moved back keeps the session it came with, and a closing one stays in the strip after it let go of its own.
+    internal IReadOnlyList<DatabaseSession> Sessions =>
+        [.. _tabManager.TabItems.Select(_tabManager.ContentOf).OfType<IPaneContent>()
+            .Select(content => content.Share)
+            .Where(share => share is { Holders: > 0 })
+            .Select(share => share?.Session)
+            .Append(_session)
+            .OfType<DatabaseSession>()
+            .Distinct()];
 
     private void OnOpenFilesRequested(object? sender, IReadOnlyList<string> paths) =>
         OpenFilesRequested?.Invoke(this, paths);
 
     private void OnFileSaved(object? sender, string path) => FileUsed?.Invoke(this, path);
 
-    // A .sql file's tab is named for the file, with a dot while its text differs from the file, as Notepad marks it.
-    private void ShowHeader(TabViewItem item)
+    private void OnSnapshotInvalidated(object? sender, EventArgs e)
     {
-        if (item.Content is not ITabContent content)
-        {
-            return;
-        }
-
-        var dirty = content is QueryTabView { IsDirty: true };
-        // A run ending during a rename would otherwise put the title back over the box.
-        if (!ReferenceEquals(_renaming?.Item, item))
-        {
-            item.Header = dirty ? Strings.Format("TabTitleUnsaved", content.Title) : content.Title;
-        }
-
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(item, content.Title);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(
-            item, dirty ? Strings.Get("TabUnsavedStatus") : string.Empty);
-    }
-
-    private void OnTabStateChanged(object? sender, EventArgs e)
-    {
-        // A save that gave the tab a file ends the edit, since the file's name takes over.
-        if (_renaming is { } renaming && ReferenceEquals(renaming.Tab, sender) && !renaming.Tab.CanRename)
-        {
-            FinishRename(commit: false, focus: false);
-        }
-
-        if (Tabs.TabItems.OfType<TabViewItem>().FirstOrDefault(item => ReferenceEquals(item.Content, sender)) is { } changed)
-        {
-            ShowHeader(changed);
-        }
-
-        // A tab's database, file and saved state change apart from its text, which is all the cached snapshot checks.
         if (sender is ITabContent content)
         {
             _snapshots.Remove(content);
         }
-
-        UpdateElsewhereBar();
-        CommandsChanged?.Invoke(this, EventArgs.Empty);
-        SessionChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    // A snapshot is kept by the text's version, which folding leaves as it was.
-    private void OnEditorFoldsChanged(object? sender, EventArgs e)
+    private void OnEditorFoldsInvalidated(object? sender, EventArgs e)
     {
         if (_snapshots.Keys.FirstOrDefault(content => ReferenceEquals(content.Editor, sender)) is { } content)
         {
             _snapshots.Remove(content);
         }
-
-        SessionChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnEditorTextChanged(object? sender, EventArgs e)
+    private void OnEditorHasTextChanged(object? sender, EventArgs e)
     {
-        SessionChanged?.Invoke(this, EventArgs.Empty);
         if (sender is SqlEditor editor
             && _editorHasText.TryGetValue(editor, out var had)
             && HasText(editor.Document) is var has
@@ -1721,342 +1776,39 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OnSessionWriteRequested(object? sender, EventArgs e) => Host?.WriteSessionNow();
 
-    // Built when asked for, since a menu keeps the window it first opened in and a tab can move to another.
-    private void OnTabContextRequested(UIElement sender, ContextRequestedEventArgs args)
-    {
-        // The rename box shows its own menu for its text.
-        if (sender is not TabViewItem item || ReferenceEquals(_renaming?.Item, item))
-        {
-            return;
-        }
-
-        args.Handled = true;
-        ShowTabContextMenu(item, args.TryGetPosition(item, out var point) ? point : null);
-    }
-
     internal bool ShowTabContextMenu(Windows.Graphics.PointInt32 screenPoint)
     {
-        if (TabAt(screenPoint, out _) is not { } item)
+        if (_tabManager.TabAt(screenPoint, out _) is not { } item)
         {
             return false;
         }
 
-        var point = XamlRoot.CoordinateConverter.ConvertScreenToLocal(screenPoint);
-        ShowTabContextMenu(item, XamlRoot.Content.TransformToVisual(item).TransformPoint(point));
+        var local = XamlRoot.CoordinateConverter.ConvertScreenToLocal(screenPoint);
+        var point = XamlRoot.Content.TransformToVisual(item).TransformPoint(local);
+        ShowTabContextMenu(item, point);
         return true;
     }
 
-    // Every caption press, the window's own title bar included, which finds no tab.
-    internal void TabPressed(Windows.Graphics.PointInt32 screenPoint) => _pressedTab = TabAt(screenPoint, out _);
+    internal void TabPressed(Windows.Graphics.PointInt32 screenPoint) => _tabManager.TabPressed(screenPoint);
 
-    // A caption double-click; false leaves it to the window, which maximizes or restores.
-    internal bool RenameTabAt(Windows.Graphics.PointInt32 screenPoint)
-    {
-        var pressed = _pressedTab;
-        _pressedTab = null;
-        if (TabAt(screenPoint, out var onClose) is not { Content: QueryTabView { CanRename: true } } item
-            || onClose
-            || !ReferenceEquals(item, pressed))
-        {
-            return false;
-        }
+    internal bool RenameTabAt(Windows.Graphics.PointInt32 screenPoint) => _tabManager.RenameTabAt(screenPoint);
 
-        StartRenameSoon(item);
-        return true;
-    }
+    private void ShowTabContextMenu(TabViewItem item, Windows.Foundation.Point? position) =>
+        _tabManager.ShowContextMenuFor(
+            item,
+            position,
+            CanMoveActiveTab,
+            tab => Host?.MoveToNewWindow(tab),
+            tab => _tabManager.CloseAsync(tab));
 
-    // The tab under a point on the screen, and whether the point is on that tab's close button.
-    private TabViewItem? TabAt(Windows.Graphics.PointInt32 screenPoint, out bool onClose)
-    {
-        onClose = false;
-        if (XamlRoot is not { } root)
-        {
-            return null;
-        }
+    // A tab keeps the connection it was opened on, so it joins only a workspace of that connection.
+    private bool Accepts(TabViewItem tab) =>
+        HolderOf(tab) is { } source
+        && _connection.IsSame(source._connection.Origin)
+        && !(source.Host is { IsPrimary: true } && source.TabCount == 1)
+        && !(source._tabManager.ContentOf(tab) is ProcessesTabView && ProcessesItem is { } open && !ReferenceEquals(open, tab));
 
-        var point = root.CoordinateConverter.ConvertScreenToLocal(screenPoint);
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>().Where(item => item.IsLoaded))
-        {
-            if (BoundsOf(item).Contains(point))
-            {
-                onClose = Part(item, "CloseButton") is { Visibility: Visibility.Visible } close
-                    && BoundsOf(close).Contains(point);
-                return item;
-            }
-        }
-
-        return null;
-    }
-
-    private static Windows.Foundation.Rect BoundsOf(FrameworkElement element) =>
-        element.TransformToVisual(null).TransformBounds(
-            new Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight));
-
-    // TabViewItem keeps its close button as a template part, with no property to reach it.
-    private static FrameworkElement? Part(DependencyObject root, string name)
-    {
-        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
-        {
-            var child = VisualTreeHelper.GetChild(root, index);
-            if (child is FrameworkElement element && element.Name == name)
-            {
-                return element;
-            }
-
-            if (Part(child, name) is { } found)
-            {
-                return found;
-            }
-        }
-
-        return null;
-    }
-
-    private void ShowTabContextMenu(TabViewItem item, Windows.Foundation.Point? position)
-    {
-        Tabs.SelectedItem = item;
-        var menu = new MenuFlyout();
-        if (item.Content is QueryTabView { CanRename: true })
-        {
-            var rename = new MenuFlyoutItem
-            {
-                Text = Strings.Get("MenuRenameTab"),
-                Icon = new SymbolIcon(Symbol.Rename),
-                KeyboardAcceleratorTextOverride = Strings.Get("MenuRenameTabKeys"),
-            };
-            var chosen = false;
-            rename.Click += (_, _) => chosen = true;
-            // Once the menu has handed focus back, which would otherwise take it from the box as it opens.
-            menu.Closed += (_, _) =>
-            {
-                if (chosen)
-                {
-                    StartRenameSoon(item);
-                }
-            };
-            menu.Items.Add(rename);
-        }
-
-        var move = new MenuFlyoutItem
-        {
-            Text = Strings.Get("MenuMoveToNewWindow"),
-            Icon = new SymbolIcon(Symbol.NewWindow),
-            IsEnabled = CanMoveActiveTab,
-        };
-        move.Click += (_, _) => Host?.MoveToNewWindow(item);
-        var close = new MenuFlyoutItem { Text = Strings.Get("MenuCloseThisTab"), Icon = new SymbolIcon(Symbol.Cancel) };
-        close.Click += async (_, _) => await CloseTabAsync(item).ConfigureAwait(true);
-        menu.Items.Add(move);
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(close);
-        if (position is { } point)
-        {
-            menu.ShowAt(item, new FlyoutShowOptions { Position = point });
-        }
-        else
-        {
-            menu.ShowAt(item);
-        }
-    }
-
-    // On the tab itself, never as an accelerator: F2 in the grid edits a cell.
-    private void OnTabKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == VirtualKey.F2
-            && _renaming is null
-            && sender is TabViewItem { Content: QueryTabView { CanRename: true } } item
-            && ReferenceEquals(e.OriginalSource, item))
-        {
-            e.Handled = true;
-            StartRename(item);
-        }
-    }
-
-    // While tear-out is off the strip is no caption, so a double-click arrives here instead of at the window.
-    private void OnTabDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
-    {
-        if (_renaming is null
-            && sender is TabViewItem { Content: QueryTabView { CanRename: true } } item
-            && !InButton(e.OriginalSource as DependencyObject, item))
-        {
-            e.Handled = true;
-            StartRenameSoon(item);
-        }
-    }
-
-    private static bool InButton(DependencyObject? element, DependencyObject within)
-    {
-        for (; element is not null && !ReferenceEquals(element, within); element = VisualTreeHelper.GetParent(element))
-        {
-            if (element is ButtonBase)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    // After the input that asked for it, so the press's or the menu's own focus change cannot close the box at once.
-    private void StartRenameSoon(TabViewItem item) =>
-        _ = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => StartRename(item));
-
-    // The header becomes a box over the title, so the name is typed where it shows.
-    private void StartRename(TabViewItem item)
-    {
-        if (item.Content is not QueryTabView { CanRename: true } tab || !Tabs.TabItems.Contains(item))
-        {
-            return;
-        }
-
-        FinishRename(commit: true, focus: false);
-        // Selected before the box takes focus, since a new selection focuses the tab's editor.
-        Tabs.SelectedItem = item;
-        var box = new TextBox
-        {
-            Text = tab.Title,
-            PlaceholderText = tab.AutomaticTitle,
-            FontSize = 12,
-            MinWidth = 0,
-            MinHeight = 0,
-            Padding = new Thickness(6, 2, 6, 2),
-            VerticalAlignment = VerticalAlignment.Center,
-            IsSpellCheckEnabled = false,
-            IsTextPredictionEnabled = false,
-        };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(box, "TabRenameBox");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, Strings.Get("TabRenameBoxName"));
-        _renaming = new TabRename(item, tab, box, item.HorizontalContentAlignment, Tabs.CanReorderTabs);
-        UpdateTearOut();
-        // A drag that starts in the box selects text rather than moving the tab.
-        Tabs.CanReorderTabs = false;
-        item.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        item.Header = box;
-        box.KeyDown += OnRenameKeyDown;
-        box.KeyUp += OnRenameKeyUp;
-        box.LostFocus += OnRenameLostFocus;
-        item.UpdateLayout();
-        if (box.IsLoaded)
-        {
-            ReadyRenameBox(box);
-        }
-        else
-        {
-            box.Loaded += OnRenameBoxLoaded;
-        }
-    }
-
-    private void OnRenameBoxLoaded(object sender, RoutedEventArgs e)
-    {
-        var box = (TextBox)sender;
-        box.Loaded -= OnRenameBoxLoaded;
-        ReadyRenameBox(box);
-    }
-
-    // Watched once the seeded text is in, so only a change the user makes counts as an edit.
-    private void ReadyRenameBox(TextBox box)
-    {
-        if (!ReferenceEquals(_renaming?.Box, box))
-        {
-            return;
-        }
-
-        box.TextChanging += OnRenameTextChanging;
-        box.Focus(FocusState.Keyboard);
-        box.SelectAll();
-    }
-
-    // Typing with focus counts even when it gives the same text back; a paste from the box's menu has no focus.
-    private void OnRenameTextChanging(TextBox sender, TextBoxTextChangingEventArgs args)
-    {
-        if (args.IsContentChanging
-            && _renaming is { } renaming
-            && ReferenceEquals(renaming.Box, sender)
-            && (sender.FocusState != FocusState.Unfocused || sender.Text != renaming.OpenedWith))
-        {
-            renaming.Edited = true;
-        }
-    }
-
-    // TabViewItem moves to the next tab on an arrow the box does not take at its ends, which would end the edit.
-    private void OnRenameKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (_renaming is not { } renaming || !ReferenceEquals(renaming.Box, sender))
-        {
-            return;
-        }
-
-        switch (e.Key)
-        {
-            case VirtualKey.Enter or VirtualKey.Escape:
-                renaming.Pressed = e.Key;
-                e.Handled = true;
-                break;
-            case VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down or VirtualKey.Home
-                or VirtualKey.End:
-                e.Handled = true;
-                break;
-            default:
-                break;
-        }
-    }
-
-    // On the key's release after its press here: the Enter that chose the menu item is released over the box.
-    private void OnRenameKeyUp(object sender, KeyRoutedEventArgs e)
-    {
-        if (_renaming is { Pressed: { } pressed } renaming && ReferenceEquals(renaming.Box, sender) && e.Key == pressed)
-        {
-            e.Handled = true;
-            FinishRename(commit: pressed == VirtualKey.Enter, focus: true);
-        }
-    }
-
-    // Focus leaving commits, as a rename does in Windows; the box's own menu takes focus only while it shows.
-    private void OnRenameLostFocus(object sender, RoutedEventArgs e)
-    {
-        if (_renaming is { } renaming
-            && ReferenceEquals(renaming.Box, sender)
-            && renaming.Box.FocusState == FocusState.Unfocused
-            && renaming.Box.ContextFlyout is not { IsOpen: true }
-            && renaming.Box.SelectionFlyout is not { IsOpen: true })
-        {
-            FinishRename(commit: true, focus: false);
-        }
-    }
-
-    // A commit with no edit since the box opened keeps an automatic title automatic.
-    private void FinishRename(bool commit, bool focus)
-    {
-        if (_renaming is not { } renaming)
-        {
-            return;
-        }
-
-        _renaming = null;
-        var box = renaming.Box;
-        box.KeyDown -= OnRenameKeyDown;
-        box.KeyUp -= OnRenameKeyUp;
-        box.LostFocus -= OnRenameLostFocus;
-        box.TextChanging -= OnRenameTextChanging;
-        box.Loaded -= OnRenameBoxLoaded;
-        if (focus)
-        {
-            renaming.Tab.FocusContent();
-        }
-
-        renaming.Item.HorizontalContentAlignment = renaming.Alignment;
-        Tabs.CanReorderTabs = renaming.Reorders;
-        if (commit && renaming.Edited)
-        {
-            renaming.Tab.Rename(box.Text);
-        }
-
-        ShowHeader(renaming.Item);
-        UpdateTearOut();
-    }
-
-    // Each press on a tab may start a drag out of the strip, so the window is asked for before any drag.
-    private void OnTabTearOutWindowRequested(TabView sender, TabViewTabTearOutWindowRequestedEventArgs args)
+    internal void TearOutWindowRequested(TabViewTabTearOutWindowRequestedEventArgs args)
     {
         if (Host is { } host)
         {
@@ -2065,61 +1817,43 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         }
     }
 
-    private void OnTabTearOutRequested(TabView sender, TabViewTabTearOutRequestedEventArgs args)
+    internal void TearOutRequested(TabViewItem tab)
     {
-        foreach (var tab in args.Tabs.OfType<TabViewItem>())
-        {
-            // WinUI 2.6.4 leaves this event's NewWindowId empty; retain the window supplied at drag start.
-            Host?.TearOut(tab, _tearOutWindow);
-        }
+        Host?.TearOut(tab, _tearOutWindow);
     }
 
-    private void OnExternalTornOutTabsDropping(TabView sender, TabViewExternalTornOutTabsDroppingEventArgs args) =>
-        args.AllowDrop = Host is { AcceptsTabs: true } && args.Tabs.OfType<TabViewItem>().All(Accepts);
+    internal bool AcceptsTornTabs(IEnumerable<TabViewItem> tabs) =>
+        Host is { AcceptsTabs: true } && tabs.All(Accepts);
 
-    // A tab keeps the connection it was opened on, so it joins only a workspace of that connection.
-    private bool Accepts(TabViewItem tab) =>
-        HolderOf(tab) is { } source
-        && _connection.IsSame(source._connection.Origin)
-        && !(source.Host is { IsPrimary: true } && source.TabCount == 1)
-        && !(tab.Content is ProcessesTabView && ProcessesItem is { } open && !ReferenceEquals(open, tab));
-
-    private void OnExternalTornOutTabsDropped(TabView sender, TabViewExternalTornOutTabsDroppedEventArgs args)
+    internal void ReceiveTornTabs(IEnumerable<TabViewItem> tabs, int index)
     {
-        var index = args.DropIndex;
-        foreach (var tab in args.Tabs.OfType<TabViewItem>())
+        foreach (var tab in tabs)
         {
-            if (HolderOf(tab) is { } source)
+            if (HolderOf(tab) is not { } source)
             {
-                // The drag can leave this strip again before the pointer is released.
-                _tearOutWindow = source.XamlRoot.ContentIslandEnvironment.AppWindowId;
-                source.Release(tab);
+                continue;
             }
 
-            Take(tab, index++);
-        }
-    }
+            var content = source.ContentOf(tab);
+            if (content is null)
+            {
+                continue;
+            }
 
-    // Closing a tab drops what was typed in its rename box.
-    private Task CloseTabAsync(TabViewItem item)
-    {
-        if (ReferenceEquals(_renaming?.Item, item))
+            _tearOutWindow = source.XamlRoot.ContentIslandEnvironment.AppWindowId;
+            source.Release(tab);
+            Take(tab, content, index++);
+        }
+
+        // A tab keeps the session it came with, which can hold its file another way than this window's does.
+        if (!ShowsChangesOnConnect
+            && _session is { } own
+            && FileHold.Of(own) is { } hold
+            && Sessions.Select(FileHold.Of).Any(other => other is not null && !other.IsAs(hold)))
         {
-            FinishRename(commit: false, focus: false);
+            ShowChangesOnConnect(asksBeforeWrites: false);
         }
-
-        return _tabs.CloseAsync(item);
     }
-
-    IReadOnlyList<TabViewItem> IWorkspaceTabsView<TabViewItem>.Items => [.. Tabs.TabItems.OfType<TabViewItem>()];
-
-    IWorkspaceTab? IWorkspaceTabsView<TabViewItem>.ContentOf(TabViewItem item) => item.Content as ITabContent;
-
-    void IWorkspaceTabsView<TabViewItem>.SelectTab(TabViewItem item) => Tabs.SelectedItem = item;
-
-    Task<bool> IWorkspaceTabsView<TabViewItem>.ConfirmCloseHeldAsync(IWorkspaceTab tab) => ConfirmCloseHeldAsync(tab);
-
-    void IWorkspaceTabsView<TabViewItem>.Remove(TabViewItem item) => Release(item, closed: true);
 
     private async Task<bool> ConfirmCloseHeldAsync(IWorkspaceTab content)
     {
@@ -2148,6 +1882,8 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         ChangesBar.IsOpen = true;
     }
 
+    internal bool ShowsChangesOnConnect => ChangesBar.IsOpen;
+
     internal void HideChangesOnConnect()
     {
         ChangesBar.IsOpen = false;
@@ -2158,11 +1894,11 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     private void UpdateElsewhereBar()
     {
         var tabs = new List<HeldTab>();
-        foreach (var item in Tabs.TabItems.OfType<TabViewItem>())
+        foreach (var item in _tabManager.TabItems)
         {
-            if (item.Content is ITabContent content)
+            if (_tabManager.ContentOf(item) is ITabContent content)
             {
-                tabs.Add(new HeldTab(content.Title, content.Transaction, ReferenceEquals(item, Tabs.SelectedItem)));
+                tabs.Add(new HeldTab(content.Title, content.Transaction, ReferenceEquals(item, _tabManager.SelectedItem)));
             }
         }
 
@@ -2189,9 +1925,9 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OnShowTransactionTab(object sender, RoutedEventArgs e)
     {
-        if (ShowTransactionTabButton.Tag is int target && target < Tabs.TabItems.Count)
+        if (ShowTransactionTabButton.Tag is int target && target < _tabManager.Count)
         {
-            Tabs.SelectedIndex = target;
+            _tabManager.SelectedIndex = target;
         }
     }
 
@@ -2317,28 +2053,73 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var narrow = e.NewSize.Width < NarrowBreakpoint;
-        if (narrow == _narrowLayout)
+        var size = e.NewSize.Width < NarrowBreakpoint ? LayoutSize.Narrow
+            : e.NewSize.Width < LargeBreakpoint ? LayoutSize.Medium
+            : LayoutSize.Large;
+
+        if (size == _layoutSize)
         {
             return;
         }
 
-        if (narrow)
+        if (size == LayoutSize.Narrow && _layoutSize != LayoutSize.Narrow)
         {
             _objectsVisibleBeforeNarrow = ObjectsVisible;
         }
 
-        _narrowLayout = narrow;
-        VisualStateManager.GoToState(this, narrow ? "NarrowLayout" : "WideLayout", true);
-
-        if (!narrow && WorkspaceGrid.Visibility == Visibility.Visible && _objectsVisibleBeforeNarrow)
+        _layoutSize = size;
+        var state = size switch
         {
-            ObjectsColumn.MaxWidth = ObjectPane.MaxWidth;
-            ObjectsColumn.MinWidth = ObjectPane.MinWidth;
-            ObjectsColumn.Width = new GridLength(_workbench.ObjectPaneWidth);
+            LayoutSize.Narrow => "NarrowLayout",
+            LayoutSize.Medium => "MediumLayout",
+            _ => "LargeLayout",
+        };
+        VisualStateManager.GoToState(this, state, true);
+
+        switch (size)
+        {
+            case LayoutSize.Narrow:
+                ObjectsPane.Visibility = Visibility.Collapsed;
+                ObjectsSplitter.Visibility = Visibility.Collapsed;
+                ObjectsColumn.MinWidth = 0;
+                ObjectsColumn.MaxWidth = 0;
+                SidebarToggleIcon.Glyph = "\uE8A0";
+                break;
+            case LayoutSize.Medium:
+                ObjectsColumn.MaxWidth = ObjectPane.CompactMaxWidth;
+                ObjectsColumn.MinWidth = ObjectPane.MinWidth;
+                if (WorkspaceGrid.Visibility == Visibility.Visible && _objectsVisibleBeforeNarrow)
+                {
+                    ObjectsPane.Visibility = Visibility.Visible;
+                    ObjectsSplitter.Visibility = Visibility.Visible;
+                    ObjectsColumn.Width = new GridLength(
+                        ObjectPane.ClampCompact(_workbench.ObjectPaneWidth));
+                    SidebarToggleIcon.Glyph = "\uE89F";
+                }
+
+                break;
+            default:
+                ObjectsColumn.MaxWidth = ObjectPane.MaxWidth;
+                ObjectsColumn.MinWidth = ObjectPane.MinWidth;
+                if (WorkspaceGrid.Visibility == Visibility.Visible && _objectsVisibleBeforeNarrow)
+                {
+                    ObjectsPane.Visibility = Visibility.Visible;
+                    ObjectsSplitter.Visibility = Visibility.Visible;
+                    ObjectsColumn.Width = new GridLength(_workbench.ObjectPaneWidth);
+                    SidebarToggleIcon.Glyph = "\uE89F";
+                }
+
+                break;
         }
 
         CommandsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private enum LayoutSize
+    {
+        Narrow,
+        Medium,
+        Large,
     }
 
     private void OnObjectsPaneSizeChanged(object sender, SizeChangedEventArgs e)
@@ -2703,6 +2484,8 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
             default:
                 break;
         }
+
+        UpdateBreadcrumb();
     }
 
     // A list item's name comes from its container, not from the template inside it.
@@ -3107,6 +2890,7 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
         DatabaseButtonText.Text = current ?? Strings.Get("DatabaseNone");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
             DatabaseButton, Strings.Format("DatabaseButtonName", current ?? Strings.Get("DatabaseNone")));
+        UpdateBreadcrumb();
         if (current is null)
         {
             _ = LearnOwnDatabaseAsync(session);
@@ -3290,18 +3074,64 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
     }
 
     private async void OnTabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args) =>
-        await CloseTabAsync(args.Tab).ConfigureAwait(true);
+        await _tabManager.CloseAsync(args.Tab).ConfigureAwait(true);
 
     // The window asks again when it is activated, as another program may have changed the file meanwhile.
     public Task CheckFileAsync() => ActiveTab is QueryTabView query ? query.CheckDiskAsync() : Task.CompletedTask;
 
-    private void OnTabSelectionChanged(object sender, SelectionChangedEventArgs e)
+    // The window's strip selected one of this workspace's tabs.
+    internal void ActiveTabSelected()
     {
-        ActiveTab?.FocusContent();
+        ShowActiveTabContent();
+        if (!_restoringTab)
+        {
+            FocusActiveTab();
+        }
+
         _ = CheckFileAsync();
         UpdateElsewhereBar();
         CommandsChanged?.Invoke(this, EventArgs.Empty);
         SessionChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    // A tab just put in the host that cannot take the focus yet takes it once loaded.
+    private void FocusActiveTab()
+    {
+        if (ActiveTab is not { } tab)
+        {
+            return;
+        }
+
+        tab.FocusContent();
+        if (tab is not FrameworkElement { IsLoaded: false } view || HoldsFocus(view))
+        {
+            return;
+        }
+
+        void OnLoaded(object sender, RoutedEventArgs args)
+        {
+            view.Loaded -= OnLoaded;
+            if (ReferenceEquals(ActiveTab, tab))
+            {
+                tab.FocusContent();
+            }
+        }
+
+        view.Loaded += OnLoaded;
+    }
+
+    private bool HoldsFocus(DependencyObject view)
+    {
+        var element = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as DependencyObject : null;
+        for (; element is not null; element = VisualTreeHelper.GetParent(element))
+        {
+            if (ReferenceEquals(element, view))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void OnCancelConnect(object sender, RoutedEventArgs e) => _connection.CancelConnect();
@@ -3311,27 +3141,12 @@ public sealed partial class WorkspaceView : UserControl, IWorkspaceTabsView<TabV
 
     private void OnEditConnection(object sender, RoutedEventArgs e) => EditRequested?.Invoke(this, EventArgs.Empty);
 
+    private void OnFileAccessRequested(object? sender, EventArgs e) => FileAccessRequested?.Invoke(this, EventArgs.Empty);
+
     private void OnCopyDetails(object sender, RoutedEventArgs e) => CopyText(_failureDetails);
+}
 
-    // The header a rename swapped for its box, and what the strip allowed before it.
-    private sealed class TabRename(
-        TabViewItem item, QueryTabView tab, TextBox box, HorizontalAlignment alignment, bool reorders)
-    {
-        public TabViewItem Item { get; } = item;
-
-        public QueryTabView Tab { get; } = tab;
-
-        public TextBox Box { get; } = box;
-
-        public HorizontalAlignment Alignment { get; } = alignment;
-
-        public bool Reorders { get; } = reorders;
-
-        public string OpenedWith { get; } = box.Text;
-
-        public bool Edited { get; set; }
-
-        // Enter or Escape pressed in the box, which its release then acts on.
-        public VirtualKey? Pressed { get; set; }
-    }
+internal sealed record BreadcrumbItem(string Label, TreeViewNode? TreeNode)
+{
+    public override string ToString() => Label;
 }

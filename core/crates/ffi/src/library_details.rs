@@ -109,11 +109,15 @@ pub struct DeviceSettingsRecord {
     // This device removed the SSH profile link, and no pull has shown the record without it yet.
     #[uniffi(default = false)]
     pub ssh_profile_unlinked: bool,
+    // The record's own database where the connection opens the DuckDB file a Mac named; None from the Apple apps.
+    #[uniffi(default = None)]
+    pub recorded_database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum LocalPasswordSourceRecord {
     File { path: String },
+    JumpServer { path: String, instance: String },
     Command { shell: String, reuse_seconds: Option<u32> },
 }
 
@@ -252,6 +256,7 @@ impl ConnectionLibrary {
         self.blocking(move |store| {
             let updated = store.update_blocking(id, |saved| {
                 keep_unknown_tunnel_members(&mut device, &saved.device);
+                device.recorded_database = saved.device.recorded_database.take();
                 saved.device = device;
             })?;
             updated
@@ -513,6 +518,10 @@ impl From<&DeviceOnly> for DeviceSettingsRecord {
                 LocalPasswordSource::File { path } => LocalPasswordSourceRecord::File {
                     path: path.display().to_string(),
                 },
+                LocalPasswordSource::JumpServer { path, instance } => LocalPasswordSourceRecord::JumpServer {
+                    path: path.display().to_string(),
+                    instance: instance.clone(),
+                },
                 LocalPasswordSource::Command { shell, reuse_seconds } => LocalPasswordSourceRecord::Command {
                     shell: shell.clone(),
                     reuse_seconds: *reuse_seconds,
@@ -567,6 +576,7 @@ impl From<&DeviceOnly> for DeviceSettingsRecord {
             }),
             tls_mode_unsettled: device.tls_mode_unsettled,
             ssh_profile_unlinked: device.ssh_profile_unlinked,
+            recorded_database: device.recorded_database.clone(),
         }
     }
 }
@@ -628,6 +638,7 @@ impl From<DeviceSettingsRecord> for DeviceOnly {
             }),
             tls_mode_unsettled: record.tls_mode_unsettled,
             ssh_profile_unlinked: record.ssh_profile_unlinked,
+            recorded_database: record.recorded_database,
         }
     }
 }
@@ -637,6 +648,10 @@ impl From<LocalPasswordSourceRecord> for LocalPasswordSource {
         match record {
             LocalPasswordSourceRecord::File { path } => Self::File {
                 path: PathBuf::from(path),
+            },
+            LocalPasswordSourceRecord::JumpServer { path, instance } => Self::JumpServer {
+                path: PathBuf::from(path),
+                instance,
             },
             LocalPasswordSourceRecord::Command { shell, reuse_seconds } => Self::Command { shell, reuse_seconds },
         }
@@ -670,6 +685,10 @@ impl From<&CredentialProfile> for CredentialProfileRecord {
                     source: match source {
                         LocalPasswordSource::File { path } => LocalPasswordSourceRecord::File {
                             path: path.display().to_string(),
+                        },
+                        LocalPasswordSource::JumpServer { path, instance } => LocalPasswordSourceRecord::JumpServer {
+                            path: path.display().to_string(),
+                            instance: instance.clone(),
                         },
                         LocalPasswordSource::Command { shell, reuse_seconds } => LocalPasswordSourceRecord::Command {
                             shell: shell.clone(),

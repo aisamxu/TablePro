@@ -465,12 +465,15 @@ fn the_terminal_variables_and_working_folder_reach_the_program() {
     assert!(probe.shows(&format!("cwd={}|", real.display())), "{}", probe.screen());
 }
 
+// A package build's HOME can be wider than the terminal, so the shell compares and prints a short answer.
 #[test]
 fn the_working_folder_defaults_to_home() {
     let home = std::env::home_dir().unwrap().canonicalize().unwrap();
-    let mut probe = Probe::start(sh("printf 'cwd=%s|\\n' \"$(pwd -P)\""));
+    let mut config = sh("if [ \"$(pwd -P)\" = \"$TP_HOME\" ]; then echo tp-home-yes; else echo tp-home-no; fi");
+    config.env = vec![("TP_HOME".into(), home.into_os_string())];
+    let mut probe = Probe::start(config);
 
-    assert!(probe.shows(&format!("cwd={}|", home.display())), "{}", probe.screen());
+    assert!(probe.shows("tp-home-yes"), "{}", probe.screen());
 }
 
 #[test]
@@ -555,7 +558,7 @@ fn a_prompt_the_user_answers_is_not_read_but_the_reply_is() {
     assert!(probe.session.key(&enter()));
 
     assert!(probe.shows("tp-answer"), "{}", probe.screen());
-    assert_eq!(probe.view.announcement().as_deref(), Some("tp-answer"));
+    assert_eq!(probe.announces("tp-answer"), "tp-answer");
 }
 
 #[test]
@@ -571,7 +574,7 @@ fn a_result_seen_before_its_line_end_is_read_once_the_line_ends() {
     std::fs::write(&go, b"").unwrap();
 
     assert!(probe.shows("tp-next"), "{}", probe.screen());
-    assert_eq!(probe.view.announcement().as_deref(), Some("tp-result\ntp-next"));
+    assert_eq!(probe.announces("tp-result\ntp-next"), "tp-result\ntp-next");
 }
 
 #[test]

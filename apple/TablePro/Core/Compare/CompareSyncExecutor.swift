@@ -37,11 +37,11 @@ internal struct CompareSyncExecutionSettings {
         return allowedHazardStatementIds.contains(statement.id)
     }
 
-    /// A structure sync asks a different question from a data sync. Every engine here supports a
-    /// transaction over DML, but MySQL, MariaDB and Oracle commit implicitly on every DDL
-    /// statement, so wrapping a structure script in one produces a ROLLBACK that undoes nothing
-    /// while the run reports "The target is unchanged." `supportsTransactionalDDL` is the flag
-    /// that distinguishes them, and the driver already publishes it.
+    // A structure sync asks a different question from a data sync. Every engine here supports a
+    // transaction over DML, but MySQL, MariaDB and Oracle commit implicitly on every DDL
+    // statement, so wrapping a structure script in one produces a ROLLBACK that undoes nothing
+    // while the run reports "The target is unchanged." `supportsTransactionalDDL` is the flag
+    // that distinguishes them, and the driver already publishes it.
     internal func usesTransaction(for mode: CompareSyncMode, driver: any PluginDatabaseDriver) -> Bool {
         let supported = mode == .structure ? driver.supportsTransactionalDDL : driver.supportsTransactions
         return wrapInTransaction && supported && errorHandling != .skipAndContinue
@@ -54,8 +54,8 @@ internal struct SyncStatementOutcome: Identifiable {
     internal let error: String?
     internal let wasSkipped: Bool
 
-    /// Whether the driver ran it, which is not the same as whether it was accepted: a statement that
-    /// changed more rows than it was built for has already changed them by the time it is refused.
+    // Whether the driver ran it, which is not the same as whether it was accepted: a statement that
+    // changed more rows than it was built for has already changed them by the time it is refused.
     internal let didExecute: Bool
 
     internal init(
@@ -82,15 +82,15 @@ internal struct CompareSyncRunResult {
     internal let rolledBack: Bool
     internal let cancelled: Bool
 
-    /// Set when the statements ran but the transaction could not be committed, which leaves the
-    /// target in whatever state the engine decided rather than in either of the two the user
-    /// expects.
+    // Set when the statements ran but the transaction could not be committed, which leaves the
+    // target in whatever state the engine decided rather than in either of the two the user
+    // expects.
     internal let commitFailure: String?
 
     // A run that had to roll back and could not, so the target is in neither state the user expects.
     internal let rollbackFailure: String?
 
-    /// Tables whose storage cannot roll back, so a rolled-back run still left their rows written.
+    // Tables whose storage cannot roll back, so a rolled-back run still left their rows written.
     internal let nonTransactionalObjects: [String]
 
     // Set when the run joined a transaction the session already held: that transaction's state once the run ended.
@@ -118,8 +118,8 @@ internal struct CompareSyncRunResult {
         outcomes.filter { $0.succeeded }.count
     }
 
-    /// Everything the target actually ran, refusals included, which is what says whether the target
-    /// was written at all.
+    // Everything the target actually ran, refusals included, which is what says whether the target
+    // was written at all.
     internal var writtenStatementCount: Int {
         outcomes.filter { $0.didExecute }.count
     }
@@ -146,12 +146,15 @@ internal actor CompareSyncExecutor {
         self.gate = gate
     }
 
+    // `host` is the leased driver `driver` came from. The pool reads its status, so a session that keeps a setting is
+    // closed through it.
     internal func apply(
         statements: [SyncStatement],
         mode: CompareSyncMode,
         settings: CompareSyncExecutionSettings,
         target: DatabaseEndpoint,
         driver: any PluginDatabaseDriver,
+        host: DatabaseDriver,
         progress: Progress,
         nonTransactionalObjects: Set<String> = []
     ) async throws -> CompareSyncRunResult {
@@ -202,6 +205,7 @@ internal actor CompareSyncExecutor {
                 mode: mode,
                 settings: settings,
                 driver: driver,
+                host: host,
                 progress: progress,
                 nonTransactionalObjects: nonTransactionalObjects
             )
@@ -214,6 +218,7 @@ internal actor CompareSyncExecutor {
         mode: CompareSyncMode,
         settings: CompareSyncExecutionSettings,
         driver: any PluginDatabaseDriver,
+        host: DatabaseDriver,
         progress: Progress,
         nonTransactionalObjects: Set<String>
     ) async throws -> CompareSyncRunResult {
@@ -239,12 +244,12 @@ internal actor CompareSyncExecutor {
             }
             var didExecute = false
             do {
-                let result = try await driver.execute(query: statement.sql)
+                let result = try await Self.execute(statement, on: driver)
                 didExecute = true
                 try Self.verify(statement, rowsAffected: result.rowsAffected)
-                /// A scope is only closed once its closing statement has actually run. Dropping it
-                /// before the call left a failed close with nothing to retry it, and the connection
-                /// went back to the pool still holding the session state.
+                // A scope is only closed once its closing statement has actually run. Dropping it
+                // before the call left a failed close with nothing to retry it, and the connection
+                // went back to the pool still holding the session state.
                 switch statement.sessionEffect {
                 case .opens(let scope, let closingSQL):
                     openScopes.append((scope, closingSQL))
@@ -274,7 +279,7 @@ internal actor CompareSyncExecutor {
         }
         progress.completedUnitCount = completed
 
-        await closeSessionScopes(openScopes, on: driver)
+        let stillOpen = await closeSessionScopes(openScopes, on: driver)
 
         var shouldRollback = usesTransaction
             && (cancelled || (stopped && settings.errorHandling == .stopAndRollback))
@@ -282,12 +287,18 @@ internal actor CompareSyncExecutor {
         if usesTransaction, !shouldRollback, await driver.sessionTransactionState() == .abortedTransaction {
             shouldRollback = true
         }
+        // A Stop during the last statement, the scope closes or the probe above meets no check in the loop, and the
+        // commit is shielded, so it is read here, last before the outcome is chosen.
+        if !cancelled, progress.isCancelled || Task.isCancelled {
+            cancelled = true
+            shouldRollback = usesTransaction
+        }
         var commitFailure: String?
         var rollbackFailure: String?
         if usesTransaction {
             if shouldRollback {
                 do {
-                    try await driver.rollbackTransaction()
+                    try await TaskCancellationShield.run { try await driver.rollbackTransaction() }
                 } catch {
                     Self.logger.error("Sync rollback failed: \(error.publicLogShape, privacy: .public)")
                     rollbackFailure = error.localizedDescription
@@ -295,19 +306,25 @@ internal actor CompareSyncExecutor {
             } else {
                 // The failure belongs in the result, not instead of it: the outcomes say what already ran.
                 do {
-                    try await driver.commitTransaction()
+                    try await TaskCancellationShield.run { try await driver.commitTransaction() }
                 } catch {
                     Self.logger.error("Sync commit failed: \(error.publicLogShape, privacy: .public)")
                     commitFailure = error.localizedDescription
                 }
             }
         }
-        let joined: PluginSessionTransactionState? = owner == .session
+        var joined: PluginSessionTransactionState? = owner == .session
             ? await driver.sessionTransactionState()
             : nil
+        if case .closed(let loss) = await settleSessionScopes(stillOpen, on: driver, host: host) {
+            joined = nil
+            if let loss, commitFailure == nil, rollbackFailure == nil {
+                commitFailure = IdentityInsertSessionClosedError(loss: loss).localizedDescription
+            }
+        }
 
-        /// Named from what ran, not from what the script mentioned: a table whose statements never
-        /// reached the target has nothing left in it to warn about.
+        // Named from what ran, not from what the script mentioned: a table whose statements never
+        // reached the target has nothing left in it to warn about.
         let written = Set(outcomes.filter { $0.didExecute }.map { $0.statement.objectName })
         return CompareSyncRunResult(
             outcomes: outcomes,
@@ -334,19 +351,45 @@ internal actor CompareSyncExecutor {
         )
     }
 
-    /// Session state such as SQL Server's `IDENTITY_INSERT` is not transactional and outlives the
-    /// run on a pooled connection, so a scope a stopped run opened is closed whatever stopped it.
+    // `IDENTITY_INSERT` is not transactional and outlives the run on a pooled connection, so a scope a stopped run
+    // opened is closed whatever stopped it. Shielded: a Stop cancels this task, and Dameng drops a statement a
+    // cancelled task issues before sending it. Returns the ones that would not close, in the order they opened.
     private func closeSessionScopes(
         _ scopes: [(scope: String, closingSQL: String)],
         on driver: any PluginDatabaseDriver
-    ) async {
+    ) async -> [(scope: String, closingSQL: String)] {
+        var stillOpen: [(scope: String, closingSQL: String)] = []
         for scope in scopes.reversed() {
             do {
-                _ = try await driver.execute(query: scope.closingSQL)
+                _ = try await TaskCancellationShield.run { try await driver.execute(query: scope.closingSQL) }
             } catch {
                 Self.logger.error("Closing a sync session scope failed: \(error.publicLogShape, privacy: .public)")
+                stillOpen.append(scope)
             }
         }
+        return stillOpen.reversed()
+    }
+
+    // Tried once more after the run's transaction, since a failed one can refuse a SET that then goes through. A
+    // session that keeps the setting is closed before another lease takes it.
+    private func settleSessionScopes(
+        _ scopes: [(scope: String, closingSQL: String)],
+        on driver: any PluginDatabaseDriver,
+        host: DatabaseDriver
+    ) async -> IdentityInsertSession.Settlement {
+        guard await !closeSessionScopes(scopes, on: driver).isEmpty else { return .open }
+        Self.logger.error("A sync session keeps a setting its script opened, so the session is closed")
+        return .closed(await host.closingUnsettledSession())
+    }
+
+    // A Stop can land after the server took an opening SET and before its answer is read. Unshielded, the scope was
+    // never recorded and nothing closed it.
+    private static func execute(
+        _ statement: SyncStatement,
+        on driver: any PluginDatabaseDriver
+    ) async throws -> PluginQueryResult {
+        guard case .opens = statement.sessionEffect else { return try await driver.execute(query: statement.sql) }
+        return try await TaskCancellationShield.run { try await driver.execute(query: statement.sql) }
     }
 
     private static func verify(_ statement: SyncStatement, rowsAffected: Int) throws {
@@ -371,10 +414,10 @@ internal actor CompareSyncExecutor {
         return OperationKind.worst(of: statements.map { $0.sql }, databaseType: databaseType)
     }
 
-    /// The confirmation shows the start of the script, and the trailer names the whole of it: the
-    /// statement count and a hash of every statement, so two scripts that share their first ten
-    /// thousand characters are never recorded as the same run. Each statement is written the way the
-    /// saved script writes it, so the gate reads statements ended where they end.
+    // The confirmation shows the start of the script, and the trailer names the whole of it: the
+    // statement count and a hash of every statement, so two scripts that share their first ten
+    // thousand characters are never recorded as the same run. Each statement is written the way the
+    // saved script writes it, so the gate reads statements ended where they end.
     static func digest(
         of statements: [SyncStatement],
         databaseType: DatabaseType,

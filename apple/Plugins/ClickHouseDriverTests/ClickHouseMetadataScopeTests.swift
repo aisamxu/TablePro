@@ -52,6 +52,29 @@ struct ClickHouseMetadataScopeTests {
         #expect(server.requests.allSatisfy { $0.body.contains(#"= 'a\\''b'"#) })
     }
 
+    // Each read swaps in a new, non-empty set, so reads that overlap without the lock free the old one twice.
+    @Test("Tables read at once on one driver do not race on the column kinds it keeps")
+    func concurrentColumnReads() async throws {
+        let server = ClickHouseStubServer { _ in
+            ClickHouseStubReply(
+                statusCode: 200,
+                body: "name\ttype\tdefault_kind\tdefault_expression\tcomment\n"
+                    + "String\tString\tString\tString\tString\n"
+                    + "c\tString\tMATERIALIZED\tlower('x')\t\n"
+            )
+        }
+        let driver = server.connectedDriver()
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0 ..< 2_000 {
+                group.addTask { _ = try await driver.fetchColumns(table: "t\(index)", schema: "vb") }
+            }
+            try await group.waitForAll()
+        }
+
+        #expect(driver.nonDefaultColumnKinds == ["c"])
+    }
+
     @Test("All-tables metadata names the database asked about")
     func allTablesMetadataNamesTheDatabase() {
         let driver = ClickHouseStubServer().connectedDriver()
@@ -140,5 +163,18 @@ struct ClickHouseMetadataScopeTests {
 
         await #expect(throws: PluginObjectSourceError.self) { try await driver.fetchRoutineDDL(routine) }
         #expect(server.requests.map(\.body) == ["SELECT create_query FROM system.functions WHERE name = 'exec_fn'"])
+    }
+
+    // The client that replays a dump stays on one database, so a bare header built the view there.
+    @Test("A dump's CREATE VIEW names the view's database, and the sidebar's read keeps the bare name")
+    func exportedViewNamesItsDatabase() async throws {
+        let server = ClickHouseStubServer { _ in
+            ClickHouseStubReply(statusCode: 200, body: "engine\tas_select\nString\tString\nView\tSELECT 1 AS a\n")
+        }
+        let driver = server.connectedDriver()
+
+        #expect(try await driver.fetchViewDefinitionForExport(view: "v", schema: "vb")
+            == "CREATE VIEW `vb`.`v` AS\nSELECT 1 AS a")
+        #expect(try await driver.fetchViewDefinition(view: "v", schema: "vb") == "CREATE VIEW `v` AS\nSELECT 1 AS a")
     }
 }
