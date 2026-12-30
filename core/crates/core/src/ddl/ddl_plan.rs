@@ -109,10 +109,14 @@ impl DdlPlan {
 }
 
 /// Statements as the user reads them: each ended and set apart.
-pub(super) fn script<'a>(statements: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn script<'a>(statements: impl IntoIterator<Item = &'a str>) -> String {
     statements
         .into_iter()
-        .map(|statement| format!("{statement};"))
+        .map(|statement| match statement.ends_with(';') {
+            // A PL/SQL block ends with its own semicolon, and only a line with a slash ends it in a script.
+            true => format!("{statement}\n/"),
+            false => format!("{statement};"),
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }

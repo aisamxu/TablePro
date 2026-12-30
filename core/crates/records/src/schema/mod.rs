@@ -10,7 +10,8 @@ mod sealed;
 mod team;
 
 pub use personal::{
-    AI_POLICIES, COLORS, DRIVER_TYPES, EXTERNAL_ACCESS, SAFE_MODE_LEVELS, SSL_MODES, core_driver, wire_type,
+    AI_POLICIES, COLORS, DRIVER_TYPES, EXTERNAL_ACCESS, SAFE_MODE_LEVELS, SSL_MODES, core_driver, opens_a_file,
+    wire_type,
 };
 pub use readable::readable;
 pub use sealed::HISTORY_ENTRY;
@@ -176,6 +177,7 @@ pub fn schema(kind: Kind) -> Schema {
         Kind::LibraryConnection => team::LIBRARY_CONNECTION,
         Kind::LibraryFolder => team::LIBRARY_FOLDER,
         Kind::LibraryQuery => team::LIBRARY_QUERY,
+        Kind::LibraryState => team::LIBRARY_STATE,
         Kind::SecretEnvelope | Kind::HistoryEntry => sealed::SEALED,
         Kind::KeyAccount | Kind::KeyMember => keys::ACCOUNT,
         Kind::KeyDevice => keys::DEVICE,

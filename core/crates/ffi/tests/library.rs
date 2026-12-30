@@ -15,10 +15,11 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use secrecy::{ExposeSecret, SecretString};
 use tablepro_ffi::{
     ConnectionRecord, ConnectionSecrets, Core, CoreError, FileOpenRequest, HostConfig, HostPrompter, HostSecretError,
-    HostSecrets, ObjectScopeArg, ProfileKindTag, PromptAnswer, PromptPurposeTag, PromptRequest, RunOutcome,
-    RunSettings, SafeModeTag, SecretDeletionTag, SecretItemTag, SecretKindTag, SshAuthTag, SshSettings, TableName,
-    TlsModeTag, TlsSettings,
+    HostSecrets, ObjectScopeArg, ProfileKindTag, PromptAnswer, PromptPurposeTag, PromptReasonTag, PromptRequest,
+    RunOutcome, RunSettings, SafeModeTag, SecretDeletionTag, SecretItemTag, SecretKindTag, SshAuthTag, SshSettings,
+    TableName, TlsModeTag, TlsSettings,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 type Stored = Arc<Mutex<HashMap<(String, SecretKindTag), SecretString>>>;
@@ -206,6 +207,7 @@ fn record(name: &str, driver_id: &str, database: &str) -> ConnectionRecord {
         connect_timeout_secs: None,
         allows_file_access: None,
         edited_from: None,
+        oracle: None,
     }
 }
 
@@ -217,6 +219,7 @@ async fn sqlite_file(core: &Core, path: &Path) {
                 driver_id: None,
                 read_only: false,
                 create: true,
+                key: None,
             },
             None,
         )
@@ -652,6 +655,98 @@ async fn an_edit_whose_password_is_refused_keeps_the_old_host_and_the_old_passwo
     );
 }
 
+fn server() -> ConnectionRecord {
+    let mut server = record("shop", "postgres", "shop");
+    server.host = "db.internal".to_owned();
+    server.port = 5432;
+    server
+}
+
+#[tokio::test]
+async fn a_stored_password_leaves_when_a_server_becomes_a_file_or_a_file_a_server() {
+    let file = record("notes", "sqlite", "/data/notes.db");
+    for (from, to) in [(server(), file.clone()), (file, server())] {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = RefusingSecrets::default();
+        let core = core(dir.path(), secrets.clone());
+        let library = core.library().unwrap();
+        let saved = library.save(from, with_password("old")).await.unwrap();
+        let mut changed = to;
+        changed.id.clone_from(&saved.id);
+
+        library
+            .save(changed.clone(), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        assert!(secrets.held().is_empty(), "{}", changed.driver_id);
+
+        library.save(changed.clone(), with_password("new")).await.unwrap();
+        library
+            .save(changed.clone(), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets.value(&saved.id, SecretKindTag::DatabasePassword).as_deref(),
+            Some("new"),
+            "{}",
+            changed.driver_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_password_typed_with_the_change_of_engine_is_kept_and_another_server_keeps_the_stored_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = RefusingSecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+    let saved = library.save(server(), with_password("old")).await.unwrap();
+    let held = || secrets.value(&saved.id, SecretKindTag::DatabasePassword);
+    let mut mysql = saved.clone();
+    mysql.driver_id = "mysql".to_owned();
+    let mut file = record("notes", "sqlite", "/data/notes.db");
+    file.id.clone_from(&saved.id);
+
+    library.save(mysql, ConnectionSecrets::default()).await.unwrap();
+    let on_mysql = held();
+    library.save(file, with_password("key")).await.unwrap();
+
+    assert_eq!(on_mysql.as_deref(), Some("old"));
+    assert_eq!(held().as_deref(), Some("key"));
+}
+
+#[tokio::test]
+async fn a_change_of_engine_that_is_refused_keeps_the_server_and_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = RefusingSecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+    let saved = library.save(server(), with_password("old")).await.unwrap();
+    let mut file = record("notes", "sqlite", "/data/notes.db");
+    file.id.clone_from(&saved.id);
+
+    secrets.refuse(&[], true);
+    let locked = library
+        .save(file.clone(), ConnectionSecrets::default())
+        .await
+        .unwrap_err();
+    secrets.refuse(&[SecretKindTag::SshPassword], false);
+    let ssh = ConnectionSecrets {
+        ssh_password: Some(SecretString::from("hop")),
+        ..ConnectionSecrets::default()
+    };
+    let refused = library.save(file, ssh).await.unwrap_err();
+
+    assert_eq!(locked.code(), "secret.locked");
+    assert_eq!(refused.code(), "secret.locked");
+    let snapshot = library.snapshot().await.unwrap();
+    assert_eq!(snapshot.connections[0].driver_id, "postgres");
+    assert_eq!(
+        secrets.value(&saved.id, SecretKindTag::DatabasePassword).as_deref(),
+        Some("old")
+    );
+}
+
 #[tokio::test]
 async fn an_edit_refused_at_its_second_secret_takes_back_the_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -1006,6 +1101,190 @@ async fn an_ssh_login_asks_the_app_about_a_host_key_it_does_not_know() {
             fingerprint,
         }
     );
+}
+
+/// Takes one password, and stands in for a PostgreSQL that refuses every login behind it.
+#[derive(Clone, Default)]
+struct Bastion {
+    tried: Arc<Mutex<Vec<String>>>,
+}
+
+impl russh::server::Handler for Bastion {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<russh::server::Auth, Self::Error> {
+        self.tried.lock().unwrap().push(password.to_owned());
+        Ok(match password {
+            "right" => russh::server::Auth::Accept,
+            _ => russh::server::Auth::Reject {
+                proceed_with_methods: Some((&[russh::MethodKind::Password][..]).into()),
+                partial_success: false,
+            },
+        })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "a test is already inside its own runtime")]
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        _: &str,
+        _: u32,
+        _: &str,
+        _: u32,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let mut startup = [0; 512];
+            if stream.read(&mut startup).await.is_ok() {
+                let fields = b"SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed\0\0";
+                let length = u32::try_from(fields.len() + 4).unwrap().to_be_bytes();
+                stream.write_all(&[b"E", &length[..], fields].concat()).await.ok();
+                stream.shutdown().await.ok();
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Trusts the server's key and answers a refused SSH password with `answer`.
+#[derive(Clone)]
+struct Answering {
+    answer: &'static str,
+    remember: bool,
+    asked: Arc<Mutex<Vec<PromptRequest>>>,
+}
+
+impl HostPrompter for Answering {
+    fn prompt(&self, prompt: PromptRequest) -> PromptAnswer {
+        let values = match prompt.purpose {
+            PromptPurposeTag::SshPassword { .. } => vec![SecretString::from(self.answer)],
+            _ => Vec::new(),
+        };
+        self.asked.lock().unwrap().push(prompt);
+        PromptAnswer::Submitted {
+            values,
+            remember: self.remember,
+        }
+    }
+}
+
+/// A trusted host key is written to the home folder, so this runs in a process with one of its own.
+#[test]
+fn the_ssh_password_kept_is_the_one_the_server_took() {
+    let home = tempfile::tempdir().unwrap();
+    #[expect(clippy::disallowed_methods, reason = "a test runs its own binary")]
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "an_ssh_password_answered_again_in_a_home_of_its_own",
+            "--ignored",
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("SSH_AUTH_SOCK")
+        .output()
+        .unwrap();
+
+    let printed = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success() && printed.contains("1 passed"), "{printed}");
+}
+
+#[tokio::test]
+#[ignore = "needs a home folder of its own, which the_ssh_password_kept_is_the_one_the_server_took gives it"]
+#[expect(clippy::disallowed_methods, reason = "a test is already inside its own runtime")]
+async fn an_ssh_password_answered_again_in_a_home_of_its_own() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bastion = Bastion::default();
+    let tried = bastion.tried.clone();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32]))],
+        auth_rejection_time: std::time::Duration::ZERO,
+        ..russh::server::Config::default()
+    });
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (config, bastion) = (config.clone(), bastion.clone());
+            tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, stream, bastion).await {
+                    session.await.ok();
+                }
+            });
+        }
+    });
+    let typed = |ssh: Option<&str>| ConnectionSecrets {
+        database_password: Some(SecretString::from("any")),
+        ssh_password: ssh.map(SecretString::from),
+        ssh_passphrase: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::default();
+    let core = core(dir.path(), secrets.clone());
+    let library = core.library().unwrap();
+
+    // The first time the answer is not to be kept, so nothing is. The second time it is.
+    for remember in [false, true] {
+        let saved = library
+            .save(through_ssh(port), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        let answering = Answering {
+            answer: "right",
+            remember,
+            asked: Arc::default(),
+        };
+        let connect = |ssh: Option<&'static str>, keep: ConnectionSecrets| {
+            core.connect_saved(
+                saved.id.clone(),
+                None,
+                typed(ssh),
+                keep,
+                Some(Box::new(answering.clone())),
+                None,
+            )
+        };
+        let keep = ConnectionSecrets {
+            ssh_password: Some(SecretString::from("wrong")),
+            ..ConnectionSecrets::default()
+        };
+
+        let refused = connect(Some("wrong"), keep).await.unwrap_err();
+
+        assert_eq!(refused.code(), "driver.auth");
+        let asked = std::mem::take(&mut *answering.asked.lock().unwrap());
+        let again = asked.last().unwrap();
+        assert!(
+            matches!(
+                &again.purpose,
+                PromptPurposeTag::SshPassword {
+                    reason: PromptReasonTag::Rejected
+                }
+            ),
+            "{again:?}"
+        );
+        assert!(again.offer_remember);
+        assert_eq!(*tried.lock().unwrap(), ["wrong", "right"]);
+        let kept = secrets
+            .0
+            .lock()
+            .unwrap()
+            .get(&(saved.id.clone(), SecretKindTag::SshPassword))
+            .cloned();
+        assert_eq!(
+            kept.map(|kept| kept.expose_secret().to_owned()),
+            remember.then(|| "right".to_owned())
+        );
+
+        tried.lock().unwrap().clear();
+        if remember {
+            connect(None, ConnectionSecrets::default()).await.unwrap_err();
+            assert_eq!(*tried.lock().unwrap(), ["right"]);
+            assert!(answering.asked.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[tokio::test]

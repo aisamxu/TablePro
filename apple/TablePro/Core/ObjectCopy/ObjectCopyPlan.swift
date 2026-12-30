@@ -32,6 +32,8 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
     internal let targetColumnTypeNames: [String: String]
     internal let primaryKeyColumns: [String]
     internal let sourceQuery: String
+    // The columns whose values each carry a type. `sourceQuery` ends with one item per entry, which reads it.
+    internal let valueTypeColumns: [Int]
     internal let targetTable: String
     internal let targetSchema: String?
     // The driver's own estimate, for the progress bar. Nil where the driver has none.
@@ -61,6 +63,8 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
     // reports them.
     internal let rollsBack: Bool
     internal let columnChoices: ObjectCopyColumnChoices?
+    // Moves each identity the rows wrote keys into past them. Runs once the rows are in.
+    internal let identityRestartStatements: [SyncStatement]
 
     // Spelled out so the fields only a crossing or a same-connection copy sets can default.
     internal init(
@@ -73,6 +77,7 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
         targetColumnTypeNames: [String: String] = [:],
         primaryKeyColumns: [String],
         sourceQuery: String,
+        valueTypeColumns: [Int] = [],
         targetTable: String,
         targetSchema: String?,
         estimatedRows: Int?,
@@ -86,10 +91,12 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
         keyChecks: [ObjectCopyKeyCheck]? = [],
         rollsBack: Bool = true,
         columnChoices: ObjectCopyColumnChoices? = nil,
-        identityInsert: ObjectCopyIdentityInsert? = nil
+        identityInsert: ObjectCopyIdentityInsert? = nil,
+        identityRestartStatements: [SyncStatement] = []
     ) {
         self.columnChoices = columnChoices
         self.identityInsert = identityInsert
+        self.identityRestartStatements = identityRestartStatements
         self.keyChecks = keyChecks
         self.rollsBack = rollsBack
         self.selection = selection
@@ -101,6 +108,7 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
         self.targetColumnTypeNames = targetColumnTypeNames
         self.primaryKeyColumns = primaryKeyColumns
         self.sourceQuery = sourceQuery
+        self.valueTypeColumns = valueTypeColumns
         self.targetTable = targetTable
         self.targetSchema = targetSchema
         self.estimatedRows = estimatedRows
@@ -114,6 +122,9 @@ internal struct ObjectCopyTableStep: Identifiable, Sendable {
     }
 
     internal var id: String { selection.id }
+
+    // Only where rows go back in: clearing a table with no data step deletes rows and writes none.
+    internal var isEmptied: Bool { copiesData && !truncateStatements.isEmpty }
 
     // What the DDL phase runs for this table. The truncate is deliberately absent: it belongs to
     // the data phase's transaction.
@@ -188,17 +199,22 @@ internal struct ObjectCopyStatementGroup: Sendable {
     // opening changed never outlives the object it was set for.
     internal let opening: [SyncStatement]
     internal let closing: [SyncStatement]
+    // The statement whose success means the table exists: a later index or comment in the group can still fail after
+    // an engine committed the CREATE.
+    internal let createsTableAt: Int?
 
     internal init(
         _ selection: ObjectCopySelection,
         _ statements: [SyncStatement],
         opening: [SyncStatement] = [],
-        closing: [SyncStatement] = []
+        closing: [SyncStatement] = [],
+        createsTableAt: Int? = nil
     ) {
         self.selection = selection
         self.statements = statements
         self.opening = opening
         self.closing = closing
+        self.createsTableAt = createsTableAt
     }
 
     internal var scriptStatements: [SyncStatement] {
@@ -212,6 +228,12 @@ internal struct ObjectCopySkip: Identifiable, Sendable {
     internal let reason: String
 
     internal var id: String { selection.id }
+
+    // Schema-qualified, with the owner or signature: two refused `orders` differ only in their schema.
+    internal var listed: String {
+        let schema = selection.schema.flatMap { $0.isEmpty ? nil : $0 + "." } ?? ""
+        return String(format: "%@%@: %@", schema, selection.displayName, reason)
+    }
 }
 
 internal struct ObjectCopyPartialNote: Identifiable, Sendable {
@@ -237,6 +259,16 @@ internal struct ObjectCopyKeysInside: Sendable, Equatable {
     internal var rows = false
 }
 
+// How tables whose keys hold each other's rows, or their own, are emptied and filled in the rows' own transaction.
+internal struct ObjectCopyEmptying: Sendable {
+    // The keys set to NULL before the first delete. Run only where a rollback can put them back.
+    internal let unlinks: [ObjectCopyStatementGroup]
+    // Step ids, in the order the tables are emptied.
+    internal let deletes: [String]
+    // Counted before the commit when the rows go in with the target's checks off. Empty keeps the checks on.
+    internal let keyChecks: [ForeignKeyCheck]
+}
+
 internal struct ObjectCopyPlan: Sendable {
     internal let request: ObjectCopyRequest
     internal let createsDatabase: Bool
@@ -248,6 +280,8 @@ internal struct ObjectCopyPlan: Sendable {
     // DDL read under the source's read scope may be written under the target's write scope.
     internal let isStructureReadPinned: Bool
     internal let keysInside: ObjectCopyKeysInside
+    // Nil where no emptied table points at itself or at another in a circle.
+    internal let emptying: ObjectCopyEmptying?
     // The target session's execution grammar, which the review script is written in.
     internal let targetGrammar: SQLLexicalGrammar
 
@@ -260,6 +294,7 @@ internal struct ObjectCopyPlan: Sendable {
         skipped: [ObjectCopySkip] = [],
         isStructureReadPinned: Bool = false,
         keysInside: ObjectCopyKeysInside = ObjectCopyKeysInside(),
+        emptying: ObjectCopyEmptying? = nil,
         targetGrammar: SQLLexicalGrammar? = nil
     ) {
         self.request = request
@@ -270,6 +305,7 @@ internal struct ObjectCopyPlan: Sendable {
         self.skipped = skipped
         self.isStructureReadPinned = isStructureReadPinned
         self.keysInside = keysInside
+        self.emptying = emptying
         self.targetGrammar = targetGrammar ?? request.target.databaseType.lexicalGrammar
     }
 
@@ -344,18 +380,36 @@ internal struct ObjectCopyPlan: Sendable {
     }
 
     internal var tableCreationGroups: [ObjectCopyStatementGroup] {
-        tableSteps.map { ObjectCopyStatementGroup($0.selection, $0.sequenceStatements + $0.createStatements) }
+        tableSteps.map {
+            ObjectCopyStatementGroup(
+                $0.selection,
+                $0.sequenceStatements + $0.createStatements,
+                createsTableAt: $0.createStatements.isEmpty
+                    ? nil : $0.sequenceStatements.count + Self.createTableIndex(in: $0.createStatements)
+            )
+        }
+    }
+
+    // DuckDB writes a table's auto-increment sequences ahead of its CREATE TABLE, so the first statement is not it.
+    nonisolated internal static func createTableIndex(in statements: [SyncStatement]) -> Int {
+        statements.firstIndex { statement in
+            let words = statement.sql.split(whereSeparator: \.isWhitespace).prefix(4).map { $0.uppercased() }
+            return words.first == "CREATE" && words.contains("TABLE")
+        } ?? 0
     }
 
     internal var definitionCreationGroups: [ObjectCopyStatementGroup] {
         definitionSteps.filter { !$0.runsAfterData }.map(\.creationGroup)
     }
 
-    // Children first. Only tables whose rows go back in: clearing one with no data step deletes rows and writes none.
+    // Children first, by the target's own keys where they form a circle.
     internal var clearGroups: [ObjectCopyStatementGroup] {
-        tableSteps.reversed()
-            .filter { $0.copiesData && !$0.truncateStatements.isEmpty }
-            .map { ObjectCopyStatementGroup($0.selection, $0.truncateStatements) }
+        let emptied = Array(tableSteps.reversed().filter(\.isEmptied))
+        let rank = Dictionary(
+            (emptying?.deletes ?? []).enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        let ordered = rank.isEmpty ? emptied : emptied.sorted { (rank[$0.id] ?? .max) < (rank[$1.id] ?? .max) }
+        return ordered.map { ObjectCopyStatementGroup($0.selection, $0.truncateStatements) }
     }
 
     // A DELETE can be undone only inside its transaction. A run that promises no rollback keeps clears apart,
@@ -364,15 +418,47 @@ internal struct ObjectCopyPlan: Sendable {
         !clearGroups.isEmpty && dataRunsInOneTransaction
     }
 
-    // Only Stop and roll back promises an untouched target. PostgreSQL commits an aborted transaction as a ROLLBACK,
-    // so the other modes commit each batch.
-    internal var dataRunsInOneTransaction: Bool {
-        request.wrapEachTableInTransaction && request.errorHandling == .stopAndRollback
+    internal var dataRunsInOneTransaction: Bool { request.runsDataInOneTransaction }
+
+    // An identity moves past keys only once they are in. A trigger would fire on the copy, and a materialized view
+    // fills when created, so both wait for the rows too.
+    internal var afterDataGroups: [ObjectCopyStatementGroup] {
+        identityRestartGroups + afterDataDefinitionGroups
     }
 
-    // A trigger would fire on the copy, and a materialized view fills when created, so both wait for the rows.
-    internal var afterDataGroups: [ObjectCopyStatementGroup] {
+    internal var identityRestartGroups: [ObjectCopyStatementGroup] {
+        restartGroups(for: dataSteps)
+    }
+
+    internal func restartGroups(for steps: [ObjectCopyTableStep]) -> [ObjectCopyStatementGroup] {
+        steps.filter { !$0.identityRestartStatements.isEmpty }
+            .map { ObjectCopyStatementGroup($0.selection, $0.identityRestartStatements) }
+    }
+
+    internal var afterDataDefinitionGroups: [ObjectCopyStatementGroup] {
         definitionSteps.filter(\.runsAfterData).map(\.creationGroup)
+    }
+
+    // The tables `created` lacks though their step creates them. Under Skip and continue the CREATE can fail on a
+    // table the server takes for the same name, `orders` beside `Orders` on SQLite, and the rows would go there.
+    internal func uncreatedTables(created: Set<String>) -> Set<String> {
+        Set(tableSteps.filter { !$0.createStatements.isEmpty && !created.contains($0.id) }.map(\.id))
+    }
+
+    // The triggers on those tables, matched by the source's own spelling, which one catalog gives both: a fold
+    // could reach a case-distinct table the copy never selected, whose trigger the cleanup may have dropped.
+    // MySQL names the schema on a trigger and not on its table, so a missing schema matches either.
+    internal func triggers(onTables ids: Set<String>) -> [ObjectCopyDefinitionStep] {
+        let tables = tableSteps.filter { ids.contains($0.id) }.map(\.selection)
+        guard !tables.isEmpty else { return [] }
+        return definitionSteps.filter { step in
+            guard step.selection.kind == .trigger, let owner = step.selection.owner else { return false }
+            return tables.contains { table in
+                CatalogName.same(table.name, owner)
+                    && (table.schema == nil || step.selection.schema == nil
+                        || CatalogName.same(table.schema, step.selection.schema))
+            }
+        }
     }
 
     internal var cleanupStatements: [SyncStatement] { cleanupGroups.flatMap(\.statements) }
@@ -401,7 +487,7 @@ internal struct ObjectCopyPlan: Sendable {
         if !ddl.isEmpty {
             lines.append(script.script(ddl.map(\.sql)))
         }
-        let clears = clearGroups.flatMap(\.statements)
+        let clears = ((emptying?.unlinks ?? []) + clearGroups).flatMap(\.statements)
         if !clears.isEmpty {
             lines.append("")
             lines.append(String(localized: "-- Empty the tables the rows go into"))

@@ -14,24 +14,30 @@ internal struct SQLRowToStatementConverter {
         internal let isPendingInsert: Bool
         internal let defaultedColumns: Set<Int>
         internal let expressionColumns: Set<Int>
+        // See `PluginQueryResult.valueTypes`.
+        internal let valueTypes: [Int: String]
 
         internal init(
             values: [PluginCellValue],
             storedValues: [PluginCellValue]? = nil,
             isPendingInsert: Bool = false,
             defaultedColumns: Set<Int> = [],
-            expressionColumns: Set<Int> = []
+            expressionColumns: Set<Int> = [],
+            valueTypes: [Int: String] = [:]
         ) {
             self.values = values
             self.storedValues = storedValues ?? values
             self.isPendingInsert = isPendingInsert
             self.defaultedColumns = defaultedColumns
             self.expressionColumns = expressionColumns
+            self.valueTypes = valueTypes
         }
     }
 
     internal let tableName: String
     internal let columns: [String]
+    // By position, as the server spells them.
+    private let columnTypeNames: [String?]
     internal let primaryKeyColumns: [String]
     internal let databaseType: DatabaseType
     private let schemaName: String?
@@ -42,16 +48,16 @@ internal struct SQLRowToStatementConverter {
     private let settableColumns: [String]?
     private let quoteIdentifierFn: (String) -> String
     private let escapeStringFn: (String) -> String
+    private let typedLiteralFn: ((_ value: PluginCellValue, _ type: String) -> String?)?
     private let rowUpdateFn: ((_ table: String, _ assignments: String, _ predicate: String) -> String?)?
     // Rows can share the key, so the row is found by every column while the key still stays out of SET.
     private let matchesEveryColumn: Bool
-
-    private static let maxRows = 50_000
 
     init(
         tableName: String,
         schemaName: String? = nil,
         columns: [String],
+        columnTypeNames: [String?] = [],
         primaryKeyColumns: [String],
         databaseType: DatabaseType,
         unwritableColumns: Set<String> = [],
@@ -61,15 +67,18 @@ internal struct SQLRowToStatementConverter {
         dialect: SQLDialectDescriptor? = nil,
         quoteIdentifier: ((String) -> String)? = nil,
         escapeStringLiteral: ((String) -> String)? = nil,
+        typedLiteral: ((_ value: PluginCellValue, _ type: String) -> String?)? = nil,
         identifierSpelling: SQLIdentifierSpelling? = nil,
         rowUpdateStatement: ((_ table: String, _ assignments: String, _ predicate: String) -> String?)? = nil,
         matchesEveryColumn: Bool = false
     ) throws {
         self.tableName = tableName
         self.rowUpdateFn = rowUpdateStatement
+        self.typedLiteralFn = typedLiteral
         self.matchesEveryColumn = matchesEveryColumn
         self.schemaName = schemaName
         self.columns = columns
+        self.columnTypeNames = columnTypeNames
         self.primaryKeyColumns = primaryKeyColumns
         self.databaseType = databaseType
         self.unwritableColumns = unwritableColumns
@@ -100,15 +109,33 @@ internal struct SQLRowToStatementConverter {
 
     // MARK: - INSERT
 
-    internal func generateInserts(rows: [SourceRow]) -> String {
-        rows.prefix(Self.maxRows).compactMap(insertStatement).joined(separator: "\n")
+    internal func generateInserts(rows: some Sequence<SourceRow>) -> String {
+        var unreadable = 0
+        var statements: [String] = []
+        statements.reserveCapacity(rows.underestimatedCount)
+        for row in rows {
+            unreadable += unreadableValueCount(in: row)
+            if let statement = insertStatement(row: row) { statements.append(statement) }
+        }
+        return UnreadableTextTally.leadingComment(count: unreadable, before: statements.joined(separator: "\n"))
     }
 
     // A column the server owns, or one the row leaves to its default, stays out, so the copy inserts what a save would.
-    private func insertStatement(row: SourceRow) -> String? {
-        let written = zip(columns.indices, zip(columns, row.values)).filter { index, cell in
+    private func insertedCells(of row: SourceRow) -> [(Int, (String, PluginCellValue))] {
+        zip(columns.indices, zip(columns, row.values)).filter { index, cell in
             !unwritableColumns.contains(cell.0) && !row.defaultedColumns.contains(index)
         }
+    }
+
+    // A staged expression is the user's SQL, not text the server sent.
+    private func unreadableValueCount(in row: SourceRow) -> Int {
+        insertedCells(of: row).filter { index, cell in
+            !row.expressionColumns.contains(index) && RowMatchPolicy.holdsUnreadableText(cell.1, databaseType: databaseType)
+        }.count
+    }
+
+    private func insertStatement(row: SourceRow) -> String? {
+        let written = insertedCells(of: row)
         guard !written.isEmpty else {
             let firstWritable = columns.first { !unwritableColumns.contains($0) || identityColumns.contains($0) }
                 .map(quoteIdentifierFn)
@@ -118,7 +145,7 @@ internal struct SQLRowToStatementConverter {
         }
         let columnList = written.map { quoteIdentifierFn($0.1.0) }.joined(separator: ", ")
         let values = written.map { index, cell in
-            formatValue(cell.1, isExpression: row.expressionColumns.contains(index))
+            formatValue(cell.1, at: index, in: row)
         }.joined(separator: ", ")
         return "INSERT INTO \(qualifiedTable) (\(columnList)) VALUES (\(values));"
     }
@@ -132,7 +159,7 @@ internal struct SQLRowToStatementConverter {
         var start = 0
         while start < rows.count {
             let batch = rows[start..<min(start + size, rows.count)]
-            let tuples = batch.map { row in "(\(row.map { formatValue($0) }.joined(separator: ", ")))" }
+            let tuples = batch.map { row in "(\(row.enumerated().map { formatValue($1, at: $0) }.joined(separator: ", ")))" }
             statements.append(size == 1
                 ? "\(header) \(tuples[0]);"
                 : "\(header)\n  \(tuples.joined(separator: ",\n  "));")
@@ -143,8 +170,8 @@ internal struct SQLRowToStatementConverter {
 
     // MARK: - UPDATE
 
-    internal func generateUpdates(rows: [SourceRow]) -> String {
-        rows.prefix(Self.maxRows).compactMap(updateStatement).joined(separator: "\n")
+    internal func generateUpdates(rows: some Sequence<SourceRow>) -> String {
+        rows.compactMap(updateStatement).joined(separator: "\n")
     }
 
     // Nothing for a row the table does not hold yet, a NULL key, a row with nothing to assign, text the server sent
@@ -159,7 +186,7 @@ internal struct SQLRowToStatementConverter {
         }) else { return nil }
         let assignments = assigned.map { column, index in
             guard !row.defaultedColumns.contains(index) else { return "\(quoteIdentifierFn(column)) = DEFAULT" }
-            return "\(quoteIdentifierFn(column)) = \(formatValue(value(at: index, in: row), isExpression: row.expressionColumns.contains(index)))"
+            return "\(quoteIdentifierFn(column)) = \(formatValue(value(at: index, in: row), at: index, in: row))"
         }.joined(separator: ", ")
         guard !assignments.isEmpty else { return nil }
         let statement = rowUpdateFn?(qualifiedTable, assignments, whereClause)
@@ -192,11 +219,14 @@ internal struct SQLRowToStatementConverter {
     private func rowMatch(storedValues: [PluginCellValue]) -> String? {
         guard primaryKeyColumns.isEmpty || keyColumnsPresent || matchesEveryColumn else { return nil }
         if keyColumnsPresent, !matchesEveryColumn {
+            // A SQL Server sql_variant key holding the integer 1 and one holding N'1' write the same literal.
+            guard !primaryKeyColumns.contains(where: rowMatchPolicy.excludedColumns.contains) else { return nil }
             let conditions = primaryKeyColumns.compactMap { key -> String? in
                 guard let index = columns.firstIndex(of: key), storedValues.indices.contains(index),
                       !storedValues[index].isNull,
                       !RowMatchPolicy.holdsUnreadableText(storedValues[index], databaseType: databaseType) else { return nil }
-                return "\(quoteIdentifierFn(key)) = \(formatValue(storedValues[index]))"
+                let value = rowMatchPolicy.matchedValue(storedValues[index], for: key)
+                return "\(quoteIdentifierFn(key)) = \(formatValue(value, at: index))"
             }
             return conditions.count == primaryKeyColumns.count ? conditions.joined(separator: " AND ") : nil
         }
@@ -206,11 +236,15 @@ internal struct SQLRowToStatementConverter {
             return nil
         }
         let conditions = columns.enumerated().map { index, column -> String in
-            let value = storedValues.indices.contains(index) ? storedValues[index] : .null
+            let value = rowMatchPolicy.matchedValue(
+                storedValues.indices.contains(index) ? storedValues[index] : .null, for: column
+            )
             let compared = rowMatchPolicy.matchExpression(
                 for: column, quoted: quoteIdentifierFn(column), value: value, databaseType: databaseType
             )
-            return value.isNull ? "\(compared) IS NULL" : "\(compared) = \(formatValue(value))"
+            guard !value.isNull else { return "\(compared) IS NULL" }
+            let literal = rowMatchPolicy.textColumns.contains(column) ? formatValue(value) : formatValue(value, at: index)
+            return "\(compared) = \(literal)"
         }
         return conditions.isEmpty ? nil : conditions.joined(separator: " AND ")
     }
@@ -218,11 +252,19 @@ internal struct SQLRowToStatementConverter {
     // MARK: - Literals
 
     // A marked cell is written raw only when the engine's vocabulary holds its text exactly.
-    private func formatValue(_ value: PluginCellValue, isExpression: Bool) -> String {
-        if isExpression, case .text(let sql) = value, CellExpressionVocabulary.isCanonical(sql, for: databaseType) {
-            return sql
+    private func formatValue(_ value: PluginCellValue, at index: Int, in row: SourceRow) -> String {
+        guard !row.expressionColumns.contains(index) else {
+            if case .text(let sql) = value, CellExpressionVocabulary.isCanonical(sql, for: databaseType) { return sql }
+            return formatValue(value)
         }
-        return formatValue(value)
+        return row.valueTypes[index].flatMap { typedLiteralFn?(value, $0) } ?? formatValue(value, at: index)
+    }
+
+    private func formatValue(_ value: PluginCellValue, at index: Int) -> String {
+        guard !value.isNull, columnTypeNames.indices.contains(index), let type = columnTypeNames[index] else {
+            return formatValue(value)
+        }
+        return typedLiteralFn?(value, type) ?? formatValue(value)
     }
 
     private func formatValue(_ value: PluginCellValue) -> String {

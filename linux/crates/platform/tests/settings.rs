@@ -58,6 +58,7 @@ async fn defaults_match_schema() -> TestResult {
     assert_eq!(fixture.settings.style_scheme(), "");
     assert_eq!(fixture.settings.csv_options(), CsvOptions::default());
     assert!(fixture.settings.restore_session());
+    assert!(!fixture.settings.show_system_databases());
     assert!(fixture.settings.save_query_history());
     assert!(!fixture.settings.vim_keybindings());
     assert!(!fixture.settings.mcp_server_enabled());
@@ -68,6 +69,7 @@ async fn defaults_match_schema() -> TestResult {
     assert_eq!(fixture.settings.license_ask_day(), "");
     assert_eq!(fixture.settings.completed_queries(), 0);
     assert!(fixture.settings.license_ask_days().is_empty());
+    assert_eq!(fixture.settings.gio().string(keys::FILTER_MODE), "rules");
     assert_eq!(fixture.settings.license_ask_usage_days(), 0);
     Ok(())
 }
@@ -212,6 +214,16 @@ async fn restore_session_round_trip() -> TestResult {
     fixture.settings.set_restore_session(false)?;
 
     assert!(!fixture.settings.restore_session());
+    Ok(())
+}
+
+#[glib::async_test]
+async fn show_system_databases_round_trip() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    fixture.settings.set_show_system_databases(true)?;
+
+    assert!(fixture.settings.show_system_databases());
     Ok(())
 }
 

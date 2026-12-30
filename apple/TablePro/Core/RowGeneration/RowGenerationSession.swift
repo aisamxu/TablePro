@@ -19,13 +19,15 @@ internal protocol RowGenerationDataSource: AnyObject {
         progress: @escaping @MainActor @Sendable (Int) -> Void,
         isCancelled: @escaping @Sendable () -> Bool
     ) async throws -> Int
-    func insertScript(columns: [String], rows: [[PluginCellValue]]) throws -> String
+    func insertScript(columns: [String], columnTypeNames: [String?], rows: [[PluginCellValue]]) throws -> String
 }
 
 // What a run that did not finish left in the table: a rolled back transaction keeps nothing.
 internal struct RowGenerationWriteError: LocalizedError {
     internal let underlying: (any Error)?
     internal let keptRows: Int
+    // Sent before a COMMIT whose answer never came, so they may or may not be in the table.
+    internal var unconfirmedRows = 0
 
     internal var isCancellation: Bool { underlying == nil }
     internal var errorDescription: String? { underlying?.localizedDescription }
@@ -35,6 +37,7 @@ internal enum RowGenerationOutcome: Equatable {
     case inserted(Int)
     case cancelled(keptRows: Int)
     case failed(message: String, keptRows: Int)
+    case unconfirmed(message: String, rows: Int)
 }
 
 internal enum RowGenerationPhase: Equatable {
@@ -246,9 +249,13 @@ internal final class RowGenerationSession: ObservableObject, Identifiable {
                 phase = .configuring
                 return
             } catch let failure as RowGenerationWriteError {
-                outcome = failure.isCancellation
-                    ? .cancelled(keptRows: failure.keptRows)
-                    : .failed(message: failure.errorDescription ?? "", keptRows: failure.keptRows)
+                outcome = if failure.unconfirmedRows > 0 {
+                    .unconfirmed(message: failure.errorDescription ?? "", rows: failure.unconfirmedRows)
+                } else if failure.isCancellation {
+                    .cancelled(keptRows: failure.keptRows)
+                } else {
+                    .failed(message: failure.errorDescription ?? "", keptRows: failure.keptRows)
+                }
             } catch {
                 outcome = .failed(message: error.localizedDescription, keptRows: 0)
             }
@@ -265,6 +272,8 @@ internal final class RowGenerationSession: ObservableObject, Identifiable {
         switch outcome {
         case .inserted(let count): kept = count
         case .cancelled(let count), .failed(_, let count): kept = count
+        // Moved past as if kept: a gap costs nothing, a second run over rows that stayed collides.
+        case .unconfirmed(_, let count): kept = count
         }
         guard kept > 0, let table else { return }
         lastRunSeed = seed
@@ -292,6 +301,18 @@ internal final class RowGenerationSession: ObservableObject, Identifiable {
         phase = .configuring
     }
 
+    // A run that left no rows can go again as it was. One that kept some would add them twice.
+    internal var canRunAgain: Bool {
+        guard case .finished(.failed(_, keptRows: 0)) = phase else { return false }
+        return issues.isEmpty
+    }
+
+    internal func runAgain() {
+        guard canRunAgain else { return }
+        phase = .configuring
+        start()
+    }
+
     internal var progressFraction: Double {
         guard targetRows > 0 else { return 0 }
         return min(1, Double(writtenRows) / Double(targetRows))
@@ -302,6 +323,10 @@ internal final class RowGenerationSession: ObservableObject, Identifiable {
         store.save(settings, for: scope)
         let engine = makeEngine(for: table)
         let rows = try engine.nextRows(settings.rowCount)
-        onOpenScript(try dataSource.insertScript(columns: engine.columnNames, rows: rows))
+        onOpenScript(try dataSource.insertScript(
+            columns: engine.columnNames,
+            columnTypeNames: engine.columnNames.map { table.column(named: $0)?.typeName },
+            rows: rows
+        ))
     }
 }

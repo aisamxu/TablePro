@@ -1,7 +1,6 @@
 import Foundation
 import TableProDatabase
 import TableProModels
-import TableProOracleCore
 import Testing
 
 @testable import TableProMobile
@@ -31,6 +30,16 @@ struct SQLBuilderSingleRowLookupTests {
     @Test("A plain value reads as one statement against the named column")
     func plainValue() {
         #expect(lookup([("code", "abc")]) == "SELECT * FROM \"parent\" WHERE \"code\" = 'abc' LIMIT 1 OFFSET 0")
+    }
+
+    @Test("The row is read with its invisible columns")
+    func invisibleColumnsAreRead() {
+        let columns = [
+            ColumnInfo(name: "code", typeName: "varchar(9)", ordinalPosition: 0),
+            ColumnInfo(name: "note", typeName: "text", ordinalPosition: 1, isInvisible: true)
+        ]
+        #expect(lookup([("code", "abc")], columns: columns, type: .mysql)
+            == "SELECT `code`, `note` FROM `parent` WHERE `code` = 'abc' LIMIT 1 OFFSET 0")
     }
 
     @Test("A composite key matches every pair, so another tenant's row cannot answer")
@@ -229,6 +238,25 @@ struct SQLBuilderSingleRowLookupTests {
         #expect(SQLBuilder.buildDelete(
             table: "t", schema: "dbo", type: .mssql, driver: sqlDriver, primaryKeys: [("k", "5")], columns: number
         ) == "DELETE FROM [dbo].[t] WHERE [k] = 5")
+    }
+
+    @Test("A SQL Server sql_variant edit keeps the type the row holds, and its SET options stay in its own scope")
+    func sqlServerVariantEdit() {
+        let sqlDriver = MSSQLDriver(connection: DatabaseConnection(name: "test", type: .mssql), password: nil)
+        let columns = [ColumnInfo(name: "id", typeName: "int"), ColumnInfo(name: "v", typeName: "sql_variant")]
+        func update(_ value: String?) -> String {
+            SQLBuilder.buildUpdate(
+                table: "t", schema: "dbo", type: .mssql, driver: sqlDriver,
+                changes: [("v", value)], primaryKeys: [("id", "5")], columns: columns
+            )
+        }
+        let edit = update("42")
+        #expect(edit.hasPrefix("EXEC sp_executesql N'SET NOCOUNT ON; DECLARE @__tablepro_input1 NVARCHAR(4000) = N''42''"))
+        #expect(edit.contains("SQL_VARIANT_PROPERTY([v], ''BaseType'')"))
+        #expect(edit.hasSuffix(
+            "SET NOCOUNT OFF; UPDATE [dbo].[t] SET [v] = @__tablepro_variant1 WHERE [id] = 5'"
+        ))
+        #expect(update(nil) == "UPDATE [dbo].[t] SET [v] = NULL WHERE [id] = 5")
     }
 
     // A foreign key's `abc` refers to a parent `ABC` under a case-insensitive collation.

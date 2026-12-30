@@ -37,7 +37,7 @@ internal struct ResetNotice: Identifiable, Equatable {
 
     var text: String {
         switch kind {
-        case .ended(.cancelled): String(localized: "The key reset was cancelled.")
+        case .ended(.cancelled): String(localized: "The key reset was stopped.")
         case .ended(.superseded): String(localized: "The key reset ended without changing your keys.")
         case .ended(.active): String(localized: "Your keys were reset.")
         case .ended(.pending): String(localized: "A key reset is waiting.")
@@ -74,7 +74,11 @@ internal final class ResetKeysModel: ObservableObject {
     @Published private(set) var loadFailure: String?
     @Published private(set) var work: Work?
     @Published var proposal: ResetProposalRequest?
-    @Published var cancelsWithRecoveryKey: ResetCancelRequest?
+    @Published var cancelsWithRecoveryKey: ResetCancelRequest? {
+        didSet { recoveryKeyFailure = nil }
+    }
+    // Shown in the sheet that asks for the recovery key: an alert behind an open sheet waits until it closes.
+    @Published private(set) var recoveryKeyFailure: String?
     @Published var pendingActivation: PendingResetInfo?
     @Published var pendingCancel: PendingResetInfo?
     @Published var failure: AccountActionFailure?
@@ -160,18 +164,28 @@ internal final class ResetKeysModel: ObservableObject {
         guard case .locked(let cause) = keyState else { return false }
         switch cause {
         case .deviceRemoved, .accountEnded, .unanchored, .personalStopped: return true
-        case .leftOutOfRotation, .ownAccountReset: return false
+        case .leftOutOfRotation, .ownAccountReset, .updateNeeded: return false
         }
     }
 
-    // Only a device certified at the current `av` cancels without the recovery key.
+    // Keys this version can't read are not lost, so a reset waits for the update.
+    var resetsAfterUpdating: Bool {
+        keyState == .locked(cause: .updateNeeded)
+    }
+
+    // Only a device certified at the current `av` cancels without the recovery key. A Mac that waits for an update may
+    // be one, so it offers both ways.
     var cancelsWithoutRecoveryKey: Bool {
         if case .approved = keyState { return true }
-        return false
+        return resetsAfterUpdating
+    }
+
+    var offersRecoveryKeyToCancel: Bool {
+        resetsAfterUpdating || !cancelsWithoutRecoveryKey
     }
 
     func canActivate(_ reset: PendingResetInfo) -> Bool {
-        reset.mine && reset.state == .pending && now() >= Self.date(reset.heldUntilUs)
+        reset.mine && reset.state == .pending && now() >= Self.date(reset.heldUntilUs) && !resetsAfterUpdating
     }
 
     static func date(_ microseconds: Int64) -> Date {
@@ -219,7 +233,8 @@ internal final class ResetKeysModel: ObservableObject {
 
     @discardableResult
     func cancel(_ reset: PendingResetInfo, recoveryKey: String) async -> Bool {
-        await perform(.cancelling, failureTitle: String(localized: "Couldn't Stop the Reset")) { [service] in
+        recoveryKeyFailure = nil
+        return await perform(.cancelling, report: { self.recoveryKeyFailure = $0 }) { [service] in
             try await service.cancelReset(reset: reset.reset, recoveryKey: recoveryKey)
         }
     }
@@ -283,6 +298,10 @@ internal final class ResetKeysModel: ObservableObject {
 
     @discardableResult
     private func perform(_ work: Work, failureTitle: String, _ call: @escaping () async throws -> Void) async -> Bool {
+        await perform(work, report: { self.failure = AccountActionFailure(title: failureTitle, message: $0) }, call)
+    }
+
+    private func perform(_ work: Work, report: (String) -> Void, _ call: @escaping () async throws -> Void) async -> Bool {
         guard self.work == nil else { return false }
         self.work = work
         defer { self.work = nil }
@@ -293,7 +312,7 @@ internal final class ResetKeysModel: ObservableObject {
             succeeded = true
         } catch {
             if started == account, let message = TeamKeysFailureText.message(error) {
-                failure = AccountActionFailure(title: failureTitle, message: message)
+                report(message)
             }
         }
         guard started == account else { return false }

@@ -49,7 +49,7 @@ final class FindCoordinator {
               tab.filterState.filters.isEmpty else { return false }
         let rows = parent.tabSessionRegistry.tableRows(for: tabID)
         // The server searches a cut value whole, where the page holds only its first characters.
-        let pageIsPartial = tab.pagination.hasUnloadedRows(loadedRowCount: rows.rows.count) || rows.hasUnloadedValues
+        let pageIsPartial = tab.pagination.hasUnloadedRows(loadedRowCount: rows.fetchedRowCount) || rows.hasUnloadedValues
         return pageIsPartial && !serverSearchableColumns(in: rows).isEmpty
     }
 
@@ -62,10 +62,15 @@ final class FindCoordinator {
     }
 
     func serverSearchableColumns(in rows: TableRows) -> [String] {
-        let readsAnyColumn = parent.connection.type.patternFiltersReadAnyColumn
+        let databaseType = parent.connection.type
+        let readsAnyColumn = databaseType.patternFiltersReadAnyColumn
         return rows.columns.indices.compactMap { index in
             let columnType = index < rows.columnTypes.count ? rows.columnTypes[index] : nil
-            guard FindMatcher.isServerSearchable(columnType, patternReadsAnyColumn: readsAnyColumn) else { return nil }
+            let matchesShownDate = FilterSQLGenerator.oracleTemporalText(
+                "", columnType: columnType, databaseType: databaseType
+            ) != nil
+            guard matchesShownDate || FindMatcher.isServerSearchable(columnType, patternReadsAnyColumn: readsAnyColumn)
+            else { return nil }
             return rows.columns[index]
         }
     }

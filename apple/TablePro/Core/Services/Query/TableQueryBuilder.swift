@@ -85,18 +85,27 @@ struct TableQueryBuilder {
         unloadedValues: UnloadedValuePlan? = nil,
         limit: Int = 200,
         offset: Int = 0,
-        window: Bool = true
+        window: Bool = true,
+        browse: UUID? = nil
     ) -> String {
         if window, let pluginDriver {
             let targetColumns = selectColumns ?? columns
             let sortCols = SortColumnResolver.resolvedIndices(
                 for: sortState, displayColumns: columns, targetColumns: targetColumns
             )
-            if let result = pluginDriver.buildBrowseQuery(
-                table: tableName, schema: schemaName, sortColumns: sortCols,
-                columns: targetColumns, limit: limit, offset: offset
-            ) {
-                return result
+            let built = if let browse {
+                pluginDriver.buildBrowseQuery(
+                    table: tableName, schema: schemaName, sortColumns: sortCols,
+                    columns: targetColumns, limit: limit, offset: offset, browse: browse
+                )
+            } else {
+                pluginDriver.buildBrowseQuery(
+                    table: tableName, schema: schemaName, sortColumns: sortCols,
+                    columns: targetColumns, limit: limit, offset: offset
+                )
+            }
+            if let built {
+                return built
             }
         }
 
@@ -113,6 +122,15 @@ struct TableQueryBuilder {
     // A dialect is what lets the host write the statement itself, the only kind that can leave its window off.
     var writesSQL: Bool {
         dialect != nil
+    }
+
+    // The order a page is read in: the sort as chosen, then the primary key. A driver that writes pages in a language
+    // of its own breaks ties itself, where its engine can.
+    func pageOrder(_ sortState: SortState?, primaryKeys: [String], columns: [String]) -> SortState? {
+        guard writesSQL,
+              PluginMetadataRegistry.shared.snapshot(for: databaseType)?.capabilities.sortsTiesByPrimaryKey ?? true
+        else { return sortState }
+        return SortColumnResolver.breakingTies(in: sortState, byKey: primaryKeys, displayColumns: columns)
     }
 
     // Seeks past the edge row's key, so page 5,000 costs what page 1 does. The key goes as bound values: the page can
@@ -147,7 +165,7 @@ struct TableQueryBuilder {
             let filterGen = FilterSQLGenerator(
                 dialect: dialect, columns: columns, columnTypes: columnTypes, quoteIdentifier: dialectQuote,
                 stringLiteralPrefix: SQLStringLiteralPrefix.forDatabaseType(databaseType), databaseType: databaseType,
-                stringEscapes: stringEscapes
+                stringEscapes: stringEscapes, server: sessionDriver?.serverIdentity
             )
             guard let whereClause = filterGen.generateWhereClause(from: enabled, logicMode: logicMode) else { return nil }
             if whereClause.hasPrefix("WHERE ") {
@@ -292,21 +310,22 @@ struct TableQueryBuilder {
         columns: [String] = [],
         columnTypes: [ColumnType] = [],
         selectColumns: [String]? = nil,
+        addedSelectItems: [String] = [],
         unloadedValues: UnloadedValuePlan? = nil,
         limit: Int = 200,
         offset: Int = 0,
         window: Bool = true
     ) -> String? {
-        // A driver that writes its own SQL takes a raw condition as given, so the boundary check the
-        // host's generator applies has to run before the driver is asked.
+        // A driver that writes its own SQL takes a raw condition as given and may write a regex as something else, so
+        // what the host's generator refuses is refused before the driver is asked.
         if dialect != nil, filters.contains(where: {
-            $0.isEnabled && FilterSQLGenerator.refusesRawCondition($0, databaseType: databaseType)
+            $0.isEnabled && FilterSQLGenerator.refuses($0, databaseType: databaseType)
         }) {
             return nil
         }
         // A driver reads a column named like the raw row as a raw condition, so a comparison on such a
         // column is written by the host's generator, or by no one.
-        let reachesDriver = !filters.contains { $0.isEnabled && $0.namesRawConditionColumn }
+        let reachesDriver = addedSelectItems.isEmpty && !filters.contains { $0.isEnabled && $0.namesRawConditionColumn }
         if window, let pluginDriver, reachesDriver {
             let targetColumns = selectColumns ?? columns
             let sortCols = SortColumnResolver.resolvedIndices(
@@ -328,12 +347,13 @@ struct TableQueryBuilder {
         guard let dialect else { return nil }
 
         let quotedTable = qualifiedTable(tableName, schema: schemaName)
-        var query = "SELECT \(selectClause(selectColumns, unloadedValues: unloadedValues)) FROM \(quotedTable)"
+        let items = [selectClause(selectColumns, unloadedValues: unloadedValues)] + addedSelectItems
+        var query = "SELECT \(items.joined(separator: ", ")) FROM \(quotedTable)"
 
         let filterGen = FilterSQLGenerator(
             dialect: dialect, columns: columns, columnTypes: columnTypes, quoteIdentifier: dialectQuote,
             stringLiteralPrefix: SQLStringLiteralPrefix.forDatabaseType(databaseType), databaseType: databaseType,
-            stringEscapes: stringEscapes
+            stringEscapes: stringEscapes, server: sessionDriver?.serverIdentity
         )
         guard let whereClause = filterGen.generateWhereClause(
             from: filters.filter { $0.isEnabled },
@@ -441,7 +461,7 @@ struct TableQueryBuilder {
         let filterGen = FilterSQLGenerator(
             dialect: dialect, columns: columns, columnTypes: columnTypes, quoteIdentifier: dialectQuote,
             stringLiteralPrefix: SQLStringLiteralPrefix.forDatabaseType(databaseType), databaseType: databaseType,
-            stringEscapes: stringEscapes
+            stringEscapes: stringEscapes, server: sessionDriver?.serverIdentity
         )
         return filterGen.generateWhereClause(from: filters.filter { $0.isEnabled }, logicMode: logicMode)
     }

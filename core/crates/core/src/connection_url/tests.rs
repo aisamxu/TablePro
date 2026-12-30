@@ -364,14 +364,16 @@ fn sql_server_reads_urls_and_jdbc_properties() {
     );
     let named = read("sqlserver://db.example.com/s?encrypt=true&hostNameInCertificate=sql.internal");
     assert_eq!(named.tls.server_name.as_deref(), Some("sql.internal"));
-    assert_eq!(
-        refused("jdbc:sqlserver://db\\SQLEXPRESS;database=s"),
-        ConnectionUrlError::InstanceName
-    );
-    assert_eq!(
-        refused("jdbc:sqlserver://db;instanceName=SQLEXPRESS"),
-        ConnectionUrlError::InstanceName
-    );
+    for url in [
+        "jdbc:sqlserver://db\\SQLEXPRESS;database=s",
+        "jdbc:sqlserver://db;instanceName=SQLEXPRESS",
+        "sqlserver://sa:secret@db\\SQLEXPRESS/s",
+        "sqlserver://sa:secret@db%5CSQLEXPRESS/s",
+    ] {
+        let named = read(url);
+        assert_eq!((named.host.as_str(), named.port), ("db\\SQLEXPRESS", None), "{url}");
+    }
+    assert_eq!(refused("jdbc:sqlserver://\\SQLEXPRESS"), ConnectionUrlError::NoHost);
     assert_eq!(
         mode("jdbc:sqlserver://db;encrypt=true;trustServerCertificate=true;trustServerCertificate=false"),
         Some(TlsMode::VerifyFull),
@@ -391,6 +393,14 @@ fn sql_server_reads_urls_and_jdbc_properties() {
     );
     let instance = read("jdbc:sqlserver://db\\SQLEXPRESS:1434;database=s");
     assert_eq!((instance.host.as_str(), instance.port), ("db", Some(1434)));
+    for url in [
+        "jdbc:sqlserver://db:1433;instanceName=SQLEXPRESS",
+        "jdbc:sqlserver://db\\SQLEXPRESS:1433;database=s",
+        "sqlserver://sa:secret@db%5CSQLEXPRESS:1433/s",
+    ] {
+        let read = read(url);
+        assert_eq!((read.host.as_str(), read.port), ("db", Some(1433)), "{url}");
+    }
 
     let literal = read("jdbc:sqlserver://db:1433;user=ada;password=a#b?c%41;encrypt=strict");
     assert_eq!(password(&literal), Some("a#b?c%41"));
@@ -487,6 +497,22 @@ fn redis_paths_are_database_numbers() {
     assert_eq!(mode("valkeys://default:pw@h:6380"), Some(TlsMode::VerifyFull));
     assert_eq!(mode("rediss://h:6380#insecure"), Some(TlsMode::Require));
     assert_eq!(mode("redis://h:6379"), None);
+}
+
+#[test]
+fn a_libsql_url_carries_its_token_and_is_tls_unless_it_says_not() {
+    let hosted = read("libsql://notes-ada.turso.io?authToken=ey.J.x");
+    assert_eq!(hosted.driver_id, "libsql");
+    assert_eq!((hosted.host.as_str(), hosted.port), ("notes-ada.turso.io", None));
+    assert_eq!(hosted.tls.mode, Some(TlsMode::VerifyFull));
+    assert_eq!(hosted.username, "");
+    assert_eq!(password(&hosted), Some("ey.J.x"));
+    assert!(hosted.unread.is_empty(), "{:?}", hosted.unread);
+
+    let local = read("libsql://127.0.0.1?tls=0");
+    assert_eq!(local.port, Some(8080));
+    assert_eq!(local.tls.mode, Some(TlsMode::Disable));
+    assert_eq!(read("libsql://127.0.0.1:9000?tls=0").port, Some(9000));
 }
 
 #[test]

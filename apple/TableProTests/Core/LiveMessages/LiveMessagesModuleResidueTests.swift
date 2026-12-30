@@ -3,7 +3,7 @@ import Foundation
 @testable import TablePro
 import Testing
 
-// An off module leaves nothing behind (apple/AGENTS.md, Scope): no Live Messages… command anywhere in the menu bar.
+// An off module leaves nothing behind (apple/AGENTS.md, Where a feature belongs): no Live Messages… command anywhere in the menu bar.
 @MainActor
 struct LiveMessagesModuleResidueTests {
     private func liveItems(in menu: NSMenu) -> [NSMenuItem] {
@@ -33,10 +33,9 @@ struct LiveMessagesModuleResidueTests {
         #expect(liveItems(in: built.bar).count == 1)
     }
 
-    @Test("The module is off by default, on a Mac that ran an earlier build too")
+    @Test("The module is off by default")
     func offByDefault() throws {
         let suite = try EphemeralDefaults()
-        AppModule.recordDefaults(in: suite.defaults, isExistingInstall: true)
-        #expect(!AppModule.liveMessages.defaultEnabled(in: suite.defaults))
+        #expect(!AppModule.enabledModules(in: suite.defaults).contains(.liveMessages))
     }
 }

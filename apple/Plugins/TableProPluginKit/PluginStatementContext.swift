@@ -57,6 +57,10 @@ public struct PluginStatementContext: Sendable, Equatable {
     // host runs after a Stop never sets it, so it reaches the server whatever the task's cancellation.
     public var isUserStatement = false
 
+    // The person typed the text, so its names mean what their session makes of them. The app writes its own from what the
+    // catalog listed.
+    public var isTyped = false
+
     // The host's own cleanup, such as the statements that put a session back after a write or a rollback to a
     // savepoint. A driver never aborts or holds it back for a Stop, even one that reaches it late.
     public var isHostCleanup = false
@@ -64,6 +68,15 @@ public struct PluginStatementContext: Sendable, Equatable {
     // Files and folders the host itself picked for this statement, such as a backup's target. A driver that keeps its
     // engine from other files lets the statement reach these.
     public var hostChosenPaths: [String] = []
+
+    // The grid tab whose rows this read fills, the id `buildBrowseQuery(...browse:)` was given for it. The host sets it
+    // on that tab's own reads only, so a driver that keeps paging state per browse leaves it alone for the same text run
+    // anywhere else: a query tab, History, an export, MCP. Nil for every such read.
+    public var browse: UUID?
+
+    // Set on a stream whose reader takes `PluginStreamHeader.valueTypeColumns`. Every other reader would take the added
+    // columns for the statement's own.
+    public var addsValueTypeColumns = false
 
     // Kept at its published signature: a defaulted parameter would replace its mangled symbol.
     @_disfavoredOverload

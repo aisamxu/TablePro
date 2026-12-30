@@ -2,14 +2,16 @@ use std::fmt;
 use std::path::Path;
 
 use tablepro_core::keyspace::database_number;
-use tablepro_core::{Credentials, FileEndpoint, NetworkEndpoint, NetworkOptions, TlsConfig};
+use tablepro_core::{
+    Credentials, FileEndpoint, NetworkEndpoint, NetworkOptions, OracleEncryption, OracleRole, TlsConfig,
+};
 use tablepro_process::{Program, ProgramError};
 use thiserror::Error;
 
 use super::probe::detect_flavour;
 use super::{
-    CliEngine, CliFlavour, CliHost, CliMongo, CliOracle, CliPlan, CliRefusal, CliRoute, CliScript, CliTarget, CliTls,
-    CliTool, cli_route, file_through_relay, plan_cli, plan_cli_script,
+    CliEngine, CliFlavour, CliHost, CliMongo, CliOracle, CliOracleEncryption, CliOracleRole, CliPlan, CliRefusal,
+    CliRoute, CliScript, CliTarget, CliTls, CliTool, cli_route, file_through_relay, plan_cli, plan_cli_script,
 };
 use crate::credentials::{CredentialError, CredentialRoot, SessionDir};
 
@@ -25,6 +27,7 @@ impl CliEngine {
             "mongodb" => Self::MongoDb,
             "clickhouse" => Self::ClickHouse,
             "mssql" => Self::SqlServer,
+            "oracle" => Self::Oracle,
             _ => return None,
         })
     }
@@ -119,7 +122,7 @@ pub fn target_from_request(driver_id: &str, source: CliSource<'_>) -> Option<(Cl
             }
             let target = CliTarget {
                 engine,
-                host: endpoint.host().to_owned(),
+                host: endpoint.named_host().into_owned(),
                 port: endpoint.port(),
                 database,
                 user,
@@ -127,7 +130,7 @@ pub fn target_from_request(driver_id: &str, source: CliSource<'_>) -> Option<(Cl
                 redis_database,
                 relay_port: None,
                 mongo,
-                oracle: CliOracle::default(),
+                oracle: oracle_login(options),
             };
             let route = match ssh_tunnel {
                 true => CliRoute::SshTunnel,
@@ -135,6 +138,23 @@ pub fn target_from_request(driver_id: &str, source: CliSource<'_>) -> Option<(Cl
             };
             Some((target, route))
         }
+    }
+}
+
+fn oracle_login(options: &NetworkOptions) -> CliOracle {
+    CliOracle {
+        sid: options.oracle.names_sid,
+        role: match options.oracle.role {
+            OracleRole::Normal => CliOracleRole::Normal,
+            OracleRole::SysDba => CliOracleRole::SysDba,
+            OracleRole::SysOper => CliOracleRole::SysOper,
+        },
+        encryption: match options.oracle.encryption {
+            OracleEncryption::Accepted => CliOracleEncryption::Accepted,
+            OracleEncryption::Requested => CliOracleEncryption::Requested,
+            OracleEncryption::Required => CliOracleEncryption::Required,
+            OracleEncryption::Rejected => CliOracleEncryption::Rejected,
+        },
     }
 }
 

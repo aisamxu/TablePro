@@ -3,10 +3,9 @@ set -euo pipefail
 
 # Prints "true" when a suite has to run for the changes from <base> to <head>, "false" when it can skip.
 # Usage: detect-changed-paths.sh [--base <sha>] [--head <rev>] <suite>
-# Suites: macos, plugins, ios, oracle, hana, release, shipped, swiftlint, linux, linux-docs, linux-deps, packages,
-# zig-packages, core, windows.
-# No suite reads apple/CHANGELOG.md or apple/changelog.d/, so a release PR runs Lint only and its tag takes
-# the tests of an earlier commit on the line (apple/scripts/release/version.py, untested_errors).
+# Suites: macos, macos-ui, plugins, ios, hana, release, shipped, swiftlint, linux, linux-docs, linux-deps,
+# packages, zig-packages, core, windows, android.
+# No suite reads apple/CHANGELOG.md or apple/changelog.d/, so a release PR runs Lint only.
 
 BASE=""
 HEAD_REV="HEAD"
@@ -30,8 +29,8 @@ CORE_TEST_ONLY='core/crates/sync/testing/|core/crates/keys/(vectors|fuzz|scripts
 # The keys' cargo-fuzz project is its own workspace, which no distribution build reads.
 FUZZ='core/crates/keys/fuzz/'
 case "$SUITE" in
-    macos)
-        PATTERNS=('apple/TablePro/' 'apple/TableProTests/' 'apple/TableProUITests/' 'apple/TestPlans/'
+    macos|macos-ui)
+        PATTERNS=('apple/TablePro/' 'apple/TableProDockTile/' 'apple/TableProTests/' 'apple/TableProUITests/' 'apple/TestPlans/'
             'apple/Plugins/' 'apple/Packages/' 'apple/Native/' 'apple/Configs/' 'apple/Libs/' 'apple/project\.yml$'
             'apple/TablePro\.xcodeproj/project\.xcworkspace/xcshareddata/swiftpm/Package\.resolved$'
             'apple/scripts/(generate-project|download-libs|create-openssl-dylibs|build-dameng|build-hana)\.sh$'
@@ -44,12 +43,18 @@ case "$SUITE" in
             'core/' 'Cargo\.(toml|lock)$' 'rust-toolchain\.toml$' 'apple/scripts/build-core\.sh$'
             '\.github/actions/setup-ghostty-vt/' 'scripts/ghostty-vt/(fetch|build-prefix)\.sh$')
         # No driver, test or doc of the core is in the app's library. The app's tests run the script corpus, the
-        # model merge cases and the source list cases the core's tests run.
+        # model merge cases, the source list cases and the MySQL Workbench files the core's tests run.
         SKIP="core/crates/drivers/|core/crates/[^/]+/tests/|core/.*\\.md\$|$CORE_TEST_ONLY"
-        KEEP='core/crates/core/tests/fixtures/sql_script_corpus\.json$|core/crates/ai/tests/model-merge-cases\.json$|core/crates/foreign-import/tests/fixtures/source_list\.json$' ;;
+        KEEP='core/crates/core/tests/fixtures/sql_script_corpus\.json$|core/crates/ai/tests/model-merge-cases\.json$|core/crates/foreign-import/tests/fixtures/(source_list\.json|mysql_workbench/[^/]+)$'
+        # A pull request that changes the core alone still builds the app and runs its Unit plan. The UI plan waits for
+        # the push to main.
+        if [ "$SUITE" = macos-ui ]; then
+            SKIP='core/|Cargo\.(toml|lock)$|rust-toolchain\.toml$'
+            KEEP=''
+        fi ;;
     plugins)
-        # Registry plugins link the TableProCore and TableProOracle products.
-        PATTERNS=('apple/Plugins/' 'apple/Packages/TableProCore/' 'apple/Packages/TableProOracle/' 'apple/Native/'
+        # Registry plugins link the TableProCore products.
+        PATTERNS=('apple/Plugins/' 'apple/Packages/TableProCore/' 'apple/Native/'
             'apple/Libs/' 'apple/Configs/' 'apple/project\.yml$'
             'apple/TablePro\.xcodeproj/project\.xcworkspace/xcshareddata/swiftpm/Package\.resolved$'
             'apple/scripts/(generate-project|download-libs|create-openssl-dylibs|build-dameng|build-hana)\.sh$'
@@ -83,15 +88,12 @@ case "$SUITE" in
         while IFS= read -r shared; do
             PATTERNS+=("$shared")
         done <<< "$SHARED" ;;
-    oracle)
-        PATTERNS=('apple/Packages/TableProOracle/' 'apple/scripts/ci/summarize-xcresult\.sh$'
-            '\.github/actions/setup-xcode/' '\.github/workflows/(ci|ios-tests)\.yml$') ;;
     hana)
         PATTERNS=('apple/Native/HanaBridge/' '\.github/workflows/(ci|ci-lint)\.yml$') ;;
     release|shipped)
         # A Release build compiles no test target, so the test folders under Plugins/ and
         # Packages/ are skipped too.
-        PATTERNS=('apple/TablePro/' 'apple/Plugins/' 'apple/Packages/' 'apple/Native/' 'apple/Configs/' 'apple/Libs/'
+        PATTERNS=('apple/TablePro/' 'apple/TableProDockTile/' 'apple/Plugins/' 'apple/Packages/' 'apple/Native/' 'apple/Configs/' 'apple/Libs/'
             'apple/project\.yml$'
             'apple/TablePro\.xcodeproj/project\.xcworkspace/xcshareddata/swiftpm/Package\.resolved$'
             '\.github/plugin-registry\.json$'
@@ -179,8 +181,18 @@ case "$SUITE" in
             'scripts/ci/(detect-changed-paths\.sh|start-windows-sshd\.ps1)$' '\.github/workflows/(ci|windows)\.yml$'
             '\.github/actions/setup-ghostty-vt/' 'scripts/ghostty-vt/(fetch\.(sh|ps1)|build-prefix\.sh)$')
         SKIP='(windows|core)/.*\.md$' ;;
+    android)
+        # The app links the core's FFI crate for a phone, and its JVM tests link it for the runner. ktlint takes its
+        # rules from .editorconfig.
+        PATTERNS=('android/' 'core/' 'Cargo\.(toml|lock)$' 'rust-toolchain\.toml$' '\.editorconfig$'
+            'scripts/ci/detect-changed-paths\.sh$' '\.github/workflows/(ci|android)\.yml$'
+            '\.github/actions/setup-android/')
+        # Neither build links the engines Android leaves out, the terminal or the core's tests.
+        SKIP="(android|core)/.*\\.md\$|core/crates/drivers/(cassandra|clickhouse|duckdb|hana|libsql|mssql|oracle)/"
+        SKIP="$SKIP|core/crates/(terminal|ghostty-vt-sys|test-fixtures|test-support)/"
+        SKIP="$SKIP|core/crates/([^/]+|drivers/[^/]+)/tests/|$CORE_TEST_ONLY" ;;
     *)
-        echo "detect-changed-paths.sh: expected macos, plugins, ios, oracle, hana, release, shipped, swiftlint, linux, linux-docs, linux-deps, packages, zig-packages, core or windows, got '$SUITE'" >&2
+        echo "detect-changed-paths.sh: expected macos, macos-ui, plugins, ios, hana, release, shipped, swiftlint, linux, linux-docs, linux-deps, packages, zig-packages, core, windows or android, got '$SUITE'" >&2
         exit 2 ;;
 esac
 

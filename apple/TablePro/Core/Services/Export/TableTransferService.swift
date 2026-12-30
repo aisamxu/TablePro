@@ -48,6 +48,7 @@ struct TableTransferState {
     var currentTableIndex = 0
     var totalTables = 0
     var transferredRows = 0
+    var linkedTables = TransferLinkedTables.none
     var errorMessage: String?
     var warnings: [String] = []
 }
@@ -67,6 +68,10 @@ final class TableTransferService: ObservableObject {
     // its own view of the flag rather than a hop per statement.
     private let cancellationFlag = TransferCancellationFlag()
 
+    // The cap and unreadable-text warnings of the rows the destination kept, so a later failure that rolls its own
+    // table back still reports the tables before it.
+    private var committedTableWarnings: [String] = []
+
     private var isCancelled: Bool {
         get { cancellationFlag.isCancelled }
         set { cancellationFlag.isCancelled = newValue }
@@ -76,6 +81,8 @@ final class TableTransferService: ObservableObject {
     // before `transfer()` is reached, and a Stop pressed during that read has to survive into it.
     func prepareForRun() {
         isCancelled = false
+        // A retry that fails before `transfer` resets the state would show the last run's warnings with its error.
+        state.warnings = []
     }
 
     func cancel() {
@@ -87,11 +94,12 @@ final class TableTransferService: ObservableObject {
         let sourceType: DatabaseType
         let destinationType: DatabaseType
         let destinationSchema: String?
-        let columnMapping: [String: [String: String]]
+        // Per table by its bytes: two tables whose names String equates are two tables to the server.
+        let columnMapping: [CatalogName: [String: String]]
 
         // The source columns per table, so a mapping can be matched by name without re-reading the
         // source schema mid-transfer.
-        let sourceColumns: [String: [String]]
+        let sourceColumns: [CatalogName: [String]]
 
         let deleteExistingRows: Bool
         let wrapInTransaction: Bool
@@ -101,8 +109,8 @@ final class TableTransferService: ObservableObject {
             sourceType: DatabaseType,
             destinationType: DatabaseType,
             destinationSchema: String? = nil,
-            columnMapping: [String: [String: String]] = [:],
-            sourceColumns: [String: [String]] = [:],
+            columnMapping: [CatalogName: [String: String]] = [:],
+            sourceColumns: [CatalogName: [String]] = [:],
             deleteExistingRows: Bool = false,
             wrapInTransaction: Bool = true
         ) {
@@ -169,7 +177,8 @@ final class TableTransferService: ObservableObject {
                     try await self.transfer(
                         request: request,
                         sourceDriver: sourceDriver,
-                        destinationDriver: destinationDriver
+                        destinationDriver: destinationDriver,
+                        destinationDatabase: destination.database
                     )
                 }
             }
@@ -179,7 +188,8 @@ final class TableTransferService: ObservableObject {
     func transfer(
         request: Request,
         sourceDriver: DatabaseDriver,
-        destinationDriver: DatabaseDriver
+        destinationDriver: DatabaseDriver,
+        destinationDatabase: String? = nil
     ) async throws {
         let rowObjects = request.objects.filter { $0.kind.carriesRows }
         guard !rowObjects.isEmpty else { throw TableTransferError.noTablesSelected }
@@ -197,23 +207,35 @@ final class TableTransferService: ObservableObject {
         let source = ExportDataSourceAdapter(
             driver: sourceDriver,
             databaseType: request.sourceType,
-            safeModeIsReadOnly: ExecutionGateProvider.runsAtReadOnly(sourceDriver.connection.id)
+            safeModeIsReadOnly: ExecutionGateProvider.runsAtReadOnly(sourceDriver.connection.id),
+            countsUnreadableText: false
         )
-        // The destination can be the user's own editor session, so the scopes close on every exit.
-        try await IdentityInsertSession.withSession(on: destinationDriver) { identityInsert in
-            let scopes = await openSessionScopes(
-                for: request, objects: rowObjects, sourceDriver: sourceDriver, destinationDriver: destinationDriver)
-            do {
-                try await transferEach(
-                    rowObjects, from: source, request: request, destinationDriver: destinationDriver,
-                    identityInsert: identityInsert)
-            } catch {
+        let unreadableText = UnreadableTextTally(databaseType: request.sourceType)
+        committedTableWarnings = []
+        do {
+            // The destination can be the user's own editor session, so the scopes close on every exit.
+            try await IdentityInsertSession.withSession(on: destinationDriver) { identityInsert in
+                let scopes = await openSessionScopes(
+                    for: request, objects: rowObjects, sourceDriver: sourceDriver, destinationDriver: destinationDriver)
+                do {
+                    let order = await ForeignKeyWriteOrder.read(
+                        tables: rowObjects.map(\.name), schema: request.destinationSchema,
+                        database: destinationDatabase, on: destinationDriver)
+                    try await transferEach(
+                        rowObjects, in: order, from: source, request: request, destinationDriver: destinationDriver,
+                        identityInsert: identityInsert, unreadableText: unreadableText)
+                } catch {
+                    await scopes?.close()
+                    throw error
+                }
                 await scopes?.close()
-                throw error
             }
-            await scopes?.close()
+        } catch {
+            state.warnings.append(contentsOf: committedTableWarnings)
+            throw error
         }
         state.warnings.append(contentsOf: source.cappedTableWarnings)
+        state.warnings.append(contentsOf: unreadableText.warnings())
     }
 
     private func openSessionScopes(
@@ -228,49 +250,145 @@ final class TableTransferService: ObservableObject {
             reading: SessionScopeHandle(sourceDriver), writing: SessionScopeHandle(destinationDriver))
     }
 
+    // One table of the run, with everything read that its rows need.
+    private struct TableWrite {
+        let object: ExportObjectItem
+        let sink: ImportDataSinkAdapter
+        let mapping: [String: String]
+        let columnKinds: CrossEngineColumnKinds?
+        let valueTypes: [ValueTypeItem]
+    }
+
+    // A source column whose values each have a type of their own, and the SELECT item that reads it.
+    struct ValueTypeItem {
+        let column: String
+        let item: String
+    }
+
     private func transferEach(
         _ rowObjects: [ExportObjectItem],
+        in order: ForeignKeyWriteOrder,
+        from source: ExportDataSourceAdapter,
+        request: Request,
+        destinationDriver: DatabaseDriver,
+        identityInsert: IdentityInsertSession,
+        unreadableText: UnreadableTextTally
+    ) async throws {
+        var tablesBefore = 0
+        for unit in order.units(emptyingFirst: request.deleteExistingRows) {
+            var writes: [TableWrite] = []
+            state.linkedTables = .none
+            for member in unit.members {
+                try checkCancellation()
+                state.currentTable = rowObjects[member].name
+                state.currentTableIndex = tablesBefore + 1
+                writes.append(try await prepare(
+                    rowObjects[member], from: source, request: request, destinationDriver: destinationDriver,
+                    identityInsert: identityInsert))
+            }
+            guard let owner = writes.first?.sink else { continue }
+            // A Stop during those reads must land before "Delete existing rows first" empties the target.
+            try checkCancellation()
+            do {
+                try await transferTogether(
+                    writes, tablesBefore: tablesBefore, from: source, request: request,
+                    emptying: request.deleteExistingRows
+                        ? await emptying(of: unit, in: order, request: request, destinationDriver: destinationDriver)
+                        : nil,
+                    keyChecks: unit.needsRelaxedKeys && request.wrapInTransaction
+                        ? await order.keyChecks(for: unit.members, schema: request.destinationSchema, on: destinationDriver)
+                        : [],
+                    destinationDriver: destinationDriver, unreadableText: unreadableText)
+            } catch {
+                // Only a rollback took these rows back. Unwrapped, joined or on an engine with no transactions,
+                // the destination keeps what it wrote.
+                if owner.transactionOutcome != .rolledBack {
+                    committedTableWarnings = source.cappedTableWarnings + unreadableText.warnings()
+                }
+                await owner.closeIdentityInsert()
+                throw error
+            }
+            // Before the session setting closes: a failed OFF does not take back the rows already committed.
+            committedTableWarnings = source.cappedTableWarnings + unreadableText.warnings()
+            try await owner.finishIdentityInsert()
+            tablesBefore += writes.count
+        }
+    }
+
+    // By position in the unit's tables, which are the ones transferred together.
+    private func emptying(
+        of unit: ForeignKeyWriteOrder.Unit,
+        in order: ForeignKeyWriteOrder,
+        request: Request,
+        destinationDriver: DatabaseDriver
+    ) async -> ForeignKeyWriteOrder.Emptying? {
+        guard request.wrapInTransaction, unit.needsRelaxedKeys,
+              let group = order.groups.first(where: { $0.members == unit.members }) else { return nil }
+        let positions = Dictionary(uniqueKeysWithValues: unit.members.enumerated().map { ($1, $0) })
+        let emptying = await order.emptying(
+            group, only: Set(unit.members), schema: request.destinationSchema, on: destinationDriver
+        )
+        return .init(
+            unlinks: emptying.unlinks.compactMap { unlink in
+                positions[unlink.member].map { .init(member: $0, columns: unlink.columns) }
+            },
+            deletes: emptying.deletes.compactMap { positions[$0] }
+        )
+    }
+
+    private func prepare(
+        _ object: ExportObjectItem,
         from source: ExportDataSourceAdapter,
         request: Request,
         destinationDriver: DatabaseDriver,
         identityInsert: IdentityInsertSession
-    ) async throws {
-        for (index, object) in rowObjects.enumerated() {
-            try checkCancellation()
-            state.currentTable = object.name
-            state.currentTableIndex = index + 1
-
-            let mapping = try await resolveMapping(
-                for: object, request: request, destinationDriver: destinationDriver)
-            let columnKinds = try await Self.crossEngineColumnKinds(
-                for: object, source: source, request: request, destinationDriver: destinationDriver)
-            let sink = ImportDataSinkAdapter(
-                driver: destinationDriver,
-                databaseType: request.destinationType,
-                targetTable: object.name,
-                targetSchema: request.destinationSchema,
-                columnMapping: mapping,
-                sourceFields: Set(request.sourceColumns[object.name] ?? []),
-                identityInsert: identityInsert,
-                targetColumns: columnKinds?.targetColumns,
-                isCancelled: { [flag = cancellationFlag] in flag.isCancelled }
+    ) async throws -> TableWrite {
+        let mapping = try await resolveMapping(for: object, request: request, destinationDriver: destinationDriver)
+        let columnKinds = try await Self.crossEngineColumnKinds(
+            for: object, source: source, request: request, destinationDriver: destinationDriver)
+        // Left to the row stream, this read would run after the destination's rows are deleted.
+        try await source.readColumnsForStar(of: object.name, databaseName: object.databaseName)
+        let sink = ImportDataSinkAdapter(
+            driver: destinationDriver,
+            databaseType: request.destinationType,
+            targetTable: object.name,
+            targetSchema: request.destinationSchema,
+            columnMapping: mapping,
+            sourceFields: Set(request.sourceColumns[catalogName: object.name] ?? []),
+            identityInsert: identityInsert,
+            targetColumns: columnKinds?.targetColumns,
+            isCancelled: { [flag = cancellationFlag] in flag.isCancelled }
+        )
+        let targetTypeNames = try await sink.readTargetColumns()
+        return TableWrite(
+            object: object, sink: sink, mapping: mapping, columnKinds: columnKinds,
+            valueTypes: try await Self.valueTypeItems(
+                for: object, from: source, mapping: mapping, targetTypeNames: targetTypeNames, request: request
             )
-            try await sink.readTargetColumns()
-            // A Stop during those reads must land before "Delete existing rows first" empties the target.
-            try checkCancellation()
-            do {
-                try await transferOne(
-                    object: object, from: source, into: sink, request: request,
-                    coercerFor: { @MainActor header in
-                        Self.crossEngineCoercer(for: header, mapping: mapping, request: request, kinds: columnKinds)
-                    }
-                )
-            } catch {
-                await sink.closeIdentityInsert()
-                throw error
+        )
+    }
+
+    // Empty unless the target has such a column to fill, so no other table's columns are read for it.
+    static func valueTypeItems(
+        for object: ExportObjectItem,
+        from source: ExportDataSourceAdapter,
+        mapping: [String: String],
+        targetTypeNames: [String: String],
+        request: Request
+    ) async throws -> [ValueTypeItem] {
+        guard VerbatimTransferScopes.isSameEngine(source: request.sourceType, target: request.destinationType) else { return [] }
+        let registry = PluginMetadataRegistry.shared
+        let fields = Set(mapping.filter {
+            registry.holdsTypedValues(typeName: targetTypeNames[$0.value], databaseType: request.destinationType)
+        }.keys)
+        guard !fields.isEmpty else { return [] }
+        let read = object.rowScope.columns
+        return try await source.fetchColumns(table: object.name, databaseName: object.databaseName)
+            .filter { fields.contains($0.name) && (read.isEmpty || read.contains($0.name)) }
+            .filter { registry.holdsTypedValues(typeName: $0.typeNameForClassification, databaseType: request.sourceType) }
+            .compactMap { column in
+                source.valueTypeExpression(for: column).map { ValueTypeItem(column: column.name, item: $0) }
             }
-            try await sink.finishIdentityInsert()
-        }
     }
 
     struct CrossEngineColumnKinds {
@@ -334,11 +452,11 @@ final class TableTransferService: ObservableObject {
     // column twice, and the server refuses it only after "Delete existing rows first" has already
     // emptied the table, permanently when the table is not wrapped in a transaction.
     nonisolated static func refuseContestedMappings(
-        _ mappings: [String: [String: String]],
+        _ mappings: [CatalogName: [String: String]],
         for objects: [ExportObjectItem]
     ) throws {
         for object in objects {
-            guard let mapping = mappings[object.name] else { continue }
+            guard let mapping = mappings[catalogName: object.name] else { continue }
             let contested = contestedDestinations(in: mapping)
             guard contested.isEmpty else {
                 throw TableTransferError.contestedDestination(table: object.name, columns: contested)
@@ -352,7 +470,7 @@ final class TableTransferService: ObservableObject {
         request: Request,
         destinationDriver: DatabaseDriver
     ) async throws -> [String: String] {
-        if let supplied = request.columnMapping[object.name], !supplied.isEmpty {
+        if let supplied = request.columnMapping[catalogName: object.name], !supplied.isEmpty {
             return supplied
         }
         guard let pluginDriver = destinationDriver.plugin else {
@@ -370,7 +488,7 @@ final class TableTransferService: ObservableObject {
             throw TableTransferError.targetMissing(table: object.name)
         }
 
-        let sourceColumns = request.sourceColumns[object.name] ?? []
+        let sourceColumns = request.sourceColumns[catalogName: object.name] ?? []
         let mapping = ImportColumnMatcher.nameMapping(fields: sourceColumns, columns: destinationColumns)
         guard !mapping.isEmpty else {
             throw TableTransferError.noMatchingColumns(table: object.name)
@@ -394,27 +512,30 @@ final class TableTransferService: ObservableObject {
         return sourceCount.filter { $0.value > 1 }.keys.sorted()
     }
 
-    private func transferOne(
-        object: ExportObjectItem,
+    // One table, or the tables no order of single transactions suits: emptied children first, filled parents first.
+    private func transferTogether(
+        _ writes: [TableWrite],
+        tablesBefore: Int,
         from source: ExportDataSourceAdapter,
-        into sink: ImportDataSinkAdapter,
         request: Request,
-        coercerFor: @escaping @MainActor @Sendable (PluginStreamHeader) -> CrossEngineValueCoercer?
+        emptying: ForeignKeyWriteOrder.Emptying?,
+        keyChecks: [ForeignKeyCheck],
+        destinationDriver: DatabaseDriver,
+        unreadableText: UnreadableTextTally
     ) async throws {
-        let exportTable = PluginExportTable(
-            name: object.name,
-            databaseName: object.databaseName,
-            tableType: object.kind.rawValue,
-            optionValues: object.optionValues,
-            schema: source.exportSchema(for: object.databaseName),
-            kind: object.kind,
-            identity: object.identity,
-            parentTable: object.parentTable,
-            rowScope: object.rowScope
-        )
-
+        guard let owner = writes.first?.sink else { return }
         if request.wrapInTransaction {
-            try await sink.beginTransaction()
+            do {
+                try await owner.beginTransaction()
+            } catch is CancellationError {
+                // A Stop during BEGIN, which the owner rolled back: the sheet reports it as a stop.
+                throw PluginImportCancellationError()
+            }
+        }
+        // Only the transaction this run opened takes the tables back, and the checkbox alone does not open one.
+        if writes.count > 1 {
+            state.linkedTables = owner.holdsOwnTransaction ? .takenBackTogether
+                : request.deleteExistingRows ? .emptiedFirst : .none
         }
         let written = TransferRowCount()
         let startingCount = state.transferredRows
@@ -432,34 +553,77 @@ final class TableTransferService: ObservableObject {
             progressTask.cancel()
             state.transferredRows = startingCount + written.total
         }
-        var wroteAnything = false
+        var emptyTables: [String] = []
+        var relaxed: RelaxedForeignKeys?
         do {
+            // A Stop during BEGIN, which is shielded, lands before the delete.
+            try checkCancellation()
             if request.deleteExistingRows {
-                try await sink.deleteAllRowsFromTargetTable()
-                // The delete is the destructive half. A Stop arriving while it ran, or while an
-                // empty source stream was awaiting, used to reach the commit without another loop
-                // iteration and make the deletion permanent.
-                try checkCancellation()
+                // Only a rollback can put the cleared keys back.
+                let steps = owner.holdsOwnTransaction ? emptying : nil
+                for unlink in steps?.unlinks ?? [] {
+                    state.currentTable = writes[unlink.member].object.name
+                    try await writes[unlink.member].sink.clearColumnsInTargetTable(unlink.columns)
+                    try checkCancellation()
+                }
+                for position in steps?.deletes ?? writes.indices.reversed() {
+                    let write = writes[position]
+                    state.currentTable = write.object.name
+                    try await write.sink.deleteAllRowsFromTargetTable()
+                    // The delete is the destructive half. A Stop arriving while it ran, or while an
+                    // empty source stream was awaiting, used to reach the commit without another loop
+                    // iteration and make the deletion permanent.
+                    try checkCancellation()
+                }
             }
-            wroteAnything = try await Self.copyRows(
-                of: exportTable, from: source, into: sink,
-                coercerFor: coercerFor, cancellation: cancellationFlag, written: written
-            )
-            // The throttle can hold back the last batches, and the commit below can take a while.
-            state.transferredRows = startingCount + written.total
+            // After the deletes: a table outside the run that points at an emptied one keeps its own ON DELETE rule. And
+            // only where a rollback can take back rows that turn out to break a key.
+            if owner.holdsOwnTransaction {
+                relaxed = try await owner.withImportRead {
+                    try await RelaxedForeignKeys.open(keyChecks, on: destinationDriver) { cancellationFlag.isCancelled }
+                }
+            }
+            for (offset, write) in writes.enumerated() {
+                state.currentTable = write.object.name
+                state.currentTableIndex = tablesBefore + offset + 1
+                try checkCancellation()
+                let wroteAnything = try await Self.copyRows(
+                    of: Self.exportTable(for: write.object, from: source, adding: write.valueTypes.map(\.item)),
+                    valueTypeColumns: write.valueTypes.map(\.column), from: source, into: write.sink,
+                    coercerFor: { @MainActor header in
+                        Self.crossEngineCoercer(
+                            for: header, mapping: write.mapping, request: request, kinds: write.columnKinds)
+                    },
+                    cancellation: cancellationFlag, written: written, unreadableText: unreadableText
+                )
+                if !wroteAnything { emptyTables.append(write.object.name) }
+                // The throttle can hold back the last batches, and the commit below can take a while.
+                state.transferredRows = startingCount + written.total
+            }
+            try await relaxed?.settle { [flag = cancellationFlag] in
+                if flag.isCancelled { throw PluginImportCancellationError() }
+            }
             // The last awaited write is not followed by a loop check, so without this a Stop during
             // it committed anyway and reported success.
             try checkCancellation()
             if request.wrapInTransaction {
-                try await sink.commitTransaction()
+                try await owner.commitTransaction()
             }
         } catch {
+            await relaxed?.close()
             if request.wrapInTransaction {
                 do {
-                    try await sink.rollbackTransaction()
-                } catch {
-                    Self.logger.warning("Rollback after a failed transfer also failed: \(error.localizedDescription)")
+                    try await owner.rollbackTransaction()
+                } catch let rollbackError {
+                    // The transaction outlived the Stop or the failure on a connection the app cannot close.
+                    Self.logger.warning("Rollback after a failed transfer also failed: \(rollbackError.publicLogShape, privacy: .public)")
+                    state.errorMessage = rollbackError.localizedDescription
+                    throw TableTransferError.transferFailed(rollbackError.localizedDescription)
                 }
+            }
+            if let outcome = error as? WriteTransactionOutcomeError {
+                state.errorMessage = outcome.localizedDescription
+                throw TableTransferError.transferFailed(outcome.localizedDescription)
             }
             // A Stop stays a stop, so the sheet reports it as cancelled rather than as a failure.
             if isCancelled || error is PluginImportCancellationError || error is CancellationError {
@@ -469,10 +633,27 @@ final class TableTransferService: ObservableObject {
             throw TableTransferError.transferFailed(error.localizedDescription)
         }
 
-        if !wroteAnything {
-            state.warnings.append(String(
-                format: String(localized: "%@ had no rows to transfer."), object.name))
-        }
+        state.warnings.append(contentsOf: emptyTables.map {
+            String(format: String(localized: "%@ had no rows to transfer."), $0)
+        })
+    }
+
+    private static func exportTable(
+        for object: ExportObjectItem, from source: ExportDataSourceAdapter, adding items: [String]
+    ) -> PluginExportTable {
+        var table = PluginExportTable(
+            name: object.name,
+            databaseName: object.databaseName,
+            tableType: object.kind.rawValue,
+            optionValues: object.optionValues,
+            schema: source.exportSchema(for: object.databaseName),
+            kind: object.kind,
+            identity: object.identity,
+            parentTable: object.parentTable,
+            rowScope: object.rowScope
+        )
+        table.addedSelectItems = items
+        return table
     }
 
     // Off the main actor: building each row's dictionary, coercing it, mapping it and writing the INSERT text took main
@@ -480,39 +661,65 @@ final class TableTransferService: ObservableObject {
     @concurrent
     nonisolated private static func copyRows(
         of exportTable: PluginExportTable,
+        valueTypeColumns: [String],
         from source: ExportDataSourceAdapter,
         into sink: ImportDataSinkAdapter,
         coercerFor: @escaping @MainActor @Sendable (PluginStreamHeader) -> CrossEngineValueCoercer?,
         cancellation: TransferCancellationFlag,
-        written: TransferRowCount
+        written: TransferRowCount,
+        unreadableText: UnreadableTextTally
     ) async throws -> Bool {
+        let table = UnreadableTextTally.tableName(of: exportTable)
+        // Only the values the mapping writes: a column it leaves out never reaches the destination.
+        func insert(_ batch: [KeyedRow]) async throws {
+            try await sink.insertRows(
+                batch.map(\.values), valueTypes: valueTypeColumns.isEmpty ? [] : batch.map(\.valueTypes)
+            )
+            unreadableText.record(batch.lazy.map { sink.mappedColumnsAndValues($0.values).1 }, table: table)
+            written.add(batch.count)
+        }
+
         var columns: [String] = []
         var coercer: CrossEngineValueCoercer?
-        var filler = SQLWriteBatchFiller<[String: PluginCellValue]>(budget: batchBudget)
+        var filler = SQLWriteBatchFiller<KeyedRow>(budget: batchBudget)
         var wroteAnything = false
         for try await element in source.streamRows(for: exportTable) {
             if cancellation.isCancelled { throw PluginImportCancellationError() }
             switch element {
             case .header(let header):
-                columns = header.columns
+                columns = header.columns.dropLast(valueTypeColumns.count)
                 coercer = await coercerFor(header)
             case .rows(let rows):
                 for row in rows {
                     let keyed = dictionary(columns: columns, row: coercer?.coerce(row) ?? row)
                     let bytes = batchBudget.byteCount(of: keyed.values)
-                    guard let batch = filler.append(keyed, bytes: bytes) else { continue }
-                    try await sink.insertRows(batch)
-                    written.add(batch.count)
+                    let types = valueTypes(of: row, after: columns.count, columns: valueTypeColumns)
+                    guard let batch = filler.append(KeyedRow(values: keyed, valueTypes: types), bytes: bytes) else { continue }
+                    try await insert(batch)
                     wroteAnything = true
                 }
             }
         }
         if let batch = filler.take() {
-            try await sink.insertRows(batch)
-            written.add(batch.count)
+            try await insert(batch)
             wroteAnything = true
         }
         return wroteAnything
+    }
+
+    nonisolated private struct KeyedRow {
+        let values: [String: PluginCellValue]
+        let valueTypes: [String: String]
+    }
+
+    nonisolated private static func valueTypes(
+        of row: [PluginCellValue], after count: Int, columns: [String]
+    ) -> [String: String] {
+        guard row.count == count + columns.count else { return [:] }
+        // As `dictionary(columns:row:)` keeps the last of two columns whose names Swift reads as one.
+        return Dictionary(zip(columns, row.suffix(columns.count)).compactMap { column, type in
+            type.asText.map { (column, $0) }
+        }, uniquingKeysWith: { $1 })
     }
 
     // A row arrives as positional values and the sink writes by column name, so the two are

@@ -10,8 +10,8 @@ use tablepro_core::credentials::{
     CredentialInteraction, CredentialPrompter, SecretError, SecretItems, SecretKind, SecretLookup, SecretVault,
 };
 use tablepro_core::{
-    ConnectEnvironment, Credentials, DatabaseDriver, DriverError, DriverRegistry, FileEndpoint, LivenessPolicy,
-    SafeModeLevel, UnsupportedFeature, WorkspaceSettings,
+    ConnectEnvironment, ConnectionWarning, Credentials, DatabaseDriver, DriverError, DriverRegistry, FileEndpoint,
+    FileKey, LivenessPolicy, SafeModeLevel, UnsupportedFeature, WorkspaceSettings,
 };
 use tablepro_mcp::TokenVault;
 use tablepro_session::runtime::Tasks;
@@ -22,7 +22,8 @@ use tablepro_session::{
 };
 use tablepro_ssh::{InProcessSsh, SshAuth};
 use tablepro_storage::{
-    ConnectionStore, CredentialDemand, KeyringCredentials, SavedConnection, StorageError, StoragePaths, StoreIdentity,
+    ConnectionStore, CredentialDemand, DraftStore, KeyringCredentials, SavedConnection, StorageError, StoragePaths,
+    StoreIdentity,
 };
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
@@ -31,20 +32,22 @@ use uuid::Uuid;
 use crate::ai::AiAssistant;
 use crate::cancel_token::{CancelToken, token};
 use crate::drivers::{self, DriverInfo};
+use crate::editor_drafts::EditorDraftStore;
 use crate::error::CoreError;
 use crate::history::QueryHistoryStore;
 use crate::host::{HostConfig, HostRefreshTokens, HostSecretStore, HostSecrets, SecretDeleter};
 use crate::library::{
-    ConnectionLibrary, ConnectionRecord, ConnectionSecrets, LibraryWrites, apply, blank, keep_proved_secrets,
+    ConnectionLibrary, ConnectionRecord, ConnectionSecrets, LibraryWrites, Redacted, apply, blank, keep_proved_secrets,
     library_icon, parse_id, refuse_moved_file, tls_config,
 };
 use crate::library_contents::{LibraryConnectionRecord, stored_connection};
+use crate::login_answers::{HeldSecrets, LoginPrompter};
 use crate::mcp::open_sessions::OpenSessions;
 use crate::mcp::{HistoryAccess, StoredTokens};
 use crate::prompter::{HostPrompter, HostPrompterBridge};
 use crate::runtime::{self, on_runtime};
 use crate::saved_query_database::{SavedQueryDatabaseStore, StoreFilesInfo};
-use crate::session::DatabaseSession;
+use crate::session::{ConnectionWarningTag, DatabaseSession};
 use crate::sync::HostSyncedSecrets;
 
 // An app makes one and keeps it.
@@ -64,6 +67,7 @@ pub struct Core {
     // Opened on first use, so a core that never shows history never migrates or prunes it.
     history: Arc<OnceCell<Arc<QueryHistoryStore>>>,
     saved_queries: Arc<OnceCell<Arc<SavedQueryDatabaseStore>>>,
+    drafts: Option<Arc<EditorDraftStore>>,
     pub(crate) tasks: Tasks,
     pub(crate) ssh: Arc<InProcessSsh>,
     client_version: String,
@@ -77,7 +81,7 @@ pub struct Core {
     synced_secrets: Option<Arc<dyn HostSyncedSecrets>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FileOpenRequest {
     // Absolute.
     pub path: String,
@@ -86,6 +90,22 @@ pub struct FileOpenRequest {
     pub read_only: bool,
     // `path` must not exist yet.
     pub create: bool,
+    // A passphrase, or a raw key as x'…'. None at first: an encrypted file fails with `driver.file_key_required`, or
+    // with `driver.file_key_refused` when the key is wrong, and the app asks for it and opens the file again.
+    #[uniffi(default = None)]
+    pub key: Option<SecretString>,
+}
+
+impl std::fmt::Debug for FileOpenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileOpenRequest")
+            .field("path", &self.path)
+            .field("driver_id", &self.driver_id)
+            .field("read_only", &self.read_only)
+            .field("create", &self.create)
+            .field("key", &self.key.as_ref().map(|_| Redacted))
+            .finish()
+    }
 }
 
 #[uniffi::export]
@@ -181,6 +201,11 @@ impl Core {
         .await
     }
 
+    // Every caller shares one store.
+    pub fn editor_drafts(&self) -> Result<Arc<EditorDraftStore>, CoreError> {
+        self.drafts.clone().ok_or_else(no_storage)
+    }
+
     // Where the stores are, whether or not they are open yet.
     pub fn store_files(&self) -> Result<StoreFilesInfo, CoreError> {
         let paths = self.paths.as_ref().ok_or_else(no_storage)?;
@@ -209,6 +234,10 @@ impl Core {
                 false => FileEndpoint::open_existing(path.clone()),
             }
             .map_err(DriverError::from)?;
+            let endpoint = match request.key {
+                Some(key) => endpoint.with_key(FileKey::given(key)),
+                None => endpoint,
+            };
             let driver = match request.driver_id {
                 Some(id) => registry.get(&id).ok_or(ConnectError::UnknownDriver(id))?,
                 None => file_engine(&registry, &tasks, path.clone()).await?,
@@ -286,7 +315,11 @@ impl Core {
                 read: saved.clone(),
             });
             let credentials = Arc::new(Prefilled::new(&saved, dialed, secrets));
-            let pending = log_in(
+            let asking = prompter.map(|app| LoginPrompter::new(app, saved.clone(), credentials.typed.clone()));
+            let prompter = asking
+                .clone()
+                .map(|asking| Arc::new(asking) as Arc<dyn CredentialPrompter>);
+            let logged_in = log_in(
                 &saved,
                 database.as_deref(),
                 &registry,
@@ -295,8 +328,22 @@ impl Core {
                 prompter.as_ref(),
                 cancel,
             )
-            .await?;
-            keep_proved_secrets(&store, &vault, &writes, &tasks, &saved, keep.into_typed()).await;
+            .await;
+            let answers = asking.map(|asking| asking.end()).unwrap_or_default();
+            let mut keep = keep.into_typed();
+            keep.retain(|(kind, _)| answers.iter().all(|answer| answer.kind != *kind));
+            // A login the database refused went through the SSH server first.
+            if logged_in
+                .as_ref()
+                .map_or_else(|error| error.code() == "driver.auth", |_| true)
+            {
+                let accepted = answers.into_iter().filter(|answer| answer.remember);
+                let accepted = accepted.map(|answer| (answer.kind, answer.secret)).collect();
+                keep_proved_secrets(&store, &vault, &writes, &tasks, &saved, accepted, true).await;
+            }
+            let pending = logged_in?;
+            let opened_file = opened_with_key(&registry, &saved, &pending);
+            keep_proved_secrets(&store, &vault, &writes, &tasks, &saved, keep, opened_file).await;
             let session = Session::start(
                 pending,
                 SessionDeps {
@@ -307,7 +354,7 @@ impl Core {
                     prompter,
                 },
             );
-            open_sessions.add(id, database.filter(|name| !name.is_empty()), &session);
+            open_sessions.add(saved, database.filter(|name| !name.is_empty()), &session);
             let stamped = tasks
                 .spawn_blocking_task(move || store.touch_last_opened_blocking(id))
                 .await;
@@ -399,13 +446,14 @@ impl Core {
         .await
     }
 
+    // What to tell the user about how the connection opened, as `DatabaseSession::warnings` says it.
     pub async fn test_connection(
         &self,
         record: ConnectionRecord,
         secrets: ConnectionSecrets,
         prompter: Option<Box<dyn HostPrompter>>,
         cancel: Option<Arc<CancelToken>>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<ConnectionWarningTag>, CoreError> {
         let id = match record.id.trim() {
             "" => None,
             id => Some(parse_id(id)?),
@@ -450,9 +498,10 @@ impl Core {
             let pending = connector
                 .establish(refreshed.request, interaction(prompter.as_ref()), cancel)
                 .await?;
+            let warnings = pending.established().connection.warnings();
             let report = pending.discard().await;
             tracing::debug!(?report, "closed the test connection");
-            Ok(())
+            Ok(warnings.into_iter().map(ConnectionWarningTag::from).collect())
         })
         .await
     }
@@ -462,20 +511,27 @@ impl Core {
     fn build(config: HostConfig, secrets: SystemSecrets, tasks: Tasks) -> Arc<Self> {
         let liveness = LivenessPolicy::DESKTOP;
         let deadlines = Arc::new(DefaultDeadlines::new(liveness));
-        let ssh = Arc::new(InProcessSsh::system());
+        let storage_dir = config.storage_dir.filter(|dir| !dir.trim().is_empty());
+        let ssh = Arc::new(if cfg!(target_os = "android") {
+            InProcessSsh::of_app(storage_dir.as_deref().map(Path::new))
+        } else {
+            InProcessSsh::system()
+        });
         let client_version = config.client_version.clone();
         let services = ConnectServices {
             environment: ConnectEnvironment::new(config.client_version),
             ssh: ssh.clone(),
             liveness,
         };
-        let storage_dir = config.storage_dir.filter(|dir| !dir.trim().is_empty());
         let mcp_tokens = match (&secrets.folder_token, &storage_dir) {
             (Some(folder_token), Some(dir)) => folder_token(dir),
             _ => Arc::new(StoredTokens(secrets.items.clone())) as Arc<dyn TokenVault>,
         };
         let paths = storage_dir.map(|dir| storage_paths(Path::new(&dir)));
         let store = paths.as_ref().map(ConnectionStore::new);
+        let drafts = paths
+            .as_ref()
+            .map(|paths| EditorDraftStore::new(DraftStore::new(paths.drafts_dir()), tasks.clone()));
         let ai_catalog = paths.as_ref().map_or_else(ModelCatalog::bundled, |paths| {
             ModelCatalog::new(paths.cache.join("ai-models"))
         });
@@ -492,6 +548,7 @@ impl Core {
             writes: LibraryWrites::default(),
             history: Arc::default(),
             saved_queries: Arc::default(),
+            drafts,
             tasks,
             ssh,
             client_version,
@@ -723,7 +780,7 @@ impl SecretVault for DialedVault {
 
 // Secrets the form or a prompt holds go into the request first; the rest come from the vault.
 struct Prefilled {
-    typed: Arc<Mutex<Vec<(SecretKind, SecretString)>>>,
+    typed: HeldSecrets,
     keyring: KeyringCredentials,
 }
 
@@ -778,8 +835,14 @@ impl CredentialSource for Prefilled {
 }
 
 fn request_secret(request: &ConnectRequest, kind: SecretKind) -> Option<&SecretString> {
-    let RequestTarget::Network { credentials, ssh, .. } = &request.target else {
-        return None;
+    let (credentials, ssh) = match &request.target {
+        RequestTarget::Network { credentials, ssh, .. } => (credentials, ssh),
+        RequestTarget::File(file) => {
+            return file
+                .key()
+                .and_then(FileKey::as_given)
+                .filter(|_| kind == SecretKind::DatabasePassword);
+        }
     };
     match (kind, credentials, ssh.as_ref().map(|ssh| &ssh.auth)) {
         (SecretKind::DatabasePassword, Credentials::Password { password, .. }, _) => Some(password),
@@ -790,8 +853,14 @@ fn request_secret(request: &ConnectRequest, kind: SecretKind) -> Option<&SecretS
 }
 
 fn fill(request: &mut ConnectRequest, typed: &[(SecretKind, SecretString)]) {
-    let RequestTarget::Network { credentials, ssh, .. } = &mut request.target else {
-        return;
+    let (credentials, ssh) = match &mut request.target {
+        RequestTarget::Network { credentials, ssh, .. } => (credentials, ssh),
+        RequestTarget::File(file) => {
+            if let Some((_, key)) = typed.iter().find(|(kind, _)| *kind == SecretKind::DatabasePassword) {
+                *file = file.clone().with_key(FileKey::given(key.clone()));
+            }
+            return;
+        }
     };
     for (kind, secret) in typed {
         let secret = secret.clone();
@@ -888,6 +957,18 @@ async fn log_in(
     Ok(pending)
 }
 
+// Whether the login read an encrypted file, so its key is known to be the file's.
+fn opened_with_key(registry: &DriverRegistry, saved: &SavedConnection, pending: &PendingSession) -> bool {
+    registry
+        .get(&saved.driver_id)
+        .is_some_and(|driver| driver.capabilities().opens_encrypted_files())
+        && !pending
+            .established()
+            .connection
+            .warnings()
+            .contains(&ConnectionWarning::EncryptionKeyNotUsed)
+}
+
 // Before any secret is read: the dial would reach the host the tunnel stands in front of, or this device's localhost.
 fn refuse_tunnel_command(saved: &SavedConnection) -> Result<(), CoreError> {
     match saved.device.tunnel_command {
@@ -940,7 +1021,9 @@ fn file_name(path: &Path) -> String {
     )
 }
 
+// Most of them save a connection to PostgreSQL or SQLite.
 #[cfg(test)]
+#[cfg(feature = "engines")]
 mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1387,18 +1470,18 @@ mod tests {
                 .map(|secret| secret.expose_secret().to_owned())
         };
 
-        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed()).await;
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed(), false).await;
         let deleted = held(vault.clone(), proved.id).await;
         let mut renamed = proved.clone();
         renamed.name = "renamed".to_owned();
         store.upsert_blocking(renamed.clone()).unwrap();
-        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed()).await;
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed(), false).await;
         let kept = held(vault.clone(), proved.id).await;
         vault.delete_connection(proved.id).await.unwrap();
         let mut moved = renamed.clone();
         moved.ssh.as_mut().unwrap().host = "prod-bastion".to_owned();
         store.upsert_blocking(moved).unwrap();
-        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed()).await;
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed(), false).await;
         let after_move = held(vault.clone(), proved.id).await;
         store.upsert_blocking(renamed).unwrap();
         vault
@@ -1410,13 +1493,64 @@ mod tests {
             )
             .await
             .unwrap();
-        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed()).await;
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &proved, typed(), false).await;
         let after_save = held(vault.clone(), proved.id).await;
 
         assert_eq!(deleted, None);
         assert_eq!(kept.as_deref(), Some("typed"));
         assert_eq!(after_move, None);
         assert_eq!(after_save.as_deref(), Some("saved since"));
+    }
+
+    // A key replaces a stored one, so a connect that ends after its file became a server must not reach that rule.
+    #[tokio::test]
+    async fn a_file_s_key_is_not_kept_for_the_server_its_connection_became() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(&storage_paths(dir.path()));
+        let vault: Arc<dyn SecretVault> = Arc::new(Vault::default());
+        let writes = LibraryWrites::default();
+        let tasks = runtime::tasks().unwrap();
+        let library = ConnectionLibrary::new(
+            store.clone(),
+            vault.clone(),
+            Arc::new(NoItems),
+            tasks.clone(),
+            writes.clone(),
+        );
+        let mut file = blank(Uuid::new_v4());
+        file.name = "notes".to_owned();
+        file.driver_id = "sqlite".to_owned();
+        file.database = "/data/notes.db".to_owned();
+        store.upsert_blocking(file.clone()).unwrap();
+        let mut server = ConnectionRecord::from(&file);
+        server.driver_id = "postgres".to_owned();
+        server.host = "db.internal".to_owned();
+        server.port = 5432;
+        server.database = "shop".to_owned();
+        let key = || vec![(SecretKind::DatabasePassword, SecretString::from("key"))];
+        let held = || async {
+            let found = vault.load(file.id, SecretKind::DatabasePassword).await.unwrap().found();
+            found.map(|secret| secret.expose_secret().to_owned())
+        };
+
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &file, key(), true).await;
+        let as_file = held().await;
+        library
+            .save(server.clone(), ConnectionSecrets::default())
+            .await
+            .unwrap();
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &file, key(), true).await;
+        let as_server = held().await;
+        let password = ConnectionSecrets {
+            database_password: Some(SecretString::from("password")),
+            ..ConnectionSecrets::default()
+        };
+        library.save(server, password).await.unwrap();
+        keep_proved_secrets(&store, &vault, &writes, &tasks, &file, key(), true).await;
+
+        assert_eq!(as_file.as_deref(), Some("key"));
+        assert_eq!(as_server, None);
+        assert_eq!(held().await.as_deref(), Some("password"));
     }
 
     struct Answer {

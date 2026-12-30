@@ -40,6 +40,9 @@ public protocol PluginExportDataSource: AnyObject, Sendable {
     /// statements this table needs that `fetchTableDDL` does not already declare.
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String]
 
+    // `PluginDatabaseDriver.fetchForeignKeyDDL` for the export side.
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]?
+
     /// Mirrors `PluginDatabaseDriver.fetchCommentDDL` for the export side: the `COMMENT` statements
     /// that reattach this relation's comment and its column comments, which `fetchTableDDL` does not
     /// declare.
@@ -49,6 +52,10 @@ public protocol PluginExportDataSource: AnyObject, Sendable {
     /// included. One method rather than one per kind, because the caller already knows the kind and
     /// every driver answers the same question: what would recreate this.
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String
+
+    /// A sequence chosen on its own, as its listing reads it, for what its DDL text cannot say: whether it is an
+    /// identity, its owner and its position. Nil by default, which leaves the DDL text to say everything.
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo?
 
     /// `ddl` as a script written for this engine's own client, with each statement in it ended the way that client
     /// ends one.
@@ -138,11 +145,15 @@ public extension PluginExportDataSource {
 
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] { [] }
 
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? { nil }
+
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] { [] }
 
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String {
         try await fetchTableDDL(table: object.name, databaseName: object.databaseName)
     }
+
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? { nil }
 
     func scriptText(for ddl: String) -> String {
         ddl.hasSuffix(";") ? ddl : ddl + ";"

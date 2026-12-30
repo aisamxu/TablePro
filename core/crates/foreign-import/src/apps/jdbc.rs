@@ -47,9 +47,10 @@ pub(crate) const MONGO_USE_SRV: &str = "mongoUseSrv";
 
 // The macOS MongoDB driver's field for the database it signs in against.
 pub(crate) const MONGO_AUTH_SOURCE: &str = "mongoAuthSource";
+const ORACLE_CONNECTION_TYPE: &str = "oracleConnectionType";
 
-// What a MongoDB URL says that the record keeps as an engine field: a seed list, and the
-// database it signs in against.
+// What a URL says that the record keeps as an engine field: a MongoDB seed list and the database it signs in
+// against, and an Oracle name that is a SID.
 pub(crate) fn url_fields(url: &str) -> std::collections::BTreeMap<String, String> {
     let mut fields = std::collections::BTreeMap::new();
     if is_mongo_seed_list(url) {
@@ -67,7 +68,19 @@ pub(crate) fn url_fields(url: &str) -> std::collections::BTreeMap<String, String
             fields.insert(MONGO_AUTH_SOURCE.to_owned(), source);
         }
     }
+    if names_oracle_sid(url) {
+        fields.insert(ORACLE_CONNECTION_TYPE.to_owned(), "sid".to_owned());
+    }
     fields
+}
+
+// `@host:port:SID`, where a service name follows a slash.
+fn names_oracle_sid(url: &str) -> bool {
+    subprotocol(url).eq_ignore_ascii_case("oracle")
+        && url.split_once('@').is_some_and(|(_, descriptor)| {
+            let descriptor = without_protocol(strip_query(descriptor));
+            !descriptor.contains(['/', '(']) && descriptor.split(':').count() == 3
+        })
 }
 
 fn url_query(url: &str) -> &str {
@@ -99,7 +112,7 @@ pub(crate) fn url_tls(url: &str) -> UrlTls {
     }
     match parameters.iter().rev().find(|(key, _)| key == "sslmode") {
         Some((_, mode)) => named_mode(mode).map_or(UrlTls::Unread, UrlTls::Mode),
-        None if is_mongo_seed_list(url) || secure_scheme(url) => UrlTls::Mode("verify-full"),
+        None if is_mongo_seed_list(url) || secure_scheme(url) || is_oracle_tcps(url) => UrlTls::Mode("verify-full"),
         None => UrlTls::None,
     }
 }
@@ -270,10 +283,37 @@ fn parse_sql_server(body: &str) -> Option<Endpoint> {
     let (before_properties, properties) = split_once(remainder, ';');
     let properties = semicolon_properties(properties.unwrap_or_default());
     let (authority, database) = split_once(before_properties, '/');
-    // `host\instance:port` names its port after the instance, which the macOS port dropped with it.
-    let (host, port) = match authority.split_once('\\') {
-        Some((host, instance)) => (host, instance.rsplit_once(':').and_then(|(_, port)| port.parse().ok())),
-        None => parse_host_port(authority),
+    // `host\instance:port` names its port after the instance.
+    let (host, named, port) = match authority.split_once('\\') {
+        Some((host, rest)) => {
+            let (instance, port) = split_once(rest, ':');
+            (host, instance, port.and_then(|port| port.parse().ok()))
+        }
+        None => {
+            let (host, port) = parse_host_port(authority);
+            (host, "", port)
+        }
+    };
+    // Read over the authority's, as the connection URL reader does.
+    let port = properties
+        .get("portnumber")
+        .or_else(|| properties.get("port"))
+        .and_then(|port| port.trim().parse().ok())
+        .filter(|port| *port != 0)
+        .or(port);
+    let instance = Some(named)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            properties
+                .get("instancename")
+                .or_else(|| properties.get("instance"))
+                .map(String::as_str)
+        })
+        .filter(|name| port.is_none() && !name.is_empty() && !host.is_empty());
+    // A port reaches the instance directly, and only a name without one is looked up.
+    let host = &match instance {
+        Some(instance) => format!("{host}\\{instance}"),
+        None => host.to_owned(),
     };
     let mut database = database.unwrap_or_default().to_owned();
     if database.is_empty() {
@@ -287,10 +327,25 @@ fn parse_sql_server(body: &str) -> Option<Endpoint> {
     endpoint(host, port, &database).map(|endpoint| Endpoint { username, ..endpoint })
 }
 
-// jdbc:oracle:thin:@host:port:SID, @//host:port/SERVICE and @host:port/SERVICE
+fn is_oracle_tcps(url: &str) -> bool {
+    subprotocol(url).eq_ignore_ascii_case("oracle")
+        && url
+            .split_once('@')
+            .is_some_and(|(_, descriptor)| strip_prefix_ignoring_case(descriptor, "tcps://").is_some())
+}
+
+// Easy Connect Plus names the protocol before the host.
+fn without_protocol(descriptor: &str) -> &str {
+    ["tcps:", "tcp:"]
+        .into_iter()
+        .find_map(|protocol| strip_prefix_ignoring_case(descriptor, protocol).filter(|rest| rest.starts_with("//")))
+        .unwrap_or(descriptor)
+}
+
+// jdbc:oracle:thin:@host:port:SID, @//host:port/SERVICE, @tcps://host:port/SERVICE and @host:port/SERVICE
 fn parse_oracle(body: &str) -> Option<Endpoint> {
     let (_, descriptor) = body.split_once('@')?;
-    let descriptor = strip_query(descriptor);
+    let descriptor = without_protocol(strip_query(descriptor));
 
     if let Some(rest) = descriptor.strip_prefix("//") {
         let (head, tail) = split_once(rest, '/');
@@ -471,10 +526,28 @@ mod tests {
     }
 
     #[test]
-    fn sql_server_drops_the_named_instance() {
-        let endpoint = parsed("jdbc:sqlserver://host\\SQLEXPRESS;databaseName=db", "sqlserver");
-        assert_eq!(endpoint.host, "host");
-        assert_eq!(endpoint.database, "db");
+    fn sql_server_keeps_a_named_instance_only_without_a_port() {
+        for url in [
+            "jdbc:sqlserver://host\\SQLEXPRESS;databaseName=db",
+            "jdbc:sqlserver://host;instanceName=SQLEXPRESS;databaseName=db",
+            "jdbc:jtds:sqlserver://host/db;instance=SQLEXPRESS",
+        ] {
+            let endpoint = parsed(url, "sqlserver");
+            assert_eq!(
+                (endpoint.host.as_str(), endpoint.port),
+                ("host\\SQLEXPRESS", None),
+                "{url}"
+            );
+            assert_eq!(endpoint.database, "db");
+        }
+        for url in [
+            "jdbc:sqlserver://host\\SQLEXPRESS:1433;databaseName=db",
+            "jdbc:sqlserver://host:1433;instanceName=SQLEXPRESS",
+            "jdbc:sqlserver://host;instanceName=SQLEXPRESS;portNumber=1433",
+        ] {
+            let endpoint = parsed(url, "sqlserver");
+            assert_eq!((endpoint.host.as_str(), endpoint.port), ("host", Some(1433)), "{url}");
+        }
     }
 
     #[test]
@@ -494,11 +567,48 @@ mod tests {
     }
 
     #[test]
+    fn only_the_oracle_sid_form_names_a_sid() {
+        let kind = |url: &str| url_fields(url).remove(ORACLE_CONNECTION_TYPE);
+
+        assert_eq!(kind("jdbc:oracle:thin:@orahost:1521:ORCL").as_deref(), Some("sid"));
+        for service in [
+            "jdbc:oracle:thin:@//orahost:1521/PRODSVC",
+            "jdbc:oracle:thin:@orahost:1521/PRODSVC",
+            "jdbc:oracle:thin:@orahost:1521",
+            "jdbc:postgresql://a@b:1:c",
+        ] {
+            assert_eq!(kind(service), None, "{service}");
+        }
+    }
+
+    #[test]
     fn oracle_reads_the_service_name_form_with_slashes() {
         let endpoint = parsed("jdbc:oracle:thin:@//orahost:1521/PRODSVC", "oracle");
         assert_eq!(endpoint.host, "orahost");
         assert_eq!(endpoint.port, Some(1521));
         assert_eq!(endpoint.database, "PRODSVC");
+    }
+
+    #[test]
+    fn oracle_reads_a_protocol_before_the_host_and_tcps_as_tls() {
+        for (url, tls) in [
+            (
+                "jdbc:oracle:thin:@tcps://orahost:2484/PRODSVC",
+                UrlTls::Mode("verify-full"),
+            ),
+            ("jdbc:oracle:thin:@tcp://orahost:2484/PRODSVC", UrlTls::None),
+        ] {
+            let endpoint = parsed(url, "oracle");
+
+            assert_eq!(
+                (endpoint.host.as_str(), endpoint.port),
+                ("orahost", Some(2484)),
+                "{url}"
+            );
+            assert_eq!(endpoint.database, "PRODSVC", "{url}");
+            assert_eq!(url_tls(url), tls, "{url}");
+        }
+        assert_eq!(url_tls("jdbc:oracle:thin:@tcps:1521:ORCL"), UrlTls::None);
     }
 
     #[test]
@@ -661,14 +771,26 @@ mod tests {
     }
 
     #[test]
-    fn a_sql_server_instance_keeps_the_port_named_after_it() {
+    fn a_sql_server_instance_is_kept_until_a_port_names_the_listener() {
         let endpoint = parse("jdbc:sqlserver://db\\SALES:1444;databaseName=app", "sqlserver").expect("an endpoint");
         assert_eq!(
             (endpoint.host.as_str(), endpoint.port, endpoint.database.as_str()),
             ("db", Some(1444), "app")
         );
         let bare = parse("jdbc:sqlserver://db\\SALES;databaseName=app", "sqlserver").expect("an endpoint");
-        assert_eq!((bare.host.as_str(), bare.port), ("db", None));
+        assert_eq!((bare.host.as_str(), bare.port), ("db\\SALES", None));
+    }
+
+    #[test]
+    fn a_sql_server_port_property_reaches_the_instance_directly() {
+        for (url, port) in [
+            ("jdbc:sqlserver://db;instanceName=SALES;portNumber=1444", 1444),
+            ("jdbc:sqlserver://db\\SALES;portNumber=1433", 1433),
+            ("jdbc:sqlserver://db;port=1444", 1444),
+        ] {
+            let endpoint = parse(url, "sqlserver").expect("an endpoint");
+            assert_eq!((endpoint.host.as_str(), endpoint.port), ("db", Some(port)), "{url}");
+        }
     }
 
     #[test]

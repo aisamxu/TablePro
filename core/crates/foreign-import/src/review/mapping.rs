@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use secrecy::SecretString;
+use tablepro_core::connection_url::LibsqlServer;
 use tablepro_core::credentials::SecretKind;
 use tablepro_core::unicode_blank::is_default_ignorable;
 use tablepro_core::{
     AiPolicy, AuthMode, ClientIdentity, DatabaseDriver, DriverCapabilities, ExternalAccess, NetworkOption,
-    NetworkOptions, SafeModeLevel, TlsCapabilities, TlsConfig, TlsMode,
+    NetworkOptions, OracleLogin, SafeModeLevel, TlsCapabilities, TlsConfig, TlsMode,
 };
 use tablepro_storage::{ConnectionColor, SavedConnection, SavedSshAuth, SavedSshConfig, SshJumpHost};
 use uuid::Uuid;
@@ -22,6 +23,9 @@ const PROMPT_FOR_PASSWORD: &str = "promptForPassword";
 // keeps in NetworkOptions.
 const MONGO_USE_SRV: &str = "mongoUseSrv";
 const MONGO_AUTH_SOURCE: &str = "mongoAuthSource";
+const ORACLE_CONNECTION_TYPE: &str = "oracleConnectionType";
+const LIBSQL: &str = "libsql";
+const DATABASE_URL: &str = "databaseUrl";
 
 const DRIVER_IDS: &[(&str, &str)] = &[
     ("MySQL", "mysql"),
@@ -29,12 +33,15 @@ const DRIVER_IDS: &[(&str, &str)] = &[
     ("PostgreSQL", "postgres"),
     ("SQLite", "sqlite"),
     ("DuckDB", "duckdb"),
+    ("libSQL", "libsql"),
+    ("Turso", "libsql"),
     ("SQL Server", "mssql"),
     ("ClickHouse", "clickhouse"),
     ("Cassandra", "cassandra"),
     ("ScyllaDB", "cassandra"),
     ("Redis", "redis"),
     ("MongoDB", "mongodb"),
+    ("Oracle", "oracle"),
 ];
 
 #[derive(Debug, Clone)]
@@ -49,12 +56,35 @@ pub(super) struct Mapped {
     pub(super) secrets: Vec<ImportedSecret>,
 }
 
-pub(super) fn driver_id(engine: &str) -> Option<&'static str> {
+pub(super) fn driver_id(settings: &ForeignConnection) -> Option<&'static str> {
+    let engine = settings.engine.as_str();
     DRIVER_IDS
         .iter()
         .find(|(name, _)| *name == engine)
         .or_else(|| DRIVER_IDS.iter().find(|(name, _)| name.eq_ignore_ascii_case(engine)))
         .map(|(_, id)| *id)
+        .filter(|id| *id != LIBSQL || libsql_server(settings).is_some())
+}
+
+// Both apps keep the server as one URL: Beekeeper Studio in its own setting, TablePlus where the host goes. None for a
+// local file and for a URL that says more than the server.
+fn libsql_server(settings: &ForeignConnection) -> Option<LibsqlServer> {
+    let fields = &settings.additional_fields;
+    if engine::local_file_path_field(&settings.engine)
+        .is_some_and(|field| matches!(field, LocalFilePathField::AdditionalField(key) if fields.contains_key(key)))
+    {
+        return None;
+    }
+    let host = settings.host.trim();
+    match fields.get(DATABASE_URL) {
+        Some(url) => LibsqlServer::parse(url),
+        None if host.contains("://") => LibsqlServer::parse(host),
+        // Nothing says the server takes no TLS, and the token would go out in the clear.
+        None => LibsqlServer::parse(&format!("https://{host}")).map(|server| LibsqlServer {
+            port: if settings.port == 0 { server.port } else { settings.port },
+            ..server
+        }),
+    }
 }
 
 pub(super) fn map(
@@ -72,12 +102,13 @@ pub(super) fn map(
     {
         notes.push(RowNote::TlsFromDriverDefault { mode: ssl.mode });
     }
+    let tls_unread = settings.additional_fields.contains_key(crate::TLS_SETTINGS_UNREAD);
     let file_based = caps.is_file_based();
     let (host, port, database, username, tls, auth_mode, ssh) = if file_based {
         if settings.ssh.is_some() {
             notes.push(RowNote::SshNotKept);
         }
-        let tls = map_tls(settings.ssl.as_ref(), None, dirs, &mut notes);
+        let tls = map_tls(settings.ssl.as_ref(), None, tls_unread, dirs, &mut notes);
         let path = dirs.expand_home(file_path(settings)).display().to_string();
         (String::new(), 0, path, String::new(), tls, AuthMode::Password, None)
     } else {
@@ -85,13 +116,25 @@ pub(super) fn map(
             0 => caps.default_port().unwrap_or(0),
             port => port,
         };
-        let tls = map_tls(settings.ssl.as_ref(), caps.tls.as_ref(), dirs, &mut notes);
+        let tls = map_tls(settings.ssl.as_ref(), caps.tls.as_ref(), tls_unread, dirs, &mut notes);
         let ssh = settings
             .ssh
             .as_ref()
             .map(|ssh| map_ssh(ssh, credentials, dirs, &mut notes));
+        notes.extend(ssh_config_file_note(settings));
+        let (host, port, tls) = match libsql_server(settings).filter(|_| driver.id() == LIBSQL) {
+            Some(server) => {
+                let mode = if server.tls {
+                    TlsMode::VerifyFull
+                } else {
+                    TlsMode::Disable
+                };
+                (server.host, server.port, TlsConfig { mode, ..tls })
+            }
+            None => (settings.host.trim().to_owned(), port, tls),
+        };
         (
-            settings.host.trim().to_owned(),
+            host,
             port,
             settings.database.clone(),
             settings.username.clone(),
@@ -100,33 +143,15 @@ pub(super) fn map(
             ssh,
         )
     };
-    let seed_list = settings
-        .additional_fields
-        .get(MONGO_USE_SRV)
-        .is_some_and(|value| value == "true")
-        && caps.network_options.contains(&NetworkOption::DnsSeedList);
-    let auth_database = settings
-        .additional_fields
-        .get(MONGO_AUTH_SOURCE)
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty() && caps.network_options.contains(&NetworkOption::AuthDatabase));
-    if settings.additional_fields.contains_key(crate::TLS_SETTINGS_UNREAD) {
-        notes.push(RowNote::TlsSettingsNotRead);
+    if tls_unread {
+        notes.push(RowNote::TlsSettingsNotRead { mode: tls.mode });
     }
-    let kept: Vec<&str> = [
-        (seed_list, MONGO_USE_SRV),
-        (auth_database.is_some(), MONGO_AUTH_SOURCE),
-        (true, crate::TLS_SETTINGS_UNREAD),
-        (true, crate::record::TLS_FROM_DRIVER_DEFAULT),
-    ]
-    .into_iter()
-    .filter_map(|(kept, key)| kept.then_some(key))
-    .collect();
+    let EngineFields { options, oracle, kept } = engine_fields(settings, caps);
     let dropped = dropped_fields(settings, &kept);
     if !dropped.is_empty() {
         notes.push(RowNote::FieldsNotKept { fields: dropped });
     }
-    let connection = SavedConnection {
+    let mut connection = SavedConnection {
         id: Uuid::nil(),
         name: connection_name(&settings.name, &host, &database, &settings.engine),
         driver_id: driver.id().to_owned(),
@@ -148,20 +173,56 @@ pub(super) fn map(
         order: 0,
         tags: Vec::new(),
         icon: None,
-        options: NetworkOptions {
-            dns_seed_list: seed_list,
-            auth_database,
-            ..NetworkOptions::default()
-        },
+        options,
         details: Default::default(),
         device: Default::default(),
         unknown: Default::default(),
     };
+    if let Some(oracle) = oracle {
+        connection.set_oracle_login(oracle);
+    }
     let secrets = secrets(&connection, caps, settings, credentials);
     Mapped {
         connection,
         notes,
         secrets,
+    }
+}
+
+struct EngineFields {
+    options: NetworkOptions,
+    oracle: Option<OracleLogin>,
+    // The fields the connection keeps, so no note says they were dropped.
+    kept: Vec<&'static str>,
+}
+
+fn engine_fields(settings: &ForeignConnection, caps: &DriverCapabilities) -> EngineFields {
+    let field = |key: &str| settings.additional_fields.get(key).map(String::as_str);
+    let seed_list = field(MONGO_USE_SRV) == Some("true") && caps.offers(NetworkOption::DnsSeedList);
+    let auth_database = field(MONGO_AUTH_SOURCE)
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && caps.offers(NetworkOption::AuthDatabase));
+    let oracle = caps.offers(NetworkOption::OracleLogin).then(|| OracleLogin {
+        names_sid: field(ORACLE_CONNECTION_TYPE) == Some("sid"),
+        ..OracleLogin::default()
+    });
+    let kept = [
+        (oracle.is_some(), ORACLE_CONNECTION_TYPE),
+        (seed_list, MONGO_USE_SRV),
+        (auth_database.is_some(), MONGO_AUTH_SOURCE),
+        (libsql_server(settings).is_some(), DATABASE_URL),
+    ]
+    .into_iter()
+    .filter_map(|(kept, key)| kept.then_some(key))
+    .collect();
+    EngineFields {
+        options: NetworkOptions {
+            dns_seed_list: seed_list,
+            auth_database,
+            ..NetworkOptions::default()
+        },
+        oracle,
+        kept,
     }
 }
 
@@ -177,6 +238,18 @@ fn file_path(settings: &ForeignConnection) -> &str {
         .unwrap_or(&settings.database)
 }
 
+// Each has a note of its own.
+const NOTED_FIELDS: [&str; 3] = [
+    crate::TLS_SETTINGS_UNREAD,
+    crate::record::TLS_FROM_DRIVER_DEFAULT,
+    crate::record::SSH_CONFIG_FILE,
+];
+
+fn ssh_config_file_note(settings: &ForeignConnection) -> Option<RowNote> {
+    let path = settings.additional_fields.get(crate::record::SSH_CONFIG_FILE)?.clone();
+    Some(RowNote::SshConfigFileNotKept { path })
+}
+
 fn dropped_fields(settings: &ForeignConnection, kept: &[&str]) -> Vec<String> {
     let path_field = match engine::local_file_path_field(&settings.engine) {
         Some(LocalFilePathField::AdditionalField(key)) => Some(key),
@@ -186,7 +259,7 @@ fn dropped_fields(settings: &ForeignConnection, kept: &[&str]) -> Vec<String> {
         .additional_fields
         .keys()
         .filter(|key| key.as_str() != PROMPT_FOR_PASSWORD && Some(key.as_str()) != path_field)
-        .filter(|key| !kept.contains(&key.as_str()))
+        .filter(|key| !kept.contains(&key.as_str()) && !NOTED_FIELDS.contains(&key.as_str()))
         .cloned()
         .collect()
 }
@@ -271,18 +344,24 @@ fn absolute_path(raw: Option<&str>, dirs: &ForeignAppDirs) -> Result<Option<Path
 fn map_tls(
     ssl: Option<&ForeignSsl>,
     caps: Option<&TlsCapabilities>,
+    tls_unread: bool,
     dirs: &ForeignAppDirs,
     notes: &mut Vec<RowNote>,
 ) -> TlsConfig {
     let from = ssl.map_or(ForeignSslMode::Disabled, |ssl| ssl.mode);
-    let wanted = natural_mode(from);
+    // Settings that could not be read may have checked the certificate.
+    let wanted = if tls_unread {
+        TlsMode::VerifyFull
+    } else {
+        natural_mode(from)
+    };
     let Some((caps, mode)) = caps.and_then(|caps| nearest_mode(wanted, caps.modes).map(|mode| (caps, mode))) else {
-        if from != ForeignSslMode::Disabled {
+        if !tls_unread && from != ForeignSslMode::Disabled {
             notes.push(RowNote::TlsNotKept { from });
         }
         return TlsConfig::disabled();
     };
-    if mode != wanted || from == ForeignSslMode::VerifyCa {
+    if !tls_unread && (mode != wanted || from == ForeignSslMode::VerifyCa) {
         notes.push(RowNote::TlsModeChanged { from, to: mode });
     }
     let mut config = TlsConfig {

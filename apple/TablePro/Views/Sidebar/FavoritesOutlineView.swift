@@ -28,11 +28,13 @@ internal struct FavoritesOutlineTeamQuery {
     internal let id: String
     internal let name: String
     internal let detail: String?
+    internal let canWrite: Bool
 
     internal init(_ query: TeamLibraryQuery) {
         id = query.id
         name = query.name
         detail = query.detail
+        canWrite = query.canWrite
     }
 }
 
@@ -71,6 +73,7 @@ internal struct FavoritesOutlineView<Row: View>: NSViewRepresentable {
         outlineView.dataSource = context.coordinator
         outlineView.delegate = context.coordinator
         outlineView.target = context.coordinator
+        outlineView.setAccessibilityLabel(String(localized: "Saved Queries"))
         outlineView.doubleAction = #selector(FavoritesOutlineCoordinator<Row>.handleDoubleClick)
         outlineView.favoritesCoordinator = context.coordinator
 
@@ -141,4 +144,6 @@ internal protocol FavoritesOutlineKeyHandling: AnyObject {
     func performPrimaryAction()
     func performDelete()
     func performMenuCommand(_ command: FavoritesMenuCommand)
+    // The selected row's commands, for the sidebar's Actions button.
+    func fillActionsMenu(_ menu: NSMenu)
 }

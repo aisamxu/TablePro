@@ -3,6 +3,7 @@
 //! turn them into DDL.
 
 mod build_ddl_error;
+mod catalog_batch;
 mod catalog_capabilities;
 mod catalog_plans;
 mod change_review;
@@ -15,6 +16,7 @@ mod column_capabilities;
 mod column_definition;
 mod column_key_roles;
 mod column_rename;
+mod column_reorder;
 mod column_storage;
 mod column_visibility;
 mod database_choices;
@@ -22,7 +24,7 @@ mod database_draft;
 mod ddl_capabilities;
 mod ddl_dialect;
 mod ddl_operation;
-mod ddl_plan;
+pub(crate) mod ddl_plan;
 mod ddl_precondition;
 pub mod ddl_sql;
 mod default_text;
@@ -34,10 +36,12 @@ mod draft_table_options;
 mod draft_type;
 mod drop_table_options;
 mod droppable_object;
+mod foreign_key_details;
 mod generated_column;
 mod identity_seed;
 mod identity_style;
 mod inbound_foreign_key;
+mod index_statement;
 mod maintenance;
 mod order_renames;
 mod outbound_foreign_key;
@@ -55,6 +59,7 @@ mod table_definition;
 mod table_draft;
 mod table_options;
 mod table_options_change;
+mod table_partitioning;
 mod table_rebuild;
 mod table_source;
 mod truncate_table_options;
@@ -66,6 +71,10 @@ mod catalog_tests;
 mod tests;
 
 pub use build_ddl_error::BuildDdlError;
+pub use catalog_batch::{
+    CatalogBatchError, CatalogBatchKind, CatalogBatchOp, CatalogBatchPlan, combine_write_batch, landed_operations,
+    one_write_holds, order_catalog_batch, plan_catalog_batch, plan_catalog_ops,
+};
 pub use catalog_capabilities::{CatalogCapabilities, DatabaseFields, DatabaseNoun, NameLimit};
 pub use catalog_plans::{
     bare_word, catalog_capabilities, catalog_name, check_database_draft, named, plan_create_database,
@@ -82,6 +91,7 @@ pub use column_capabilities::{ColumnCapabilities, primary_key_permission};
 pub use column_definition::ColumnDefinition;
 pub use column_key_roles::ColumnKeyRoles;
 pub use column_rename::ColumnRename;
+pub use column_reorder::{ColumnReorder, columns_to_append};
 pub use column_storage::{ColumnCompression, ColumnStorage};
 pub use column_visibility::ColumnVisibility;
 pub use database_choices::{DatabaseChoices, DatabaseDefaults};
@@ -100,10 +110,12 @@ pub use draft_table_options::DraftTableOptions;
 pub use draft_type::{DraftType, ResolvedType};
 pub use drop_table_options::DropTableOptions;
 pub use droppable_object::DroppableObject;
+pub use foreign_key_details::{ForeignKeyDeferral, ForeignKeyDetails, ForeignKeyEnforcement};
 pub use generated_column::{GeneratedColumn, GeneratedStorage};
 pub use identity_seed::IdentitySeed;
 pub use identity_style::IdentityStyle;
 pub use inbound_foreign_key::InboundForeignKey;
+pub use index_statement::IndexStatement;
 pub use maintenance::{
     MaintenanceInfo, MaintenanceKind, MaintenanceOption, MaintenanceOptions, MaintenanceScope, MaintenanceTarget,
     checked_options, plan_maintenance, target_table, toggle,
@@ -126,6 +138,7 @@ pub use table_definition::TableDefinition;
 pub use table_draft::TableDraft;
 pub use table_options::TableOptions;
 pub use table_options_change::{CharacterSetChoice, TableOptionsChange};
+pub use table_partitioning::TablePartitioning;
 pub use table_rebuild::{RecreatedObject, TableRebuild};
 pub use table_source::TableSource;
 pub use truncate_table_options::TruncateTableOptions;

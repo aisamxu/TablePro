@@ -1,8 +1,10 @@
 //! Parsers that turn an engine's EXPLAIN output into a [`QueryPlan`]. One per
 //! [`ExplainPlanFormat`]; the driver's variant names the format.
 
+mod cockroach;
 mod json;
 mod mysql;
+mod oracle;
 mod postgres;
 mod showplan;
 mod sqlite;
@@ -44,6 +46,10 @@ fn parse_here(format: &str, raw_text: &str) -> Option<QueryPlan> {
         sqlite::parse(raw_text)
     } else if format == ExplainPlanFormat::SQL_SERVER_SHOWPLAN_XML.as_str() {
         showplan::parse(raw_text)
+    } else if format == ExplainPlanFormat::ORACLE_PLAN_ROWS.as_str() {
+        oracle::parse(raw_text)
+    } else if format == ExplainPlanFormat::COCKROACH_TEXT.as_str() {
+        cockroach::parse(raw_text)
     } else {
         None
     }
@@ -84,5 +90,6 @@ mod tests {
     #[test]
     fn the_format_picks_the_parser() {
         assert!(parse(ExplainPlanFormat::SQLITE_QUERY_PLAN.as_str(), "2\t0\t0\tSCAN TABLE t").is_some());
+        assert!(parse(ExplainPlanFormat::COCKROACH_TEXT.as_str(), "• values").is_some());
     }
 }

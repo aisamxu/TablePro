@@ -6,14 +6,15 @@ use tablepro_core::{AuthMode, ExternalAccess, NetworkOptions};
 use tablepro_records::cloudkit::library::{icon_for_symbol, symbol_for_icon};
 use tablepro_storage::{
     ConnectionDetails, ConnectionGroup, ConnectionGroupName, ConnectionList, ConnectionProject, ConnectionTag,
-    ConnectionTagName, CredentialPassword, CredentialProfile, DeviceOnly, LibraryWrite, SavedConnection, SshProfile,
+    ConnectionTagName, CredentialPassword, CredentialProfile, DeviceOnly, LibraryWrite, NamedServer, SavedConnection,
+    SshProfile, StorageError,
 };
 use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::library::{
-    ConnectionLibrary, ConnectionRecord, GroupRecord, LibraryIconRecord, ProjectRecord, TagRecord, library_icon,
-    optional_id, parse_id, parse_ids, project_name, stored_ssh, stored_tls, tag_color,
+    ConnectionLibrary, ConnectionRecord, GroupRecord, LibraryIconRecord, OracleLoginRecord, ProjectRecord, TagRecord,
+    library_icon, optional_id, parse_id, parse_ids, project_name, stored_ssh, stored_tls, tag_color,
 };
 use crate::library_details::{
     ConnectionDetailsRecord, CredentialProfileRecord, DeviceSettingsRecord, SshProfileRecord,
@@ -211,32 +212,89 @@ pub fn library_icon_symbol(icon: LibraryIconRecord) -> Result<Option<String>, Co
     Ok(symbol_for_icon(&library_icon(&icon)?))
 }
 
+// The connection as a form shows it: for Oracle, the name and the login its details hold.
+#[uniffi::export]
+pub fn library_connection_form(record: LibraryConnectionRecord) -> ConnectionRecord {
+    let shown = record.connection.clone();
+    let stored = parse_id(&shown.id).and_then(|id| stored_connection(id, record, None));
+    match stored.as_ref().map(ConnectionRecord::from) {
+        Ok(ConnectionRecord { database, oracle, .. }) if oracle.is_some() => ConnectionRecord {
+            database,
+            oracle,
+            ..shown
+        },
+        _ => shown,
+    }
+}
+
 impl From<&SavedConnection> for LibraryConnectionRecord {
     fn from(saved: &SavedConnection) -> Self {
         Self {
-            connection: ConnectionRecord::from(saved),
+            // As stored: the details hold the name and the login an Oracle connection opens with.
+            connection: ConnectionRecord {
+                database: saved.database.clone(),
+                oracle: None,
+                ..ConnectionRecord::from(saved)
+            },
             details: ConnectionDetailsRecord::from(&saved.details),
             device: DeviceSettingsRecord::from(&saved.device),
         }
     }
 }
 
+// Over the stored entry, as a form's save is: the file and the access change only through the store's setters, so
+// moving to another file takes the access back, the Mac's file follows, and neither changes for a connection the Mac
+// opens elsewhere (core ADR 0146).
 pub(crate) fn stored_connection(
     id: Uuid,
     record: LibraryConnectionRecord,
     before: Option<&SavedConnection>,
 ) -> Result<SavedConnection, CoreError> {
+    let oracle = record.connection.oracle;
     let (mut saved, file) = connection_from(id, record, before)?;
-    // From the stored file, so moving to another takes its access back, and the Mac's file in the details follows.
-    saved.set_database_file(file);
+    let Some(before) = before else {
+        saved.set_database_file(file);
+        saved.settle_libsql_server();
+        take_oracle_login(&mut saved, oracle);
+        return Ok(saved);
+    };
+    let details = std::mem::replace(&mut saved.details, before.details.clone());
+    if saved.driver_id == before.driver_id {
+        // Against the stored entry and the file the host was given, so a mode change alone opens the Mac's file again.
+        saved.set_details(details, Some(file))?;
+    } else {
+        // Another engine's entry opened its `database` alone, so that is the file, over any DuckDB fields it kept.
+        saved.details = details;
+        saved.set_database_file(file);
+    }
+    take_oracle_login(&mut saved, oracle);
+    refuse_access_on_ssh_host(&saved, Some(before))?;
     Ok(saved)
 }
 
 // A new entry or a rebuild has no stored file to edit from: it is read as the store reads a record.
 fn new_connection(id: Uuid, record: LibraryConnectionRecord) -> Result<SavedConnection, CoreError> {
+    let oracle = record.connection.oracle;
     let (mut saved, _) = connection_from(id, record, None)?;
     saved.open_mac_file();
+    take_oracle_login(&mut saved, oracle);
+    refuse_access_on_ssh_host(&saved, None)?;
     Ok(saved)
+}
+
+// A form's login goes over the details, which name the database again; without one the details stand.
+fn take_oracle_login(saved: &mut SavedConnection, login: Option<OracleLoginRecord>) {
+    if let Some(login) = login {
+        saved.set_oracle_login(login.into());
+    }
+}
+
+// Access for a file on the SSH host would reach the Mac, which opens that file; one the entry already held stays.
+fn refuse_access_on_ssh_host(saved: &SavedConnection, before: Option<&SavedConnection>) -> Result<(), CoreError> {
+    if saved.gives_access_on_ssh_host() && !before.is_some_and(SavedConnection::gives_access_on_ssh_host) {
+        return Err(StorageError::ConnectionFileMoved { id: saved.id }.into());
+    }
+    Ok(())
 }
 
 fn connection_from(
@@ -256,6 +314,7 @@ fn connection_from(
     ) {
         route.unknown.clone_from(&held.unknown);
     }
+    let recorded_server = device.recorded_server.clone().filter(|_| before.is_none());
     let mut device = DeviceOnly::from(device);
     if let (Some(tunnel), Some(held)) = (
         device.tunnel_command.as_mut(),
@@ -263,12 +322,18 @@ fn connection_from(
     ) {
         tunnel.unknown.clone_from(&held.unknown);
     }
+    // The store names the record's own `database` from it, so a write keeps the stored one, as set_device_settings does.
+    if let Some(before) = before {
+        device.recorded_database.clone_from(&before.device.recorded_database);
+        device.recorded_server.clone_from(&before.device.recorded_server);
+        device.recorded_type.clone_from(&before.device.recorded_type);
+    }
     let tls_unknown = before.map(|before| before.tls.unknown.clone()).unwrap_or_default();
     let ssh_unknown = before
         .and_then(|before| before.ssh.as_ref())
         .map(|ssh| ssh.unknown.clone())
         .unwrap_or_default();
-    let saved = SavedConnection {
+    let mut saved = SavedConnection {
         id,
         name: connection.name,
         driver_id: connection.driver_id,
@@ -315,6 +380,15 @@ fn connection_from(
         device,
         unknown: before.map(|before| before.unknown.clone()).unwrap_or_default(),
     };
+    if let Some(server) = recorded_server {
+        let recorded = NamedServer {
+            driver_id: server.driver_id,
+            host: server.host,
+            port: server.port,
+            tls_mode: server.tls_mode.into(),
+        };
+        saved.restore_recorded_server(recorded, server.tunnelled);
+    }
     Ok((saved, connection.database))
 }
 

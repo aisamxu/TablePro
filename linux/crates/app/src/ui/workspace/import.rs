@@ -36,6 +36,16 @@ const IMPORT_LOG_SAMPLE: usize = 3;
 /// stopped answering rather than one that is merely slow.
 const IMPORT_TIME_PER_STATEMENT: Duration = Duration::from_secs(5);
 
+/// A CSV file with the columns of the table it goes into, which is all
+/// the mapping dialog needs.
+#[derive(Debug)]
+pub(crate) struct CsvToMap {
+    schema: Option<String>,
+    table: String,
+    columns: Vec<ImportColumn>,
+    bytes: Vec<u8>,
+}
+
 impl WorkspaceModel {
     /// Ask for a CSV, then read it and the table's columns together so
     /// the mapping dialog opens with both.
@@ -90,7 +100,7 @@ impl WorkspaceModel {
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "could not read the table to import into");
                         input.deliver(WorkspaceInput::ShowToast(crate::i18n::gettext(
-                            "The table's columns could not be read.",
+                            "The table’s columns could not be read.",
                         )));
                         return;
                     }
@@ -99,30 +109,24 @@ impl WorkspaceModel {
                         return;
                     }
                 };
-                input.deliver(WorkspaceInput::ImportCsvReady {
+                input.deliver(WorkspaceInput::ImportCsvReady(CsvToMap {
                     schema,
                     table,
                     columns,
                     bytes,
-                });
+                }));
             });
         });
     }
 
-    pub(super) fn on_import_csv_ready(
-        &mut self,
-        schema: Option<String>,
-        table: String,
-        columns: Vec<ImportColumn>,
-        bytes: Vec<u8>,
-    ) {
+    pub(super) fn on_import_csv_ready(&mut self, file: CsvToMap) {
         use crate::ui::import_dialog::{ImportCsvDialog, ImportCsvDialogInit};
 
         let dialog = ImportCsvDialog::new(ImportCsvDialogInit {
-            schema,
-            table,
-            columns,
-            bytes: Arc::from(bytes),
+            schema: file.schema,
+            table: file.table,
+            columns: file.columns,
+            bytes: Arc::from(file.bytes),
             tasks: self.context.tasks.clone(),
         });
         let input = self.input.clone();
@@ -185,11 +189,11 @@ impl WorkspaceModel {
                 }
                 Ok(Err(ImportEnd::Declined)) => {}
                 Ok(Err(ImportEnd::Failed(message))) => input.deliver(WorkspaceInput::ShowAlert {
-                    title: crate::i18n::gettext("Couldn't Import"),
+                    title: crate::i18n::gettext("Could Not Import"),
                     body: message,
                 }),
                 Err(failure) => input.deliver(WorkspaceInput::ShowAlert {
-                    title: crate::i18n::gettext("Couldn't Import"),
+                    title: crate::i18n::gettext("Could Not Import"),
                     body: crate::ui::error_text::task_failure_message(&failure),
                 }),
             }
@@ -587,6 +591,7 @@ mod tests {
             inbound_foreign_keys: Vec::new(),
             source: None,
             options: None,
+            partitioning: None,
         }));
         let (session, connection) = session(script);
 

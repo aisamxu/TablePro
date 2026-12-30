@@ -41,6 +41,7 @@ public enum DumpObjectKind
     Sequence,
     Function,
     Procedure,
+    Package,
     Table,
     Index,
     Constraint,
@@ -65,7 +66,7 @@ public enum DumpSkipReason
     // Its code is a .NET assembly.
     ClrRoutine,
 
-    // Its code holds a line that is only GO.
+    // A line in its definition, such as GO or /, would run as a command of its own.
     SplitsApart,
     HiddenSecret,
 
@@ -87,6 +88,9 @@ public enum DumpSkipReason
 
     // A system-versioned table loads as an ordinary one with its period times.
     VersioningNotCarried,
+
+    // A partitioned table loads as an ordinary one with all its rows.
+    PartitioningNotCarried,
 }
 
 // What a dump has written so far, reported a few times a second while it runs.
@@ -106,16 +110,20 @@ public sealed partial class DatabaseSession
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentException.ThrowIfNullOrEmpty(path);
+        Utf8Text.RequirePath(path);
         Native.DumpScopeArg native = scope switch
         {
             DumpScope.Schema named => new Native.DumpScopeArg.Schema(named.Name),
             _ => new Native.DumpScopeArg.Database(),
         };
         using var counter = new Native.DumpProgress();
-        var report = await Reporting(
-                counter,
-                progress,
-                CoreCall.RunAsync(token => Handle.DumpDatabase(native, data, path, gzip, counter, token), cancellationToken))
+        var report = await CoreProgress.FollowAsync(
+                CoreCall.RunAsync(token => Handle.DumpDatabase(native, data, path, gzip, counter, token), cancellationToken),
+                () => new DumpProgress(
+                    Mapping.Count(counter.Rows()),
+                    Mapping.Count(counter.TablesDone()),
+                    Mapping.Count(counter.TablesTotal())),
+                progress)
             .ConfigureAwait(false);
         return new DumpReport(
             Mapping.Count(report.Tables),
@@ -137,6 +145,7 @@ public sealed partial class DatabaseSession
         Native.DumpObjectKindTag.Sequence => DumpObjectKind.Sequence,
         Native.DumpObjectKindTag.Function => DumpObjectKind.Function,
         Native.DumpObjectKindTag.Procedure => DumpObjectKind.Procedure,
+        Native.DumpObjectKindTag.Package => DumpObjectKind.Package,
         Native.DumpObjectKindTag.Table => DumpObjectKind.Table,
         Native.DumpObjectKindTag.Index => DumpObjectKind.Index,
         Native.DumpObjectKindTag.Constraint => DumpObjectKind.Constraint,
@@ -163,36 +172,7 @@ public sealed partial class DatabaseSession
         Native.DumpSkipReasonTag.NotReadable => DumpSkipReason.NotReadable,
         Native.DumpSkipReasonTag.ExpressionNotCarried => DumpSkipReason.ExpressionNotCarried,
         Native.DumpSkipReasonTag.VersioningNotCarried => DumpSkipReason.VersioningNotCarried,
+        Native.DumpSkipReasonTag.PartitioningNotCarried => DumpSkipReason.PartitioningNotCarried,
         _ => DumpSkipReason.NotSupported,
     };
-
-    private static async Task<Native.DumpReportRecord> Reporting(
-        Native.DumpProgress counter,
-        IProgress<DumpProgress>? progress,
-        Task<Native.DumpReportRecord> dump)
-    {
-        if (progress is null)
-        {
-            return await dump.ConfigureAwait(false);
-        }
-
-        using var timer = new PeriodicTimer(ProgressInterval);
-        var reported = new DumpProgress(-1, -1, -1);
-        while (!dump.IsCompleted)
-        {
-            var tick = timer.WaitForNextTickAsync().AsTask();
-            await Task.WhenAny(dump, tick).ConfigureAwait(false);
-            var latest = new DumpProgress(
-                Mapping.Count(counter.Rows()),
-                Mapping.Count(counter.TablesDone()),
-                Mapping.Count(counter.TablesTotal()));
-            if (latest != reported)
-            {
-                reported = latest;
-                progress.Report(latest);
-            }
-        }
-
-        return await dump.ConfigureAwait(false);
-    }
 }

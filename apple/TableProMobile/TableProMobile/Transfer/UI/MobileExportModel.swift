@@ -81,12 +81,13 @@ nonisolated struct ExportObjectRow: Identifiable, Sendable {
     var object: PluginExportTable
     var isSelected: Bool
 
-    // The type too: a MySQL function and procedure can share a name and a signature, and both are routines.
+    // The type too: a MySQL function and procedure can share a name and a signature, and both are routines. Each part
+    // goes in by its bytes, so two spellings a server keeps apart are two rows.
     init(object: PluginExportTable, isSelected: Bool) {
         self.id = [
             object.kind.rawValue, object.tableType, object.databaseName, object.schema ?? "", object.parentTable ?? "",
             object.identity ?? "", object.name
-        ].joined(separator: "\u{1F}")
+        ].map { CatalogName($0).exactKey }.joined(separator: "\u{1F}")
         self.object = object
         self.isSelected = isSelected
     }
@@ -146,7 +147,6 @@ final class MobileExportModel {
     enum Phase: Equatable {
         case configuring
         case running(TransferProgress)
-        case sharing
         case finished
         case failed(String)
         case cancelled
@@ -224,7 +224,7 @@ final class MobileExportModel {
         let kinds = Set(type(of: plugin).supportedObjectKinds)
         var shown = rows.filter { kinds.contains($0.object.kind) }
         if case .table(let name)? = scope?.source {
-            shown = shown.filter { $0.object.name == name && $0.object.kind.isRelation }
+            shown = shown.filter { CatalogName.same($0.object.name, name) && $0.object.kind.isRelation }
         }
         let grouped = Dictionary(grouping: shown, by: \.object.kind)
         return grouped.keys.sorted { $0.dumpOrder < $1.dumpOrder }.map { kind in
@@ -285,7 +285,7 @@ final class MobileExportModel {
     // table ticked.
     private func selectsAtFirst(_ object: PluginExportTable) -> Bool {
         guard case .table(let name)? = scope?.source else { return true }
-        return object.name == name && object.kind.isRelation
+        return CatalogName.same(object.name, name) && object.kind.isRelation
     }
 
     // The list holds every kind the database has, so a format that writes more kinds shows them with the selection
@@ -299,8 +299,20 @@ final class MobileExportModel {
         })
     }
 
-    func setSelected(_ isSelected: Bool, for id: String) {
-        mutateRow(id) { $0.isSelected = isSelected }
+    var selectedObjectIds: Set<String> {
+        Set(objectGroups.flatMap(\.rows).filter(\.isSelected).map(\.id))
+    }
+
+    // Only the objects on screen: one this format leaves out keeps the pick it had.
+    func selectObjects(_ ids: Set<String>) {
+        guard case .loaded(let rows) = objects else { return }
+        let shown = Set(objectGroups.flatMap(\.rows).map(\.id))
+        objects = .loaded(rows.map { row in
+            guard shown.contains(row.id) else { return row }
+            var row = row
+            row.isSelected = ids.contains(row.id)
+            return row
+        })
     }
 
     func setSelected(_ isSelected: Bool, kind: PluginExportObjectKind) {
@@ -388,7 +400,7 @@ final class MobileExportModel {
         finished = Finished(
             files: outcome.files, rowsWritten: outcome.rowsWritten, warnings: outcome.warnings, notes: outcome.notes
         )
-        phase = .sharing
+        phase = .finished
     }
 
     private func fail(_ error: any Error, from source: any ExportRunning) {
@@ -401,13 +413,8 @@ final class MobileExportModel {
         }
     }
 
-    func shareEnded() {
-        guard case .sharing = phase else { return }
-        phase = .finished
-    }
-
     func reconfigure() {
-        guard !isRunning, phase != .sharing else { return }
+        guard !isRunning else { return }
         discardFile()
         phase = .configuring
     }

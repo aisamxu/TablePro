@@ -28,8 +28,6 @@ configFiles:
 packages:
   TableProCore:
     path: ../Packages/TableProCore
-  TableProOracle:
-    path: ../Packages/TableProOracle
   # The shared Rust core, for the TablePro account (core ADR 0047). ../scripts/build-core.sh ios-simulator, or ios for a
   # device, builds its binary target first: SwiftPM resolves nothing here without it.
   TableProFFI:
@@ -84,11 +82,13 @@ targets:
       - ../Plugins/MySQLDriverPlugin/MySQLLocalSocket.swift
       - ../Plugins/Shared/PluginQueryTimeout.swift
       # The toolbar glyph rule both apps follow on and before the 26 releases.
-      - ../TablePro/Core/Services/Infrastructure/Toolbar/ToolbarSymbols.swift
+      - ../TablePro/Core/Windows/Toolbar/ToolbarSymbols.swift
       # Animations that follow Reduce Motion, the same in both apps.
       - ../TablePro/Theme/MotionAccessibility.swift
       # A connection's environment, stored in additionalFields and read the same in both apps.
       - ../TablePro/Models/Connection/ConnectionEnvironment.swift
+      # Object names compared and keyed by their bytes, so both apps keep apart the spellings a server does.
+      - ../TablePro/Models/Schema/CatalogName.swift
       # The PostHog client and what it may collect, the same in both apps.
       - ../TablePro/Core/Services/Telemetry/PostHogTelemetryClient.swift
       # The account's adapter over the core, its Keychain host secrets and its sign-in sheet, the same in both apps.
@@ -108,12 +108,14 @@ targets:
       - ../Plugins/Shared/PluginConnectTimeout.swift
       - ../Plugins/Shared/PluginRedirectRefusingDelegate.swift
       - ../Plugins/Shared/PluginURLSessionTaskBox.swift
+      - ../Plugins/Shared/PluginURLSessionTaskRegistry.swift
+      - ../Plugins/SharedHTTP/PluginTrackedTaskDelegate.swift
       # The DuckDB plugin driver runs whole behind PluginBackedDriver; the iOS CDuckDB bridge stands in for the plugin's own.
       - path: ../Plugins/DuckDBDriverPlugin
         excludes:
           - Info.plist
           - CDuckDB/**
-      # The SQLite plugin driver runs whole behind PluginBackedDriver on the SDK's SQLite. The agent that runs SQLite on an
+      # The SQLite plugin driver runs whole behind PluginBackedDriver on SQLCipher.xcframework. The agent that runs SQLite on an
       # SSH server stays on the Mac.
       - path: ../Plugins/SQLiteDriverPlugin
         excludes:
@@ -131,15 +133,8 @@ targets:
           - Info.plist
           - MongoDBPlugin.swift
           - CLibMongoc/**
-      # The Oracle plugin driver runs whole behind PluginBackedDriver. The routine debugger and the connection diagnostics
-      # are Mac UI, so they stay on the Mac.
-      - path: ../Plugins/OracleDriverPlugin
-        excludes:
-          - Info.plist
-          - OraclePlugin+Diagnostics.swift
-          - OraclePluginDriver+Debugging.swift
-          - OracleRoutineDebugSession.swift
-          - OracleDebugText.swift
+      # Oracle on the shared core. The routine debugger and the connection diagnostics are Mac UI, so they stay there.
+      - ../TablePro/Core/OracleEngine/Shared
       # The column default reading both apps show and the version floor that says which catalog
       # quotes its defaults.
       - ../Plugins/MySQLDriverPlugin/MySQLCatalogDefault.swift
@@ -216,6 +211,7 @@ targets:
       - ../Plugins/MySQLDriverPlugin/MySQLCreateTableSQL.swift
       - ../Plugins/MySQLDriverPlugin/MySQLColumnDefinitionSQL.swift
       - ../Plugins/PostgreSQLDriverPlugin/PostgreSQLCatalogExport.swift
+      - ../Plugins/PostgreSQLDriverPlugin/PostgreSQLRevokeBasis.swift
       - ../Plugins/PostgreSQLDriverPlugin/PostgreSQLCreateTableSQL.swift
       - ../Plugins/PostgreSQLDriverPlugin/RedshiftCatalogExport.swift
       - ../Plugins/PostgreSQLDriverPlugin/PostgreSQLSchemaQueries.swift
@@ -304,8 +300,6 @@ targets:
           - TableProTLSClientIdentity
           - TableProUIModels
           - TableProWireIO
-      - package: TableProOracle
-        product: TableProOracleCore
       - package: TableProFFI
       - package: PostHog
       - framework: ../Libs/ios/DuckDB.xcframework
@@ -329,6 +323,8 @@ targets:
       - framework: ../Libs/ios/OpenSSL-Crypto.xcframework
         embed: false
       - framework: ../Libs/ios/OpenSSL-SSL.xcframework
+        embed: false
+      - framework: ../Libs/ios/SQLCipher.xcframework
         embed: false
     settings:
       base:
@@ -357,6 +353,9 @@ targets:
           - -liconv
           - -lc++
           - -lresolv
+          # TableProFFI asks for the system's SQLite. Loading the whole archive settles every sqlite3_ call on SQLCipher
+          # instead, since two copies in one process break each other's locks (core ADR 0010).
+          - -force_load $(BUILT_PRODUCTS_DIR)/libsqlcipher.a
         PRODUCT_BUNDLE_IDENTIFIER: com.TablePro.TableProMobile
         PRODUCT_NAME: $(TARGET_NAME)
         SWIFT_APPROACHABLE_CONCURRENCY: YES

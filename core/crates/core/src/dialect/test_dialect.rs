@@ -34,6 +34,7 @@ pub struct TestDialect {
     insert_conflict: InsertConflict,
     update_default: bool,
     missing_reads_null: bool,
+    exact_times: bool,
     binds: Mutex<Vec<RecordedBind>>,
 }
 
@@ -76,6 +77,7 @@ impl Default for TestDialect {
             insert_conflict: InsertConflict::Refused,
             update_default: true,
             missing_reads_null: false,
+            exact_times: false,
             binds: Mutex::new(Vec::new()),
         }
     }
@@ -144,6 +146,14 @@ impl TestDialect {
     pub fn reading_missing_as_null(self) -> Self {
         Self {
             missing_reads_null: true,
+            ..self
+        }
+    }
+
+    /// Reads a timestamp key column's instant beside its cell.
+    pub fn reading_exact_times(self) -> Self {
+        Self {
+            exact_times: true,
             ..self
         }
     }
@@ -271,6 +281,11 @@ impl SqlDialect for TestDialect {
         )
     }
 
+    fn exact_key(&self, column: &ColumnInfo) -> Option<String> {
+        let timestamp = matches!(column.column_type.kind, crate::column::ColumnKind::Timestamp { .. });
+        (self.exact_times && timestamp).then(|| format!("epoch({})", self.quote_identifier(&column.name)))
+    }
+
     fn engine_row_id(&self, id: EngineRowId) -> Option<String> {
         let projections: Option<Vec<String>> = id
             .parts()
@@ -295,7 +310,8 @@ impl SqlDialect for TestDialect {
                 EngineRowIdPart::PostgresTableOid => "tableoid",
                 EngineRowIdPart::PostgresCtid => "ctid",
                 EngineRowIdPart::PostgresXmin => "xmin",
-                EngineRowIdPart::SqliteRowid => "rowid",
+                EngineRowIdPart::SqliteRowid | EngineRowIdPart::OracleRowid => "rowid",
+                EngineRowIdPart::OracleRowScn => "ora_rowscn",
             }
             .to_owned(),
         )
@@ -344,13 +360,14 @@ fn row_id_type(part: EngineRowIdPart) -> &'static str {
         EngineRowIdPart::PostgresTableOid => "oid",
         EngineRowIdPart::PostgresCtid => "tid",
         EngineRowIdPart::PostgresXmin => "xid",
-        EngineRowIdPart::SqliteRowid => "Int64",
+        EngineRowIdPart::SqliteRowid | EngineRowIdPart::OracleRowScn => "Int64",
+        EngineRowIdPart::OracleRowid => "rowid",
     }
 }
 
 fn row_id_param_type(part: EngineRowIdPart) -> ParamType {
     match part {
-        EngineRowIdPart::SqliteRowid => ParamType::Int64,
+        EngineRowIdPart::SqliteRowid | EngineRowIdPart::OracleRowScn => ParamType::Int64,
         other => ParamType::ServerText(SqlTypeExpr::from_catalog_text(row_id_type(other))),
     }
 }
@@ -383,7 +400,7 @@ fn param_type_for(column: &ColumnInfo) -> ParamType {
             ..
         } => ParamType::TimestampTz,
         ColumnKind::Timestamp { .. } => ParamType::Timestamp,
-        ColumnKind::Interval => ParamType::Interval,
+        ColumnKind::Interval(_) => ParamType::Interval,
         ColumnKind::Bytes { .. } => ParamType::Bytes,
         ColumnKind::BitString { .. } => ParamType::Bits,
         _ => ParamType::Text,

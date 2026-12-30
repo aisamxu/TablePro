@@ -78,6 +78,7 @@ fn file(path: &Path, read_only: bool, create: bool) -> FileOpenRequest {
         driver_id: None,
         read_only,
         create,
+        key: None,
     }
 }
 
@@ -131,6 +132,7 @@ async fn saved(core: &Core, path: &Path, safe_mode: SafeModeTag) -> Arc<Database
         connect_timeout_secs: None,
         allows_file_access: None,
         edited_from: None,
+        oracle: None,
     };
     let saved = core
         .library()

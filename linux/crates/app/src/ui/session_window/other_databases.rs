@@ -5,6 +5,7 @@
 //!
 //! [0030]: ../../../../../docs/decisions/0030-a-database-is-a-session-of-its-own.md
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -14,7 +15,6 @@ use gtk4::subclass::prelude::*;
 use gtk4::{self as gtk, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use tablepro_core::ddl::DropDatabaseOptions;
 use tablepro_core::dialect::DatabaseLayout;
 use tablepro_core::meta::SchemaInfo;
 use tablepro_session::operation::OperationKind;
@@ -28,8 +28,8 @@ use super::{MovedTab, SessionWindow};
 use crate::i18n::{gettext, gettext_f};
 use crate::runtime::DeliverInput;
 use crate::ui::error_text::{connect_error_message, operation_error_message};
-use crate::ui::workspace::{DatabaseDrop, EditorInput, Workspace, WorkspaceInput};
-use crate::workspace::CloseDecision;
+use crate::ui::workspace::{DatabaseDrop, EditorInput, SidebarInput, Workspace, WorkspaceInput};
+use crate::workspace::{CatalogRun, CloseDecision, CloseGuards, CloseScope, PendingContainerDrop, WorkspaceHandle};
 
 /// The response of the chooser that opens the database picked.
 const OPEN: &str = "open";
@@ -45,15 +45,17 @@ struct Chooser {
     label: String,
 }
 
-/// A drop a session asked for, held until the window has let go of the
-/// database.
+/// A drop a session's Save asked for, held until the window has let go of
+/// the database. Letting go of it instead ends the save, and the drop
+/// waits again.
 struct Release {
     target: DatabaseDrop,
-    options: DropDatabaseOptions,
+    container: PendingContainerDrop,
+    run: Box<CatalogRun>,
 }
 
 impl Release {
-    /// Only the session that confirmed the drop gets it back. One that
+    /// Only the session that saved the drop gets it back. One that
     /// went meanwhile took the drop's hold on the database with it.
     fn hand_back(self, window: &SessionWindow) {
         let workspace = window.find_open(|open| {
@@ -63,7 +65,8 @@ impl Release {
         match workspace.and_then(|workspace| workspace.sender()) {
             Some(input) => input.deliver(WorkspaceInput::DropDatabaseReleased {
                 target: self.target,
-                options: self.options,
+                container: self.container,
+                run: self.run,
             }),
             None => tracing::debug!("the session that asked to drop a database is gone, so nothing is dropped"),
         }
@@ -195,17 +198,25 @@ pub(super) fn droppable(databases: &[SchemaInfo], own: Option<&str>, protects: i
 impl SessionWindow {
     /// Open the connection `id`'s database `database` beside it, with
     /// the stored secret and the connection's Safe Mode level. One open
-    /// or opening already is left as it is.
+    /// or opening already is left as it is, and one on its way to a drop
+    /// says so.
     pub(crate) fn open_database(&self, id: Uuid, database: String) {
         let connection = SessionKey::Saved(id);
         let Some(state) = self.state() else {
             return;
         };
+        // A menu, a row or a chooser can offer it until the drop has run.
+        if self.is_dropping(id, &database) {
+            self.show_toast(&gettext_f(
+                "“{database}” is being dropped, so it cannot open.",
+                &[("database", &database)],
+            ));
+            return;
+        }
         let origin = self.find_open(|open| {
             let wanted = open.claim.key() == &connection
                 && open.session.database() != Some(database.as_str())
-                && !open.databases.names().contains(&database)
-                && !open.databases.is_dropping(&database);
+                && !open.databases.names().contains(&database);
             wanted.then(|| open.session.clone())
         });
         let Some(origin) = origin else {
@@ -231,6 +242,7 @@ impl SessionWindow {
                 settled,
             });
         }
+        self.sync_openings(id);
         let opening = {
             let (database, origin) = (database.clone(), origin.clone());
             state
@@ -242,7 +254,11 @@ impl SessionWindow {
         glib::spawn_future_local(async move {
             let opened = opening.await;
             let closing = match window.upgrade() {
-                Some(window) => window.on_database_opened(id, &origin, database, opened),
+                Some(window) => {
+                    let closing = window.on_database_opened(id, &origin, database, opened);
+                    window.sync_openings(id);
+                    closing
+                }
                 None => opened.ok().and_then(Result::ok).map(shut_down),
             };
             if let Some(closing) = closing {
@@ -250,6 +266,19 @@ impl SessionWindow {
             }
             let _ = settle.send(());
         });
+    }
+
+    /// The tree shows the databases the connection `id` is opening.
+    fn sync_openings(&self, id: Uuid) {
+        let opening = self.find_open(|open| {
+            (open.claim.key() == &SessionKey::Saved(id)).then(|| {
+                let names = open.databases.opening.iter().map(|opening| opening.database.clone());
+                names.collect::<Vec<String>>()
+            })
+        });
+        if let (Some(opening), Some(tree)) = (opening, self.shell().and_then(|shell| shell.tree())) {
+            tree.set_opening(id, opening);
+        }
     }
 
     /// The claim is still the connection's only while the session that
@@ -541,17 +570,10 @@ impl SessionWindow {
             heading: gettext("Open Database"),
             body: gettext("It opens beside the connection, with tables and tabs of its own."),
             response: OPEN,
-            label: gettext("Open"),
+            label: gettext("_Open"),
         };
         self.ask_which(chooser, names, move |window, database| {
-            // A drop can have started while the chooser was open.
-            match window.is_dropping(id, &database) {
-                true => window.show_toast(&gettext_f(
-                    "“{database}” is being dropped, so it cannot open.",
-                    &[("database", &database)],
-                )),
-                false => window.open_database(id, database),
-            }
+            window.open_database(id, database)
         });
     }
 
@@ -576,7 +598,7 @@ impl SessionWindow {
             .default_response(chooser.response)
             .close_response("cancel")
             .build();
-        dialog.add_responses(&[("cancel", &gettext("Cancel")), (chooser.response, &chooser.label)]);
+        dialog.add_responses(&[("cancel", &gettext("_Cancel")), (chooser.response, &chooser.label)]);
         dialog.set_response_appearance(chooser.response, adw::ResponseAppearance::Suggested);
         let window = self.downgrade();
         let response = chooser.response;
@@ -645,9 +667,9 @@ impl SessionWindow {
         }
         let chooser = Chooser {
             heading: gettext("Drop Database"),
-            body: gettext("Nothing is dropped until you confirm on the next step."),
+            body: gettext("Nothing is dropped until you confirm on the next step and save."),
             response: CONTINUE,
-            label: gettext("Continue"),
+            label: gettext("C_ontinue"),
         };
         self.ask_which(chooser, names, move |window, database| {
             window.deliver_to(&SessionKey::Saved(id), WorkspaceInput::DropDatabasePrompt(database));
@@ -658,9 +680,10 @@ impl SessionWindow {
     /// dropping, through that session's own prompts and down to its last
     /// connection, then hand the drop back to the session that asked. From
     /// now until the drop ends nothing opens the database. A prompt
-    /// answered Cancel drops nothing (0034).
-    pub(super) fn release_database(&self, target: DatabaseDrop, options: DropDatabaseOptions) {
-        let release = Release { target, options };
+    /// answered Cancel drops nothing, and the drop waits for the next Save
+    /// (0034).
+    pub(super) fn release_database(&self, target: DatabaseDrop, container: PendingContainerDrop, run: Box<CatalogRun>) {
+        let release = Release { target, container, run };
         let Some(id) = connection_of(&release.target.key) else {
             release.hand_back(self);
             return;
@@ -686,6 +709,10 @@ impl SessionWindow {
             self.take_down_then_drop(&sibling, release);
             return;
         }
+        if release.run.holds_up_a_close() {
+            self.release_under_a_close(guards.clone(), handles, sibling, release);
+            return;
+        }
         let window = self.downgrade();
         guards.ask_tear_down(self.upcast_ref(), &handles, move |decision| {
             let Some(window) = window.upgrade() else {
@@ -698,6 +725,35 @@ impl SessionWindow {
         });
     }
 
+    /// As a close prompt waits for the drop, a question here would wait
+    /// for that prompt. The prompt covers the database's session too: once
+    /// its saves are in, either nothing is left to lose there, or the drop
+    /// waits again and the prompt goes on to ask.
+    fn release_under_a_close(
+        &self,
+        guards: Rc<CloseGuards>,
+        handles: Vec<WorkspaceHandle>,
+        sibling: SessionKey,
+        release: Release,
+    ) {
+        let window = self.downgrade();
+        glib::spawn_future_local(async move {
+            let saved = async {
+                for handle in &handles {
+                    handle.ledger().when_idle(CloseScope::Window).await;
+                }
+            };
+            let running = release.run.unless_stopped(saved).await;
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            match running && guards.may_tear_down(&handles) {
+                true => window.take_down_then_drop(&sibling, release),
+                false => window.lift_reservation(&release.target),
+            }
+        });
+    }
+
     fn take_down_then_drop(&self, sibling: &SessionKey, release: Release) {
         match self.take_down_session(sibling) {
             Some(closing) => self.hand_back_after(closing, release),
@@ -706,13 +762,18 @@ impl SessionWindow {
     }
 
     /// Hand the drop back once `closed` answers: what the window held on
-    /// the database has closed its connections.
+    /// the database has closed its connections. Stop Saving does not wait
+    /// for that.
     fn hand_back_after(&self, closed: SessionClosing, release: Release) {
         let window = self.downgrade();
         glib::spawn_future_local(async move {
-            closed.await;
-            if let Some(window) = window.upgrade() {
-                release.hand_back(&window);
+            let running = release.run.unless_stopped(closed).await;
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            match running {
+                true => release.hand_back(&window),
+                false => window.lift_reservation(&release.target),
             }
         });
     }
@@ -735,6 +796,9 @@ impl SessionWindow {
             Some(Opening { settled, .. }) => settled.map(drop).boxed_local(),
             None => Box::pin(std::future::ready(())),
         };
+        if let Some(id) = connection_of(&target.key) {
+            self.sync_openings(id);
+        }
         Some(settled)
     }
 
@@ -772,6 +836,17 @@ impl SessionWindow {
             if let Some(input) = workspace.sender() {
                 input.deliver(WorkspaceInput::DatabasesChanged);
             }
+        }
+    }
+
+    /// The connection's own session lists the server's databases again,
+    /// as the row they are under is the connection's.
+    pub(super) fn list_databases(&self, key: &SessionKey) {
+        if let Some(id) = connection_of(key) {
+            self.deliver_to(
+                &SessionKey::Saved(id),
+                WorkspaceInput::Sidebar(SidebarInput::ListDatabases),
+            );
         }
     }
 

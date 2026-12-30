@@ -6,6 +6,9 @@ final class SchemaColumnStore {
         let columns: [String]
         let primaryKeys: [String]
         let columnTypes: [String: ColumnType]
+        // `SELECT *` leaves these out, so a page of the table names every column.
+        var hasInvisibleColumns = false
+        var generatedColumns: Set<String> = []
 
         /// Positional, because `FilterSQLGenerator` pairs names and types by index. A name this
         /// table does not have returns no types at all, since a shorter list would type every
@@ -125,15 +128,19 @@ final class SchemaColumnStore {
 
 extension SchemaColumnStore.Entry {
     /// Classified by the same `ColumnTypeClassifier` the result path uses, so a filter typed from
-    /// the schema before any rows load reads a column the way it will once they have.
+    /// the schema before any rows load reads a column the way it will once they have. A column no query can name is left
+    /// out, since a page that hides a column spells out all the others.
     init(fetchedColumns: [ColumnInfo], classifier: ColumnTypeClassifier = ColumnTypeClassifier()) {
+        let fetchedColumns = fetchedColumns.filter(\.isReadable)
         self.init(
             columns: fetchedColumns.map(\.name),
             primaryKeys: fetchedColumns.filter(\.isPrimaryKey).map(\.name),
             columnTypes: Dictionary(
                 fetchedColumns.map { ($0.name, classifier.classify(rawTypeName: $0.typeNameForClassification)) },
                 uniquingKeysWith: { first, _ in first }
-            )
+            ),
+            hasInvisibleColumns: fetchedColumns.contains { $0.isInvisible },
+            generatedColumns: Set(fetchedColumns.filter(\.isGenerated).map(\.name))
         )
     }
 }

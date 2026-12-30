@@ -7,8 +7,8 @@ import Testing
 
 struct MSSQLTransferEngineTests {
     @Test("Bound values go as sp_executesql parameters typed by their values, as the Mac binds them")
-    func boundStatementUsesSpExecuteSql() {
-        let sql = MSSQLDriver.boundStatement(
+    func boundStatementUsesSpExecuteSql() throws {
+        let sql = try MSSQLDriver.boundStatement(
             "INSERT INTO [dbo].[t] ([a], [b], [c]) VALUES (?, ?, ?)",
             parameters: [.text("it's"), .bytes(Data([0xAB, 0x01])), .null]
         )
@@ -19,10 +19,19 @@ struct MSSQLTransferEngineTests {
             + "@__tablepro_p1 = N'it''s', @__tablepro_p2 = 0xAB01, @__tablepro_p3 = NULL")
     }
 
+    @Test("A value for a sql_variant column is bound as one")
+    func boundVariant() throws {
+        let sql = try MSSQLDriver.boundStatement(
+            "INSERT INTO [t] ([id], [v]) VALUES (?, ?)", parameters: [.text("1"), .text("a")],
+            typeNames: ["int", "sql_variant"]
+        )
+        #expect(sql.contains("N'@__tablepro_p1 NVARCHAR(MAX), @__tablepro_p2 SQL_VARIANT'"))
+    }
+
     @Test("A statement with no values, or no placeholders, goes as it is")
-    func unboundStatementIsUnchanged() {
-        #expect(MSSQLDriver.boundStatement("DELETE FROM [dbo].[t]", parameters: []) == "DELETE FROM [dbo].[t]")
-        #expect(MSSQLDriver.boundStatement("SELECT 1", parameters: [.text("x")]) == "SELECT 1")
+    func unboundStatementIsUnchanged() throws {
+        #expect(try MSSQLDriver.boundStatement("DELETE FROM [dbo].[t]", parameters: []) == "DELETE FROM [dbo].[t]")
+        #expect(try MSSQLDriver.boundStatement("SELECT 1", parameters: [.text("x")]) == "SELECT 1")
     }
 
     private static let salesReplies: [String: [[PluginCellValue]]] = [
@@ -168,6 +177,101 @@ struct MSSQLTransferEngineTests {
             #expect(MSSQLTableDefinitionSQL.refusal(for: column) == MSSQLDefinitionRefusal.identity("id", text).reason)
             #expect(MSSQLTableDefinitionSQL.columnDefinition(column, inlinePrimaryKey: nil) == nil)
         }
+    }
+
+    // `definition` as `sys.computed_columns` stores it, read and handed back the way a copy does.
+    private static func computed(
+        _ definition: String?,
+        name: String = "total",
+        persisted: Bool = false,
+        nullable: Bool = true,
+        type: String = "int",
+        isPrimaryKey: Bool = false,
+        comment: String? = nil
+    ) -> PluginColumnDefinition {
+        let info = MSSQLColumnRow(
+            name: name, dataType: type, characterMaxLength: nil, numericPrecision: nil, numericScale: nil,
+            isNullable: nullable, defaultValue: nil, isIdentity: false, isPrimaryKey: false,
+            isComputed: true, computedDefinition: definition, isPersisted: persisted
+        ).pluginColumnInfo
+        return PluginColumnDefinition(
+            name: info.name, dataType: info.dataType, isNullable: info.isNullable, isPrimaryKey: isPrimaryKey,
+            comment: comment, generationExpression: info.generationExpression, generationKind: info.generationKind
+        )
+    }
+
+    @Test("A computed column reads with its formula and is written back as one")
+    func computedColumnKeepsItsFormula() {
+        let plain = Self.computed("([price]*[qty])")
+        #expect(plain.generationExpression == "[price]*[qty]")
+        #expect(plain.generationKind == .virtual)
+        #expect(MSSQLTableDefinitionSQL.refusal(for: plain) == nil)
+        #expect(MSSQLTableDefinitionSQL.columnDefinition(plain, inlinePrimaryKey: nil) == "[total] AS ([price]*[qty])")
+
+        let key = Self.computed("([price]*[qty])", persisted: true, nullable: false, isPrimaryKey: true)
+        #expect(key.generationKind == .stored)
+        #expect(MSSQLTableDefinitionSQL.columnDefinition(key, inlinePrimaryKey: "PRIMARY KEY")
+            == "[total] AS ([price]*[qty]) PERSISTED NOT NULL PRIMARY KEY")
+    }
+
+    // The server refuses a value written to either, but only one of them has a formula.
+    @Test("A rowversion column is generated without being computed")
+    func rowversionIsNotComputed() {
+        let info = MSSQLColumnRow(
+            name: "rv", dataType: "timestamp", characterMaxLength: nil, numericPrecision: nil, numericScale: nil,
+            isNullable: false, defaultValue: nil, isIdentity: false, isPrimaryKey: false, isServerGenerated: true
+        ).pluginColumnInfo
+        #expect(info.isGenerated)
+        #expect(info.generationKind == nil)
+        #expect(info.generationExpression == nil)
+    }
+
+    @Test("A formula the login cannot read refuses the column, never writes it as an ordinary one")
+    func unreadFormulaIsRefused() {
+        let unread = Self.computed(nil)
+        #expect(MSSQLTableDefinitionSQL.refusal(for: unread) == MSSQLDefinitionRefusal.unreadComputedColumn("total").reason)
+        #expect(MSSQLTableDefinitionSQL.columnDefinition(unread, inlinePrimaryKey: nil) == nil)
+        #expect(MSSQLTableDefinitionSQL.computedChangeRefusal(from: unread, to: Self.computed("([a])"))
+            == .unreadComputedColumn("total"))
+    }
+
+    private static func modify(_ old: PluginColumnDefinition, _ new: PluginColumnDefinition) -> String? {
+        MSSQLTableDefinitionSQL.modifyComputedColumn(from: old, to: new, table: "t", schema: "dbo")
+    }
+
+    @Test("A computed column can gain or lose PERSISTED and change its description")
+    func computedColumnChanges() {
+        let formula = "([price]*[qty])"
+        #expect(Self.modify(Self.computed(formula), Self.computed(formula, persisted: true))
+            == "ALTER TABLE [dbo].[t] ALTER COLUMN [total] ADD PERSISTED")
+        // NOT NULL is declared with PERSISTED and goes with it.
+        #expect(Self.modify(Self.computed(formula, persisted: true, nullable: false), Self.computed(formula))
+            == "ALTER TABLE [dbo].[t] ALTER COLUMN [total] DROP PERSISTED")
+        let described = Self.modify(Self.computed(formula), Self.computed(formula, comment: "Net"))
+        #expect(described?.contains("sp_updateextendedproperty") == true)
+        #expect(described?.contains("ALTER COLUMN") == false)
+        #expect(Self.modify(Self.computed(formula), Self.computed(formula)) == nil)
+    }
+
+    @Test("What SQL Server cannot change on a computed column is refused and writes nothing")
+    func refusedComputedColumnChanges() {
+        let total = Self.computed("([price]*[qty])")
+        let ordinary = PluginColumnDefinition(name: "total", dataType: "int")
+        let changes = [
+            (ordinary, total),
+            (total, ordinary),
+            (total, Self.computed("([price])")),
+            (total, Self.computed("([price]*[qty])", name: "sum")),
+            (total, Self.computed("([price]*[qty])", type: "bigint")),
+            (total, Self.computed("([price]*[qty])", persisted: true, nullable: false)),
+        ]
+        for (old, new) in changes {
+            #expect(MSSQLTableDefinitionSQL.computedChangeRefusal(from: old, to: new) != nil)
+            #expect(Self.modify(old, new) == nil)
+        }
+        #expect(MSSQLTableDefinitionSQL.computedChangeRefusal(
+            from: ordinary, to: PluginColumnDefinition(name: "sum", dataType: "bigint")
+        ) == nil)
     }
 
     @Test("A column type the writer cannot spell refuses the table with its reason")

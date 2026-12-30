@@ -10,6 +10,7 @@ using FlaUI.Core.Input;
 using FlaUI.Core.Tools;
 using FlaUI.Core.WindowsAPI;
 using FlaUI.UIA3;
+using Regex = System.Text.RegularExpressions.Regex;
 
 namespace TablePro.App.UITests;
 
@@ -18,6 +19,7 @@ internal sealed class AppSession : IDisposable
 {
     public static readonly TimeSpan Wait = TimeSpan.FromSeconds(30);
     private const int ElementNotAvailable = unchecked((int)0x80040201);
+    private const int OperationTimedOut = unchecked((int)0x80131505);
     private static readonly PackageTestState _packageState = new();
 
     private readonly UIA3Automation _automation = new();
@@ -154,6 +156,25 @@ internal sealed class AppSession : IDisposable
 
     public static string LibraryFile(string folder) =>
         Directory.EnumerateFiles(folder, "connections.json", SearchOption.AllDirectories).First();
+
+    // Whether a save from here on put the pattern in the library. Windows refuses to replace a file someone has open,
+    // however it was opened, so the file is read only once a save has changed it, never while waiting for one.
+    public Func<bool> LibrarySaves(string pattern)
+    {
+        var file = LibraryFile(DataFolder);
+        var read = File.GetLastWriteTimeUtc(file);
+        return () =>
+        {
+            var saved = File.GetLastWriteTimeUtc(file);
+            if (saved == read)
+            {
+                return false;
+            }
+
+            read = saved;
+            return Regex.IsMatch(File.ReadAllText(file), pattern);
+        };
+    }
 
     // Steps past the drag threshold, as a person's drag does.
     public void Drag(AutomationElement from, AutomationElement to)
@@ -443,25 +464,46 @@ internal sealed class AppSession : IDisposable
 
     public AutomationElement Find(string automationId, Window? window = null) =>
         Retry.WhileNull(
-                () => (window ?? Window).FindFirstDescendant(condition => condition.ByAutomationId(automationId)),
+                () => Answered(() => (window ?? Window).FindFirstDescendant(condition => condition.ByAutomationId(automationId))),
                 Wait,
                 throwOnTimeout: false).Result
             ?? throw Failure($"No element {automationId} appeared.");
 
+    // Settings opens on General; its list holds the other pages, and only the page shown is in the tree.
+    public void ShowSettingsPage(string page)
+    {
+        Find("SettingsPage");
+        Find("SettingsPage_" + page).AsListBoxItem().Select();
+    }
+
     public AutomationElement FindByName(string name, AutomationElement? scope = null) =>
         Retry.WhileNull(
-                () => (scope ?? Window).FindFirstDescendant(condition => condition.ByName(name)),
+                () => Answered(() => (scope ?? Window).FindFirstDescendant(condition => condition.ByName(name))),
                 Wait,
                 throwOnTimeout: false).Result
             ?? throw Failure($"No element named {name} appeared.");
 
     public AutomationElement FindByNamePrefix(string prefix, AutomationElement scope) =>
         Retry.WhileNull(
-                () => scope.FindAllDescendants().FirstOrDefault(element => Holds(() =>
-                    element.Properties.Name.TryGetValue(out var name) && name.StartsWith(prefix, StringComparison.Ordinal))),
+                () => Answered(() => scope.FindAllDescendants().FirstOrDefault(element => Holds(() =>
+                    element.Properties.Name.TryGetValue(out var name) && name.StartsWith(prefix, StringComparison.Ordinal)))),
                 Wait,
                 throwOnTimeout: false).Result
             ?? throw Failure($"No element named {prefix}... appeared.");
+
+    // UI Automation gives up on a window that is busy for a moment. The wait around the search has its own limit, so it
+    // asks again until then.
+    private static AutomationElement? Answered(Func<AutomationElement?> search)
+    {
+        try
+        {
+            return search();
+        }
+        catch (COMException exception) when (exception.HResult == OperationTimedOut)
+        {
+            return null;
+        }
+    }
 
     // A list built again after a change drops the row just found, which WinUI then reports gone or, for a tree row's state, not supported.
     public static bool Holds(Func<bool> check)
@@ -547,6 +589,36 @@ internal sealed class AppSession : IDisposable
         }
 
         throw Failure($"Clicking {element.Properties.AutomationId.ValueOrDefault} did nothing.", screen: true);
+    }
+
+    // An option near the end of a connection form's Options. A second click folds the expander, and its cards open past the
+    // fold, realized only in view.
+    public AutomationElement OpenOption(Window form, string automationId)
+    {
+        var header = Find("OptionsExpander", form)
+            .FindAllDescendants(condition => condition.ByControlType(ControlType.Button))
+            .FirstOrDefault(button => button.Patterns.ExpandCollapse.IsSupported);
+        Assert.NotNull(header);
+        header.Patterns.ExpandCollapse.Pattern.Expand();
+        var page = Find("DetailsPage", form).Patterns.Scroll.Pattern;
+        // The page grows while the cards open, so its end moves until they have.
+        if (!Retry.WhileFalse(
+                () =>
+                {
+                    if (page.VerticallyScrollable)
+                    {
+                        page.SetScrollPercent(-1, 100);
+                    }
+
+                    return TryFind(automationId, form) is { IsOffscreen: false };
+                },
+                Wait,
+                throwOnTimeout: false).Success)
+        {
+            throw Failure($"{automationId} stayed out of view.", screen: true);
+        }
+
+        return Find(automationId, form);
     }
 
     public bool HasWindow(string title) => OpenWindow(title) is not null;
@@ -705,16 +777,32 @@ internal sealed class AppSession : IDisposable
         var errors = new List<string>();
         foreach (var windowOutput in output.WindowScanOutputs)
         {
-            foreach (var error in windowOutput.Errors)
+            foreach (var error in windowOutput.Errors.Where(error => !IsPopupInputPane(error)))
             {
                 var rule = error.Rule;
-                var name = error.Element?.Properties?.GetValueOrDefault("Name") ?? "(unknown)";
-                errors.Add($"[{rule.ID}] {rule.Description} at {name}");
+                errors.Add($"[{rule.ID}] {rule.Description} at {Describe(error.Element)} in {Describe(error.Element?.Parent)}");
             }
         }
 
         return errors;
     }
+
+    // WinUI puts a pane as large as the screen in the window of each popup that can leave its app's window.
+    private static bool IsPopupInputPane(Axe.Windows.Automation.ScanResult error) =>
+        error.Rule.ID.ToString() == "BoundingRectangleCompletelyObscuresContainer"
+        && ClassOf(error.Element) == "InputSiteWindowClass"
+        && ClassOf(error.Element?.Parent) == "Microsoft.UI.Content.PopupWindowSiteBridge";
+
+    private static string? ClassOf(Axe.Windows.Automation.ElementInfo? element) =>
+        element?.Properties?.GetValueOrDefault("ClassName");
+
+    private static readonly string[] ScannedProperties =
+        ["Name", "AutomationId", "ClassName", "ControlType", "BoundingRectangle"];
+
+    private static string Describe(Axe.Windows.Automation.ElementInfo? element) =>
+        element?.Properties is { } properties
+            ? string.Join(' ', ScannedProperties.Select(key => $"{key}={properties.GetValueOrDefault(key)}"))
+            : "(unknown)";
 
     public void Close()
     {

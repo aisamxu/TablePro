@@ -42,6 +42,16 @@ internal enum TransferResults {
         )
     }
 
+    // A table that failed after others were copied, or a Stop between tables: the copied tables keep their rows, so
+    // the warnings about those rows are shown with the error.
+    internal static func transferEnded(error: String?, warnings: [String]) -> TransferResult {
+        TransferResult(
+            outcome: error == nil ? .stopped : .failed,
+            title: error == nil ? String(localized: "Transfer stopped") : String(localized: "Transfer failed"),
+            message: ([error].compactMap { $0 } + warnings).joined(separator: "\n\n")
+        )
+    }
+
     private static func transferSummary(
         tableCount: Int,
         rowCount: Int,
@@ -84,6 +94,8 @@ internal enum TransferResults {
                     """)
         case .untracked, .endedByServer, .endedByFile:
             return String(localized: "Anything already imported may stay.")
+        case .unconfirmed:
+            return String(localized: "The connection closed before the server answered the commit, so TablePro cannot tell whether the import was kept.")
         case .committed:
             template = isOne
                 ? String(localized: "%lld statement had already run and stays committed.")
@@ -200,15 +212,17 @@ internal enum TransferResults {
         let seconds = String(format: "%.2f", report.executionTime)
         switch report.ending {
         case .completed:
-            return String(
-                format: String(localized: "%1$lld rows from %2$lld files in %3$@ seconds."),
+            return String.localizedStringWithFormat(
+                String(localized: "%1$lld rows from %2$lld files in %3$@ seconds."),
                 Int64(report.importedRowCount),
                 Int64(report.files.count),
                 seconds
-            ) + (report.stopResult.map { $0.completionNotes.isEmpty ? "" : "\n" + $0.completionNotes } ?? "")
+            ) + [leftEmptyTables(in: report), report.stopResult?.completionNotes ?? ""]
+                .filter { !$0.isEmpty }.map { "\n" + $0 }.joined()
         case .failed(let index):
+            if let refusal = report.failure as? ImportEmptyingRefusal { return refusal.localizedDescription }
             if let result = report.stopResult {
-                return [result.completionNotes,
+                return [result.completionNotes, sparedTables(in: report), leftEmptyTables(in: report),
                         String(localized: "Each file below reports what happened to its changes."),
                         String(localized: "Changes a rollback cannot undo stay either way."), result.failureText]
                     .filter { !$0.isEmpty }.joined(separator: "\n")
@@ -220,7 +234,7 @@ internal enum TransferResults {
             return String(format: template, report.files[index].sourceName, failure)
         case .stopped(let index):
             if let result = report.stopResult {
-                return [result.completionNotes,
+                return [result.completionNotes, leftEmptyTables(in: report),
                         String(localized: "Each file below reports what happened to its changes."),
                         String(localized: "Changes a rollback cannot undo stay either way."), result.failureText]
                     .filter { !$0.isEmpty }.joined(separator: "\n")
@@ -230,6 +244,22 @@ internal enum TransferResults {
                 : String(localized: "Stopped at %@. Every file was rolled back.")
             return String(format: template, report.files[index].sourceName)
         }
+    }
+
+    private static func sparedTables(in report: RowImportBatchReport) -> String {
+        guard !report.tablesSpared.isEmpty else { return "" }
+        return String(
+            format: String(localized: "Everything was rolled back, because a commit would have left these tables empty: %@."),
+            ListFormatter.localizedString(byJoining: report.tablesSpared)
+        )
+    }
+
+    private static func leftEmptyTables(in report: RowImportBatchReport) -> String {
+        guard !report.tablesLeftEmpty.isEmpty else { return "" }
+        return String(
+            format: String(localized: "These tables were emptied and got no new rows: %@."),
+            ListFormatter.localizedString(byJoining: report.tablesLeftEmpty)
+        )
     }
 
     internal static func batchImportLines(_ report: RowImportBatchReport) -> [String] {
@@ -276,7 +306,7 @@ internal enum TransferResults {
         let rows = result.executedStatements
         var text = rows == 1
             ? String(localized: "1 row")
-            : String(format: String(localized: "%lld rows"), Int64(rows))
+            : String.localizedStringWithFormat(String(localized: "%lld rows"), Int64(rows))
         if result.skippedStatements > 0 {
             text += ", " + String(format: String(localized: "%lld failed"), Int64(result.skippedStatements))
         }
@@ -394,13 +424,13 @@ internal enum TransferResults {
             return (rowTally.summaryLines(failed: result.skippedStatements) + [seconds]).joined(separator: "\n")
         }
         let counts = result.skippedStatements > 0
-            ? String(
-                format: String(localized: "%1$lld statements executed, %2$lld failed"),
+            ? String.localizedStringWithFormat(
+                String(localized: "%1$lld statements executed, %2$lld failed"),
                 Int64(result.executedStatements),
                 Int64(result.skippedStatements)
             )
-            : String(
-                format: String(localized: "%lld statements executed"),
+            : String.localizedStringWithFormat(
+                String(localized: "%lld statements executed"),
                 Int64(result.executedStatements)
             )
         return "\(counts)\n\(seconds)"

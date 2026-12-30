@@ -24,6 +24,7 @@ fn key(name: &str, columns: &[&str], schema: Option<&str>, table: &str, refs: &[
         ref_columns: refs.iter().map(|&column| column.to_owned()).collect(),
         on_delete: None,
         on_update: None,
+        details: crate::ddl::ForeignKeyDetails::default(),
     }
 }
 
@@ -38,6 +39,7 @@ fn read(name: &str, columns: Vec<ColumnInfo>, foreign_keys: Vec<ForeignKeyInfo>)
 
 fn unique_index(name: &str, column: &str) -> IndexInfo {
     IndexInfo {
+        schema: None,
         name: name.to_owned(),
         keys: vec![IndexKey::Column {
             name: column.to_owned(),
@@ -47,6 +49,7 @@ fn unique_index(name: &str, column: &str) -> IndexInfo {
         primary: false,
         predicate: None,
         definition: None,
+        constraint: None,
     }
 }
 

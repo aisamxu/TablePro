@@ -1,10 +1,12 @@
 use crate::admin::ActivityDialect;
+use crate::app_sql::AppScript;
 use crate::column::{ColumnInfo, ColumnType, SqlExpression};
 use crate::ddl::DdlDialect;
 use crate::dump::DumpDialect;
 use crate::edit::CellExpression;
 use crate::filter::{Combinator, FilterOp, operators_for};
 use crate::meta::{EngineRowId, EngineRowIdPart, TableRef};
+use crate::plan::ExplainVariant;
 use crate::server_settings::ServerSettingsDialect;
 use crate::sql_syntax::{ExpressionSyntaxError, HistoryRecording, SqlGrammar, TypeSyntaxError};
 use crate::value::Value;
@@ -40,6 +42,13 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
         self.grammar().data_types()
     }
 
+    /// Whether how a table keeps its rows limits the types a new column
+    /// takes, as a SQLite STRICT table and a SAP HANA row table do, so
+    /// completion reads the table's storage before it offers them.
+    fn storage_limits_column_types(&self) -> bool {
+        false
+    }
+
     fn database_layout(&self) -> DatabaseLayout {
         DatabaseLayout::Single
     }
@@ -62,6 +71,38 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
     /// returns a literal and no parameter.
     fn placeholder(&self, ordinal: usize, value: Value, target: BindTarget<'_>) -> Result<Placeholder, BindError>;
 
+    fn regex_predicate(&self, _column_sql: &str, _pattern_sql: &str, _ignores_case: bool) -> Option<String> {
+        None
+    }
+
+    // True of an empty value that reads as NULL though the server keeps the two apart. None for a type that has none, and
+    // the type is None where the app doesn't know it.
+    fn empty_read_as_null(&self, _column_sql: &str, _column_type: Option<&ColumnType>) -> Option<String> {
+        None
+    }
+
+    // The condition of an UPDATE or DELETE that may match rows alike and is to change one of them.
+    fn one_row_matching(&self, predicate: String) -> String {
+        predicate
+    }
+
+    fn app_script(&self, _script: &AppScript) -> Option<String> {
+        None
+    }
+
+    fn empty_text_is_null(&self) -> bool {
+        false
+    }
+
+    // Whether the server takes parameters in this statement. Some parse them in reads and row changes alone.
+    fn takes_parameters(&self, _sql: &str) -> bool {
+        true
+    }
+
+    fn has_boolean_type(&self) -> bool {
+        true
+    }
+
     /// A value written into SQL directly, for the places a parameter
     /// cannot go.
     fn literal(&self, value: &Value, column: &ColumnType) -> Result<String, LiteralError>;
@@ -74,6 +115,18 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
     /// a space, because the builders append it straight after the FROM
     /// or WHERE clause.
     fn row_window(&self, order_by: Option<&str>, limit: u64, offset: u64) -> String;
+
+    /// The whole read of one page, from the SELECT without its window.
+    /// `names` are the quoted names of what it returns, in order, for an
+    /// engine that can only number the rows of a query around it.
+    fn page_read(&self, read: &str, _names: &[String], order_by: Option<&str>, limit: u64, offset: u64) -> String {
+        format!("{read}{}", self.row_window(order_by, limit, offset))
+    }
+
+    // Whether a page after the first says more than the read did, unless its columns are named.
+    fn later_pages_need_names(&self) -> bool {
+        false
+    }
 
     /// The comparison that reads the page after (or before) a row,
     /// given the key columns and the markers bound to its values.
@@ -210,11 +263,34 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// What a page reads beside a key column to name the row again, for a
+    /// type whose cell can show two values alike: a ClickHouse DateTime
+    /// reads the same twice in the hour a clock change repeats.
+    /// `placeholder` binds what this reads. `None` when the cell itself
+    /// names the value.
+    fn exact_key(&self, _column: &ColumnInfo) -> Option<String> {
+        None
+    }
+
+    /// The condition that finds the rows whose key column holds `value`,
+    /// which `marker_sql` names. It has to match every row whose cell
+    /// reads as `value`, so a probe counts them all.
+    fn key_condition(&self, column: &ColumnInfo, _value: &Value, marker_sql: &str) -> String {
+        format!("{} = {marker_sql}", self.quote_identifier(&column.name))
+    }
+
     /// The column where it meets a bound value of its own type, for a
     /// type the engine compares only once it is cast to another. `None`
     /// when the column compares as it is.
     fn compared_operand(&self, _column: &ColumnInfo) -> Option<String> {
         None
+    }
+
+    /// The marker of a bound value of the column's own type where it meets
+    /// the column, for a type the engine compares only once the value is
+    /// cast to it.
+    fn compared_marker(&self, _column: &ColumnInfo, marker: String) -> String {
+        marker
     }
 
     /// `!` rather than a backslash: a backslash means something else
@@ -273,6 +349,12 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
         Some(format!("INSERT INTO {table_sql} DEFAULT VALUES"))
     }
 
+    /// The same for an engine that has to name a column. `column_sql` is
+    /// one the statement may set to its default.
+    fn insert_defaults_into(&self, table_sql: &str, _column_sql: &str) -> Option<String> {
+        self.insert_default_row(table_sql)
+    }
+
     /// The clause between an INSERT's columns and VALUES that lets it set
     /// a column the engine numbers, where the engine refuses one without.
     fn insert_overriding_clause(&self) -> Option<&'static str> {
@@ -314,5 +396,11 @@ pub trait SqlDialect: Send + Sync + std::fmt::Debug {
     /// Whether a read gives NULL for a value the row does not hold, as a document's missing field.
     fn reads_missing_as_null(&self) -> bool {
         false
+    }
+
+    /// The plans this server gives where they differ from the driver's
+    /// own `DatabaseDriver::explain_variants`, as CockroachDB's do.
+    fn explain_variants(&self) -> Option<&'static [ExplainVariant]> {
+        None
     }
 }

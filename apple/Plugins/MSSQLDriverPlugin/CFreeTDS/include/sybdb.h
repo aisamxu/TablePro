@@ -114,6 +114,8 @@ static inline DBPROCESS *dbopen(LOGINREC *loginrec, const char *servername) {
 }
 extern RETCODE dbclose(DBPROCESS *dbproc);
 extern RETCODE dbuse(DBPROCESS *dbproc, const char *name);
+// The session's database as the server last announced it, whichever statement changed it.
+extern char *dbname(DBPROCESS *dbproc);
 
 extern RETCODE dbcmd(DBPROCESS *dbproc, const char *cmdstring);
 extern RETCODE dbsqlexec(DBPROCESS *dbproc);
@@ -126,6 +128,9 @@ extern DBINT dbcount(DBPROCESS *dbproc);
 extern int dbnumcols(DBPROCESS *dbproc);
 extern char *dbcolname(DBPROCESS *dbproc, int colnum);
 extern int dbcoltype(DBPROCESS *dbproc, int colnum);
+// The type of the value a sql_variant column holds in the current row, -1 for a NULL. dbdata() gives that value as a
+// column of this type holds it. Added by scripts/patches/freetds/freetds-variant-type.patch.
+extern int dbvarianttype(DBPROCESS *dbproc, int colnum);
 extern BYTE *dbdata(DBPROCESS *dbproc, int colnum);
 extern DBINT dbdatlen(DBPROCESS *dbproc, int colnum);
 

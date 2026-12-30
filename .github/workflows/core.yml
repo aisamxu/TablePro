@@ -24,6 +24,38 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # The library as the Android app links it. It is checked and not run: no runner step starts an emulator.
+  android:
+    name: Core (Android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGET: aarch64-linux-android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.98"
+          targets: ${{ env.TARGET }}
+          components: clippy
+      # The image's default NDK is r27, which links 4 KB pages; Play asks for 16 KB, r30's default.
+      - name: Use NDK r30
+        run: |
+          grep -qE '^Pkg\.Revision *= *30\.' "$ANDROID_NDK_LATEST_HOME/source.properties"
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android28-clang"
+            echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android28-clang++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - name: Check the FFI with Android's engines
+        run: |
+          cargo clippy --locked --target "$TARGET" -p tablepro-ffi --lib --no-default-features \
+            --features postgres,mysql,sqlite,mongodb,redis -- -D warnings
+
   check:
     name: Core (${{ matrix.name }})
     strategy:
@@ -42,8 +74,9 @@ jobs:
             target: aarch64-apple-darwin
             # GSSAPI from the system's GSS framework, as the macOS app links it.
             features: tablepro-driver-mssql/kerberos
-            # The Apple build leaves the engines out (apple/scripts/build-core.sh); the Windows app keeps them.
+            # The Apple build links one engine (apple/scripts/build-core.sh); the Windows app links them all.
             ffi-no-default-features: true
+            ffi-features: ",tablepro-ffi/debugger"
             swift: true
     runs-on: ${{ matrix.runner }}
     # DuckDB's C++ takes most of it, and MSVC builds it slowly.
@@ -52,6 +85,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       FEATURES: ${{ matrix.features }}
       FFI_NO_DEFAULT_FEATURES: ${{ matrix.ffi-no-default-features }}
+      FFI_FEATURES: ${{ matrix.ffi-features }}
       RUSTFLAGS: -D warnings
       # aws-lc-sys assembles x64 with NASM, which the Windows runner lacks;
       # its prebuilt objects stand in.
@@ -70,7 +104,9 @@ jobs:
           toolchain: "1.98"
           targets: ${{ matrix.target }}
       # Saved from main only: a pull request's cache serves that pull request alone and pushes main's out.
+      # Windows only: macOS saves 14 minutes with it, Windows close to an hour (.claude/rules/ci.md, Writing a workflow).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.os == 'Windows'
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -89,20 +125,28 @@ jobs:
             -p tablepro-core -p tablepro-net -p tablepro-storage -p tablepro-ssh -p tablepro-session \
             -p tablepro-foreign-import -p tablepro-ai -p tablepro-mcp -p tablepro-cloud-api -p tablepro-account -p tablepro-keys \
             -p tablepro-records -p tablepro-sync -p tablepro-sync-host -p tablepro-cli -p tablepro-process \
-            -p tablepro-terminal -p ghostty-vt-sys \
+            -p tablepro-terminal -p ghostty-vt-sys -p sqlcipher-sys \
             -p tablepro-test-support -p tablepro-test-fixtures -p tablepro-sync-testing \
             -p tablepro-driver-cassandra -p tablepro-driver-clickhouse -p tablepro-driver-duckdb \
+            -p tablepro-sqlite-dialect -p tablepro-driver-libsql \
             -p tablepro-driver-mongodb -p tablepro-driver-mssql -p tablepro-driver-mysql \
-            -p tablepro-driver-postgres -p tablepro-driver-redis -p tablepro-driver-sqlite
+            -p tablepro-driver-oracle -p tablepro-driver-postgres -p tablepro-driver-redis -p tablepro-driver-sqlite
       # The FFI as the apps link it, with the terminal: windows.yml builds the Windows app's, and build-core.sh the
       # macOS slices'.
       - name: Check the FFI with the terminal
         run: |
           cargo check --locked --target "$TARGET" -p tablepro-ffi ${FFI_NO_DEFAULT_FEATURES:+--no-default-features} \
-            --features tablepro-ffi/terminal
+            --features "tablepro-ffi/terminal$FFI_FEATURES"
       # Creating and replacing a file differ per platform: Windows refuses a rename onto a file another handle holds.
       - name: SQLite file opens
         run: cargo test --locked --target "$TARGET" -p tablepro-driver-sqlite --lib --test integration
+      # SQLCipher and its aws-lc provider. macOS builds them for the tests alone, and there the files are also read and
+      # written by SQLCipher's CommonCrypto provider (core ADR 0150).
+      - name: Encrypted SQLite files
+        run: |
+          cargo test --locked --target "$TARGET" --features sqlcipher-sys/on-apple -p sqlcipher-sys
+          cargo test --locked --target "$TARGET" --features sqlcipher -p tablepro-driver-sqlite \
+            --test integration --test statement_logging
       # The SQL Server driver's own: integrated login differs on every platform.
       - name: Core unit tests
         run: cargo test --locked --target "$TARGET" --features "$FEATURES" -p tablepro-core -p tablepro-driver-mssql --lib
@@ -151,7 +195,7 @@ jobs:
       # Each importer reads its app's files from this platform's own places.
       - name: Importers from other apps
         run: cargo test --locked --target "$TARGET" -p tablepro-foreign-import
-      # Release with fat LTO, without the engines (core/docs/decisions/0010-macos-on-the-core.md), the macOS slice with
+      # Release with fat LTO and the Oracle engine (core/docs/decisions/0010-macos-on-the-core.md), the macOS slice with
       # the terminal on the prefix setup-ghostty-vt left. The iOS slice proves the core builds for an iPhone at the iOS
       # app's floor on the system SQLite; ios-tests.yml builds the Simulator's.
       - name: Build the static libraries and their Swift bindings
@@ -160,7 +204,7 @@ jobs:
       - name: Swift binding tests
         if: ${{ !cancelled() && matrix.swift }}
         run: swift test --package-path apple/Packages/TableProFFI
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         if: ${{ !cancelled() && matrix.swift }}
         with:
           tool: cargo-about@0.9.2
@@ -186,10 +230,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.98"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: sql-server-windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the SQL Server tests
         run: cargo test --locked -p tablepro-driver-mssql --test integration --no-run
       - name: Install SQL Server 2022 Express
@@ -200,6 +240,13 @@ jobs:
         run: |
           cargo test --locked -p tablepro-driver-mssql --test integration -- --ignored windows_server::sspi:: 2>&1 | tee sspi.log
           grep "test result: ok. 2 passed" sspi.log
+      - name: Install a named instance and SQL Server Browser
+        shell: pwsh
+        run: core/crates/drivers/mssql/tests/windows/sql-server.ps1 -NamedInstance
+      - name: Named instance through SQL Server Browser
+        run: |
+          cargo test --locked -p tablepro-driver-mssql --test integration -- --ignored windows_server::named_instance:: 2>&1 | tee named-instance.log
+          grep "test result: ok. 2 passed" named-instance.log
       - name: Turn on Force Strict Encryption
         shell: pwsh
         run: core/crates/drivers/mssql/tests/windows/sql-server.ps1 -ForceStrict

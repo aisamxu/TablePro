@@ -20,6 +20,7 @@ use tablepro_test_support::{ConnectionScript, FakeReply, StreamEnd};
 use super::*;
 use crate::services::grid::RowSnapshot;
 use crate::test_support::{FakeSession, descendants, finish_on_main, first_descendant_of_type, wait_until};
+use crate::ui::export::export_failure_text::tests::details_button;
 use crate::ui::export::{AbortOutcome, ExpectedRows, ExportFormat, ExportOperationsButton, RowFormat, TableExport};
 use crate::workspace::{InhibitTarget, WorkOutcome, answer, visible_alert};
 
@@ -113,6 +114,20 @@ impl Harness {
         finish_on_main(WAIT, handle.outcome())
             .expect("the export to end")
             .expect("an outcome")
+    }
+
+    /// The alert behind the failure toast's Details, which nothing opens
+    /// but the user.
+    fn failure_details(&self) -> adw::AlertDialog {
+        let details = details_button(&self.window);
+        crate::test_support::drain_main_context();
+        assert!(
+            visible_alert(&self.window).is_none(),
+            "a failed export put an alert over the user's work"
+        );
+        details.emit_clicked();
+        wait_until(WAIT, || visible_alert(&self.window).is_some()).expect("the Details");
+        visible_alert(&self.window).expect("the Details")
     }
 }
 
@@ -346,7 +361,7 @@ fn editor_all_rows_export_uses_user_sql_read() {
 }
 
 #[gtk4::test]
-fn editor_all_rows_multiple_result_sets_presents_alert() {
+fn editor_all_rows_multiple_result_sets_says_why_in_its_details() {
     let harness = Harness::new();
     let path = harness.path("rows.csv");
     let mut events = streamed(1, 3);
@@ -368,9 +383,8 @@ fn editor_all_rows_multiple_result_sets_presents_alert() {
         ),
         "{outcome:?}"
     );
-    wait_until(WAIT, || visible_alert(&harness.window).is_some()).expect("the alert");
-    let alert = visible_alert(&harness.window).expect("the alert");
-    assert_eq!(alert.heading().as_deref(), Some("Couldn't Export"));
+    let alert = harness.failure_details();
+    assert_eq!(alert.heading().as_deref(), Some("Could Not Export"));
     assert!(alert.body().contains("more than one result"), "{}", alert.body());
     assert!(!path.exists(), "the failed export left its file");
 }
@@ -451,8 +465,7 @@ fn a_statement_with_no_result_set_says_it_returned_no_rows() {
         ),
         "{outcome:?}"
     );
-    wait_until(WAIT, || visible_alert(&harness.window).is_some()).expect("the alert");
-    let body = visible_alert(&harness.window).expect("the alert").body();
+    let body = harness.failure_details().body();
     assert!(body.contains("returned no rows to export"), "{body}");
     assert!(!path.exists(), "the empty export left its file");
 }
@@ -480,8 +493,7 @@ fn a_rerun_refused_as_a_write_says_export_all_only_reads() {
         panic!("{outcome:?}");
     };
     assert_eq!(error.category(), Some(ErrorCategory::ReadOnly));
-    wait_until(WAIT, || visible_alert(&harness.window).is_some()).expect("the alert");
-    let body = visible_alert(&harness.window).expect("the alert").body();
+    let body = harness.failure_details().body();
     assert!(
         body.starts_with("Export All only runs statements that read data."),
         "{body}"
@@ -648,7 +660,7 @@ fn a_tab_hears_how_its_export_ended_once_it_settled() {
 }
 
 #[gtk4::test]
-fn failed_export_presents_alert() {
+fn a_failed_export_says_so_in_a_toast_and_why_in_its_details() {
     let harness = Harness::new();
     let path = harness.path("missing").join("rows.csv");
 
@@ -664,9 +676,8 @@ fn failed_export_presents_alert() {
         ),
         "{outcome:?}"
     );
-    wait_until(WAIT, || visible_alert(&harness.window).is_some()).expect("the alert");
-    let alert = visible_alert(&harness.window).expect("the alert");
-    assert_eq!(alert.heading().as_deref(), Some("Couldn't Export"));
+    let alert = harness.failure_details();
+    assert_eq!(alert.heading().as_deref(), Some("Could Not Export"));
     assert!(alert.body().contains("rows.csv"), "{}", alert.body());
 }
 
@@ -752,7 +763,7 @@ fn a_second_export_to_a_file_being_written_is_refused() {
     );
     let text = std::fs::read_to_string(&path).expect("the export");
     assert_eq!(text.lines().count(), 10_001);
-    let alert = visible_alert(&harness.window).expect("the alert");
+    let alert = harness.failure_details();
     assert_eq!(
         alert.body(),
         "An export to rows.csv is already running. Wait for it to finish, or export to another file."
@@ -805,7 +816,7 @@ fn an_image_is_written_whole_and_reported() {
         .item(0)
         .and_downcast::<ExportJobItem>()
         .expect("a job");
-    assert!(listed.is_whole_file());
+    assert_eq!(listed.kind(), ExportJobKind::WholeFile);
     let outcome = harness.finish(handle);
 
     assert!(matches!(outcome, ExportOutcome::Saved), "{outcome:?}");
@@ -837,8 +848,8 @@ fn an_image_that_could_not_be_drawn_leaves_no_file_and_says_why() {
         "{outcome:?}"
     );
     assert!(!path.exists(), "a half-made image was left behind");
-    let alert = visible_alert(&harness.window).expect("an alert");
-    assert!(alert.body().contains("couldn't be drawn"), "{}", alert.body());
+    let alert = harness.failure_details();
+    assert!(alert.body().contains("couldn’t be drawn"), "{}", alert.body());
 }
 
 #[gtk4::test]
@@ -874,4 +885,78 @@ fn a_window_closing_while_an_image_writes_asks_first() {
 
     assert!(matches!(outcome, ExportOutcome::Stopped(_)), "{outcome:?}");
     assert!(!path.exists(), "a stopped image was left behind");
+}
+
+fn backup(harness: &Harness, reply: FakeReply<()>) -> (FakeSession, BackupJob) {
+    let fake = harness.scripted(FakeReply::UntilStopped, |script| {
+        script.backup_to_file.always(reply);
+    });
+    let path = harness.path("shop.db");
+    let job = BackupJob {
+        destination: gio::File::for_path(&path),
+        path,
+        session: fake.session.clone(),
+    };
+    (fake, job)
+}
+
+#[gtk4::test]
+fn a_backup_is_held_while_it_runs_and_reported() {
+    let harness = Harness::new();
+    let (_fake, job) = backup(&harness, FakeReply::ok(()));
+
+    let handle = harness.ledger.begin_backup(job).expect("started");
+    assert_eq!(harness.hold.live(), 1, "the backup was not held");
+    let outcome = harness.finish(handle);
+
+    assert!(matches!(outcome, ExportOutcome::BackedUp), "{outcome:?}");
+    wait_until(WAIT, || harness.hold.live() == 0).expect("the hold to end");
+    assert_eq!(harness.ledger.jobs().n_items(), 0);
+}
+
+#[gtk4::test]
+fn a_running_backup_is_called_one_and_stops() {
+    let harness = Harness::new();
+    let (fake, job) = backup(&harness, FakeReply::UntilStopped);
+    let button = ExportOperationsButton::default();
+    button.bind(&harness.ledger.jobs());
+
+    let handle = harness.ledger.begin_backup(job).expect("started");
+    let row = button.job_list().row_at_index(0).expect("the backup's row");
+    let stop = first_descendant_of_type::<gtk::Button>(&row).expect("the stop button");
+    assert_eq!(stop.tooltip_text().as_deref(), Some("Stop Backup"));
+    let prompt = harness.ledger.blocking().expect("a running backup blocks the close");
+    assert_eq!(prompt.heading, "Stop Backups?");
+    assert_eq!(
+        prompt.body,
+        "1 backup is still running. Stopping it saves no new backup."
+    );
+    wait_until(WAIT, || fake.connection.observed_cancels("backup_to_file").len() == 1).expect("the copy to start");
+    stop.emit_clicked();
+    let outcome = harness.finish(handle);
+
+    assert!(matches!(outcome, ExportOutcome::StoppedBackup), "{outcome:?}");
+    assert_eq!(harness.ledger.blocking(), None);
+}
+
+#[gtk4::test]
+fn a_close_with_an_export_and_a_backup_says_what_becomes_of_each() {
+    let harness = Harness::new();
+    let (_fake, copying) = backup(&harness, FakeReply::UntilStopped);
+    let backed_up = harness.ledger.begin_backup(copying).expect("started");
+    let exported = harness
+        .ledger
+        .begin(job(&harness.path("rows.csv"), 10_000))
+        .expect("started");
+
+    let prompt = harness.ledger.blocking().expect("both block the close");
+    assert_eq!(prompt.heading, "Stop Exports and Backups?");
+    assert_eq!(
+        prompt.body,
+        "Exports and backups are still running. Stopping them leaves exported files unfinished and saves no new backup."
+    );
+    finish_on_main(WAIT, harness.ledger.stop()).expect("the stop to settle");
+
+    assert!(matches!(harness.finish(backed_up), ExportOutcome::StoppedBackup));
+    assert!(matches!(harness.finish(exported), ExportOutcome::Stopped(_)));
 }

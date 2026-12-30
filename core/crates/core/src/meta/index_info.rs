@@ -6,6 +6,9 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexInfo {
     pub name: String,
+    /// The schema of an index that is not in its table's, which only
+    /// Oracle allows.
+    pub schema: Option<String>,
     pub keys: Vec<IndexKey>,
     pub unique: bool,
     /// The index behind the primary key. The column definition owns
@@ -16,6 +19,10 @@ pub struct IndexInfo {
     pub predicate: Option<String>,
     // Guaranteed only from fetch_table_definition; None for an index a constraint owns.
     pub definition: Option<String>,
+    /// What stands after the name of the constraint that owns the index,
+    /// as the server prints it: `EXCLUDE USING gist (during WITH &&)`.
+    /// Read with `definition`, and only from PostgreSQL.
+    pub constraint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,12 +73,14 @@ mod tests {
 
     fn index(keys: Vec<IndexKey>, unique: bool, predicate: Option<&str>) -> IndexInfo {
         IndexInfo {
+            schema: None,
             name: "idx".to_owned(),
             keys,
             unique,
             primary: false,
             predicate: predicate.map(str::to_owned),
             definition: None,
+            constraint: None,
         }
     }
 

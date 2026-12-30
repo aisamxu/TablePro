@@ -15,9 +15,12 @@ import Testing
 private final class MockPluginDriver: PluginDriverStub, @unchecked Sendable {
     var addColumnHandler: ((String, PluginColumnDefinition) -> String?)?
     var modifyColumnHandler: ((String, PluginColumnDefinition, PluginColumnDefinition) -> String?)?
+    var addColumnStatements: [String]?
+    var modifyColumnStatements: [String]?
     var dropColumnHandler: ((String, String) -> String?)?
     var addIndexHandler: ((String, PluginIndexDefinition) -> String?)?
     var dropIndexHandler: ((String, String) -> String?)?
+    var dropReadIndexHandler: ((PluginIndexDefinition) -> String?)?
     var modifyIndexHandler: ((String, String, PluginIndexDefinition) -> String?)?
     var addForeignKeyHandler: ((String, PluginForeignKeyDefinition) -> String?)?
     var dropForeignKeyHandler: ((String, String) -> String?)?
@@ -33,6 +36,17 @@ private final class MockPluginDriver: PluginDriverStub, @unchecked Sendable {
         modifyColumnHandler?(table, oldColumn, newColumn)
     }
 
+    func generateAddColumnStatements(table: String, schema: String?, column: PluginColumnDefinition) -> [String]? {
+        addColumnStatements ?? generateAddColumnSQL(table: table, column: column).map { [$0] }
+    }
+
+    func generateModifyColumnStatements(
+        table: String, schema: String?, oldColumn: PluginColumnDefinition, newColumn: PluginColumnDefinition
+    ) -> [String]? {
+        modifyColumnStatements
+            ?? generateModifyColumnSQL(table: table, oldColumn: oldColumn, newColumn: newColumn).map { [$0] }
+    }
+
     func generateDropColumnSQL(table: String, columnName: String) -> String? {
         dropColumnHandler?(table, columnName)
     }
@@ -43,6 +57,10 @@ private final class MockPluginDriver: PluginDriverStub, @unchecked Sendable {
 
     func generateDropIndexSQL(table: String, indexName: String) -> String? {
         dropIndexHandler?(table, indexName)
+    }
+
+    func generateDropIndexSQL(table: String, schema: String?, index: PluginIndexDefinition) -> String? {
+        dropReadIndexHandler?(index) ?? generateDropIndexSQL(table: table, schema: schema, indexName: index.name)
     }
 
     func generateModifyIndexSQL(table: String, oldIndexName: String, newIndex: PluginIndexDefinition) -> String? {
@@ -127,6 +145,24 @@ struct SchemaStatementGeneratorPluginTests {
             onDelete: .cascade,
             onUpdate: .noAction
         )
+    }
+
+    // MARK: - Statements per request
+
+    @Test("Each statement a driver writes for a column goes out on its own")
+    func columnStatementsStaySeparate() throws {
+        let mock = MockPluginDriver()
+        mock.addColumnStatements = ["ADD a", "COMMENT a"]
+        mock.modifyColumnStatements = ["RENAME a", "ADD b NULL"]
+        let generator = SchemaStatementGenerator(tableName: "users", pluginDriver: mock)
+
+        let added = try generator.generate(changes: [.addColumn(makeColumn(name: "a"))])
+        #expect(added.map(\.sql) == ["ADD a;", "COMMENT a;"])
+        let modified = try generator.generate(changes: [
+            .modifyColumn(old: makeColumn(name: "a"), new: makeColumn(name: "b"))
+        ])
+        #expect(modified.map(\.sql) == ["RENAME a;", "ADD b NULL;"])
+        #expect(Set(modified.map(\.description)).count == 1)
     }
 
     // MARK: - Nil Return Tests (plugin returns nil -> throws error)
@@ -240,6 +276,51 @@ struct SchemaStatementGeneratorPluginTests {
 
         #expect(stmts.count == 1)
         #expect(stmts[0].sql.contains("IF EXISTS"))
+    }
+
+    @Test("A dropped index reaches the driver with its constraint and directions, and keeps them when it is rebuilt")
+    func dropIndexKeepsWhatWasRead() throws {
+        let mock = MockPluginDriver()
+        mock.dropReadIndexHandler = { index in
+            "DROP \(index.isConstraint) \(index.schema ?? "").\(index.name)"
+        }
+        mock.addIndexHandler = { _, index in "ADD \(index.name) \(index.descendingColumns ?? []) \(index.isConstraint)" }
+        let read = PluginIndexInfo(
+            name: "UQ_A", columns: ["PRICE", "MADE"], isUnique: true, expressions: nil, includedColumns: nil,
+            ddlMethodAndKeys: nil, ddlWhereClause: nil, isValid: nil, descendingColumns: ["MADE"], isConstraint: true,
+            schema: "OTHER"
+        )
+        let decoded = try JSONDecoder().decode(PluginIndexInfo.self, from: JSONEncoder().encode(read))
+        let index = EditableIndexDefinition.from(IndexInfo(decoded))
+        var renamed = index
+        renamed.name = "UQ_B"
+
+        let generator = SchemaStatementGenerator(tableName: "users", pluginDriver: mock)
+        #expect(try generator.generate(changes: [.deleteIndex(index)]).map(\.sql) == ["DROP true OTHER.UQ_A;"])
+        #expect(try generator.generate(changes: [.modifyIndex(old: index, new: renamed)]).map(\.sql) == [
+            "DROP true OTHER.UQ_A;", "ADD UQ_B [\"MADE\"] true;",
+        ])
+    }
+
+    @Test("A constraint on an index that isn't unique is still dropped as a constraint, and never by its index's name")
+    func dropUnvalidatedConstraint() throws {
+        let mock = MockPluginDriver()
+        mock.dropReadIndexHandler = { index in
+            index.isConstraint ? "DROP CONSTRAINT \(index.name)" : "DROP INDEX \(index.name)"
+        }
+        mock.addIndexHandler = { _, index in "ADD \(index.name) \(index.isConstraint)" }
+        let read = EditableIndexDefinition(
+            id: UUID(), name: "UQ_A", columns: ["X"], type: .btree, isUnique: false, isPrimary: false, comment: nil,
+            isConstraint: true
+        )
+        var edited = read
+        edited.columns = ["Y"]
+
+        let generator = SchemaStatementGenerator(tableName: "A", pluginDriver: mock)
+        #expect(try generator.generate(changes: [.deleteIndex(read)]).map(\.sql) == ["DROP CONSTRAINT UQ_A;"])
+        #expect(try generator.generate(changes: [.modifyIndex(old: read, new: edited)]).map(\.sql) == [
+            "DROP CONSTRAINT UQ_A;", "ADD UQ_A false;",
+        ])
     }
 
     @Test("Add foreign key uses plugin SQL when provided")

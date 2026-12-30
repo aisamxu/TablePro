@@ -2,6 +2,7 @@
 //! tab. Every statement projects built-in types only, so none of them
 //! makes tokio-postgres look a type up with a named statement.
 
+mod cockroach;
 mod database_choices;
 mod definitions;
 mod estimate;
@@ -9,6 +10,7 @@ mod foreign_keys;
 mod identity;
 mod indexes;
 mod objects;
+mod partitioning;
 mod table_info;
 
 pub(crate) use database_choices::database_choices;
@@ -101,16 +103,28 @@ pub(crate) async fn fetch_table_definition(
     // Every query is sent before the first answer is awaited, so all of
     // them run inside the flight's transaction, ahead of its COMMIT.
     let params = [relation];
-    let (columns, primary_key, mut indexes, mut statements, foreign_keys, inbound_foreign_keys) = futures_util::try_join!(
+    let (
+        columns,
+        primary_key,
+        mut indexes,
+        mut statements,
+        mut constraints,
+        foreign_keys,
+        inbound_foreign_keys,
+        partitioning,
+    ) = futures_util::try_join!(
         column_rows(client, release, relation),
         text_rows(client, PRIMARY_KEY_NAME_SQL, &params),
         fetch_indexes(client, release, relation),
-        indexes::fetch_index_statements(client, relation),
+        indexes::fetch_index_statements(client, release, relation),
+        indexes::fetch_index_constraints(client, relation),
         fetch_foreign_keys(client, release, relation),
         fetch_inbound_foreign_keys(client, release, relation),
+        partitioning::fetch_partitioning(client, relation),
     )?;
     for index in &mut indexes {
         index.definition = statements.remove(&index.name);
+        index.constraint = constraints.remove(&index.name);
     }
     let primary_key = primary_key
         .first()
@@ -122,6 +136,11 @@ pub(crate) async fn fetch_table_definition(
             })
         })
         .transpose()?;
+    // PostgreSQL has no statement that prints a table's own DDL.
+    let source = match release.is_cockroach() {
+        true => cockroach::table_source(client, relation).await?,
+        false => None,
+    };
     Ok(TableDefinition {
         table: table.clone(),
         columns: columns.iter().map(column_definition).collect(),
@@ -129,9 +148,9 @@ pub(crate) async fn fetch_table_definition(
         indexes,
         foreign_keys,
         inbound_foreign_keys,
-        // PostgreSQL has no statement that prints a table's own DDL.
-        source: None,
+        source,
         options: None,
+        partitioning,
     })
 }
 
@@ -201,11 +220,16 @@ mod tests {
             ("identity", identity::IDENTITY_SQL),
             ("indexes", indexes::INDEXES_SQL),
             ("index statements", indexes::INDEX_STATEMENTS_SQL),
+            ("index constraints", indexes::INDEX_CONSTRAINTS_SQL),
+            ("partitioning", partitioning::PARTITIONING_SQL),
             ("estimate", estimate::ESTIMATE_SQL),
+            ("CockroachDB table name", cockroach::TABLE_NAME_SQL),
+            ("CockroachDB comment", cockroach::COMMENT_SQL),
             ("table info", table_info::TABLE_INFO_SQL),
             ("primary key", PRIMARY_KEY_NAME_SQL),
             ("columns", COLUMNS_SQL),
             ("result origin", crate::editor::ORIGIN_SQL),
+            ("cockroach result origin", crate::editor::COCKROACH_ORIGIN_SQL),
             ("dump schemas", dump::SCHEMAS_SQL),
             ("dump extensions", dump::EXTENSIONS_SQL),
             ("dump collations", dump::COLLATIONS_SQL),
@@ -258,6 +282,8 @@ mod tests {
             (12, ["a.attgenerated"].as_slice()),
             (13, ["t.tgparentid"].as_slice()),
             (14, ["a.attcompression", "p.prosqlbody"].as_slice()),
+            (15, ["c.confdelsetcols"].as_slice()),
+            (18, ["c.conenforced", "c.conperiod"].as_slice()),
         ];
         for release in SUPPORTED {
             for (name, sql) in catalog_statements(release) {

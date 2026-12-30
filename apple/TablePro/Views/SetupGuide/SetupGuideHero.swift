@@ -44,10 +44,7 @@ internal struct SetupGuideHero: View {
                 .foregroundStyle(.tint)
                 .frame(width: 56, height: 56, alignment: .leading)
         } else {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 64, height: 64)
+            AppIconImage(size: 64)
         }
     }
 
@@ -62,7 +59,7 @@ internal struct SetupGuideHero: View {
     static func title(of step: SetupGuideStep) -> String {
         switch step {
         case .origin: String(localized: "Welcome to TablePro")
-        case .import: String(localized: "Import from Other Apps")
+        case .import: String(localized: "Import from Another App")
         case .firstConnection: String(localized: "First Connection")
         case .options: String(localized: "Appearance and Keys")
         case .signIn: String(localized: "Sign In to TablePro")

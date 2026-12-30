@@ -72,6 +72,18 @@ private final class ByteExactCatalog: PluginExportDataSource, @unchecked Sendabl
         return answer
     }
 
+    // The columns each streamed table said its file leaves out, so a test sees what the host would not count.
+    var unwrittenColumns: [[String]] {
+        lock.withLock { streamedUnwritten }
+    }
+
+    private var streamedUnwritten: [[String]] = []
+
+    func streamRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        lock.withLock { streamedUnwritten.append(object.unwrittenColumns) }
+        return streamRows(table: object.name, databaseName: object.databaseName)
+    }
+
     func streamRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
         let names = relation(table, in: databaseName)?.columns.map(\.name) ?? []
         return AsyncThrowingStream { continuation in
@@ -306,6 +318,20 @@ struct ExportUnicodeNameTests {
         #expect(output.text.contains("pg_get_serial_sequence('\"app\".\"orders\"', 'id')"))
     }
 
+    @Test("A column group answer with no table in it reads each table alone, so a generated column is left out")
+    func emptyColumnGroupReadsEachTableAlone() async throws {
+        let source = ByteExactCatalog([
+            Relation(schema: "app", name: "orders", columns: [
+                column("id"), PluginColumnInfo(name: "total", dataType: "integer", isGenerated: true),
+            ]),
+        ])
+        source.columnGroupAnswer = [:]
+        let output = try await dump([table("orders", in: "app")], from: source)
+
+        #expect(source.calls == ["all columns app", "columns orders"])
+        #expect(output.text.contains("INSERT INTO \"app\".\"orders\" (\"id\") VALUES"))
+    }
+
     @Test("A column group answer holding a name in another Unicode form reads that table alone")
     func otherSpellingInAColumnAnswerReadsAlone() async throws {
         let source = ByteExactCatalog([
@@ -409,6 +435,8 @@ struct ExportUnicodeNameTests {
         let output = try await dump([table("t", in: "uni")], from: source)
 
         #expect(count("INSERT INTO \"uni\".\"t\" (\"id\", \"\(composedAcute)\") VALUES", in: output.text) == 1)
+        // The source counts unreadable text in what it hands over, so it hears which column the INSERTs leave out.
+        #expect(source.unwrittenColumns == [[decomposedAcute]])
     }
 
     @Test("Two keys of one table whose names differ only in Unicode form are each added")

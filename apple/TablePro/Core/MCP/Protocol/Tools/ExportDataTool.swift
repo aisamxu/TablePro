@@ -63,6 +63,10 @@ public struct ExportDataTool: MCPToolImplementation {
                 String(localized: "Why rows were left out, when the size limit left them out"),
                 of: MCPToolSchema.stringItem
             ),
+            "warnings": MCPToolSchema.array(
+                String(localized: "Per export, how many values hold text the server sent in a form that could not be read"),
+                of: MCPToolSchema.stringItem
+            ),
             "path": MCPToolSchema.string(String(localized: "File that was written, when output_path was given")),
             "exports": MCPToolSchema.array(
                 String(localized: "One entry per query or table"),
@@ -169,10 +173,11 @@ public struct ExportDataTool: MCPToolImplementation {
             connectionId: connectionId,
             services: services
         )
-        let statements = try await Self.boundByDriver(
-            built, maxRows: maxRows, scope: scope, meta: meta, services: services
+        let statements = try await Self.settledByDriver(
+            built, format: format, maxRows: maxRows, scope: scope, meta: meta, services: services
         )
         let classifications = try Self.classify(statements, meta: meta, context: context)
+        sqlDialect?.typedLiteral = try await services.connectionBridge.literalWriter(for: connectionId)
 
         var exports: [JsonValue] = []
         var documents: [String] = []
@@ -180,6 +185,7 @@ public struct ExportDataTool: MCPToolImplementation {
         var anyTruncated = false
         // Every table of the call shares one answer, so each gets what the ones before it left.
         var budget = ExternalAnswerBudget.export
+        let unreadableText = UnreadableTextTally(databaseType: meta.databaseType)
 
         let operationLabel = String(localized: "an export")
         let (planned, consent) = try await Self.plan(
@@ -224,6 +230,7 @@ public struct ExportDataTool: MCPToolImplementation {
                 dialect: sqlDialect
             )
 
+            unreadableText.record(result.rows.prefix(maxRows), table: statement.label)
             totalRows += rowCount
             anyTruncated = anyTruncated || isTruncated
             documents.append(document)
@@ -245,10 +252,8 @@ public struct ExportDataTool: MCPToolImplementation {
             "is_truncated": .bool(anyTruncated),
             "exports": .array(exports)
         ]
-        let notes = budget.notes
-        if !notes.isEmpty {
-            payload["notes"] = .array(notes.map(JsonValue.string))
-        }
+        payload["notes"] = Self.lines(budget.notes)
+        payload["warnings"] = Self.lines(unreadableText.warnings())
 
         guard let destination else {
             return .structured(.object(payload))
@@ -272,6 +277,11 @@ public struct ExportDataTool: MCPToolImplementation {
                 )
             ]
         )
+    }
+
+    // Nil for none, which leaves the key out of the payload.
+    private static func lines(_ texts: [String]) -> JsonValue? {
+        texts.isEmpty ? nil : .array(texts.map(JsonValue.string))
     }
 
     // Every statement planned before any runs, so one elicitation lists them all.
@@ -328,6 +338,45 @@ public struct ExportDataTool: MCPToolImplementation {
         }
     }
 
+    private static func settledByDriver(
+        _ statements: [ExportStatement],
+        format: MCPExportFormat,
+        maxRows: Int,
+        scope: DatabaseScope,
+        meta: ToolConnectionMetadata,
+        services: MCPToolServices
+    ) async throws -> [ExportStatement] {
+        let named = try await namingColumns(
+            statements, format: format, maxRows: maxRows, scope: scope, meta: meta, services: services
+        )
+        return try await boundByDriver(named, maxRows: maxRows, scope: scope, meta: meta, services: services)
+    }
+
+    // A whole table is labelled by its name, and only a connection can say whether `SELECT *` returns what the format
+    // writes.
+    private static func namingColumns(
+        _ statements: [ExportStatement],
+        format: MCPExportFormat,
+        maxRows: Int,
+        scope: DatabaseScope,
+        meta: ToolConnectionMetadata,
+        services: MCPToolServices
+    ) async throws -> [ExportStatement] {
+        var named = statements
+        for index in named.indices where named[index].unlimitedSelect != nil {
+            let table = named[index].label
+            do {
+                guard let columns = try await services.connectionBridge.exportedColumnNames(
+                    in: table, scope: scope, forInserts: format == .sql
+                ) else { continue }
+                named[index] = try tableStatement(table, columns: columns, maxRows: maxRows, databaseType: meta.databaseType)
+            } catch {
+                throw ToolQueryExecutor.translate(error, secrets: meta.redactionSecrets)
+            }
+        }
+        return named
+    }
+
     // The row limit's spelling can depend on the server release, which only the connected driver knows.
     private static func boundByDriver(
         _ statements: [ExportStatement],
@@ -376,40 +425,53 @@ public struct ExportDataTool: MCPToolImplementation {
         guard let tables, !tables.isEmpty else {
             throw MCPToolExecutionError.invalidArgument(String(localized: "Pass at least one table."))
         }
-        let dialect = try? resolveSQLDialect(for: meta.databaseType)
-        guard let dialect else {
+        return try tables.map { try tableStatement($0, maxRows: maxRows, databaseType: meta.databaseType) }
+    }
+
+    // `columns` names what to read where `*` would leave some out.
+    static func tableStatement(
+        _ table: String,
+        columns: [String]? = nil,
+        maxRows: Int,
+        databaseType: DatabaseType
+    ) throws -> ExportStatement {
+        guard let dialect = try? resolveSQLDialect(for: databaseType) else {
             throw MCPToolExecutionError.unsupported(
                 String(localized: "This engine has no SQL dialect, so tables cannot be selected generically.")
             )
         }
-        let quoter = quoteIdentifierFromDialect(dialect, databaseType: meta.databaseType)
-        return try tables.map { table in
-            try validateTableName(table)
-            let quoted = table
-                .split(separator: ".", omittingEmptySubsequences: true)
-                .map { quoter(String($0)) }
-                .joined(separator: ".")
-            return ExportStatement(
-                label: table,
-                sql: limitedSelect(from: quoted, limit: maxRows + 1, style: dialect.autoLimitStyle),
-                masking: .table(table),
-                unlimitedSelect: "SELECT * FROM \(quoted)"
-            )
-        }
+        try validateTableName(table)
+        let quoter = quoteIdentifierFromDialect(dialect, databaseType: databaseType)
+        let quoted = table
+            .split(separator: ".", omittingEmptySubsequences: true)
+            .map { quoter(String($0)) }
+            .joined(separator: ".")
+        let list = columns?.map(quoter).joined(separator: ", ") ?? "*"
+        return ExportStatement(
+            label: table,
+            sql: limitedSelect(list, from: quoted, limit: maxRows + 1, style: dialect.autoLimitStyle),
+            masking: .table(table),
+            unlimitedSelect: "SELECT \(list) FROM \(quoted)"
+        )
     }
 
-    static func limitedSelect(from quotedTable: String, limit: Int, style: AutoLimitStyle) -> String {
+    static func limitedSelect(
+        _ columns: String = "*",
+        from quotedTable: String,
+        limit: Int,
+        style: AutoLimitStyle
+    ) -> String {
         switch style {
         case .top:
-            return "SELECT TOP \(limit) * FROM \(quotedTable)"
+            return "SELECT TOP \(limit) \(columns) FROM \(quotedTable)"
         case .fetchFirst:
-            return "SELECT * FROM \(quotedTable) FETCH FIRST \(limit) ROWS ONLY"
+            return "SELECT \(columns) FROM \(quotedTable) FETCH FIRST \(limit) ROWS ONLY"
         case .limit:
-            return "SELECT * FROM \(quotedTable) LIMIT \(limit)"
+            return "SELECT \(columns) FROM \(quotedTable) LIMIT \(limit)"
         case .none:
-            return "SELECT * FROM \(quotedTable)"
+            return "SELECT \(columns) FROM \(quotedTable)"
         @unknown default:
-            return "SELECT * FROM \(quotedTable)"
+            return "SELECT \(columns) FROM \(quotedTable)"
         }
     }
 
@@ -425,6 +487,7 @@ public struct ExportDataTool: MCPToolImplementation {
             format: format,
             label: label,
             columns: result.columns,
+            columnTypeNames: result.columnTypes.map(\.rawType),
             rows: MCPExportValue.rows(of: result, limit: rowLimit, family: SQLTypeFamily.of(databaseType)),
             dialect: dialect
         )
@@ -434,6 +497,7 @@ public struct ExportDataTool: MCPToolImplementation {
         format: MCPExportFormat,
         label: String,
         columns: [String],
+        columnTypeNames: [String?] = [],
         rows: [[MCPExportValue]],
         dialect: MCPSqlExportDialect?
     ) -> String {
@@ -447,6 +511,7 @@ public struct ExportDataTool: MCPToolImplementation {
             return MCPSqlExportWriter.write(
                 table: label,
                 columns: columns,
+                columnTypeNames: columnTypeNames,
                 rows: rows,
                 dialect: dialect
             )

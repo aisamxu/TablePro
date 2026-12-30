@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use tablepro_core::column::{ColumnDefault, ColumnInfo, ColumnType, SqlExpression};
 use tablepro_core::ddl::{
-    CollationName, ColumnAttributes, ColumnDefinition, GeneratedColumn, GeneratedStorage, IdentityStyle,
-    InboundForeignKey, OutboundForeignKey, PrimaryKeyConstraint, ReferentialAction, SchemaObjectKind,
+    CollationName, ColumnAttributes, ColumnDefinition, ForeignKeyDetails, GeneratedColumn, GeneratedStorage,
+    IdentityStyle, InboundForeignKey, OutboundForeignKey, PrimaryKeyConstraint, ReferentialAction, SchemaObjectKind,
     SchemaObjectSource, TableDefinition, TableSource,
 };
 use tablepro_core::edit::parse_literal_text;
@@ -373,6 +373,7 @@ pub(crate) fn fetch_indexes(
     let mut indexes: Vec<IndexInfo> = key_constraints(link, catalog, table, budget)?
         .into_iter()
         .map(|(name, kind, columns)| IndexInfo {
+            schema: None,
             name,
             keys: columns
                 .into_iter()
@@ -385,6 +386,7 @@ pub(crate) fn fetch_indexes(
             primary: kind == "PRIMARY KEY",
             predicate: None,
             definition: None,
+            constraint: None,
         })
         .collect();
     let columns: HashSet<String> = fetch_columns(link, catalog, table, budget)?
@@ -405,6 +407,7 @@ pub(crate) fn fetch_indexes(
     let target = format!("{}.{}.{}", quote(catalog), quote(schema_of(table)), quote(&table.name));
     indexes.extend(rows.iter().map(|row| {
         IndexInfo {
+            schema: None,
             name: text(row, 0),
             keys: split_names(&text(row, 3))
                 .iter()
@@ -414,6 +417,7 @@ pub(crate) fn fetch_indexes(
             primary: flag(row, 2),
             predicate: None,
             definition: statement(&text(row, 4)).and_then(|sql| on_own_table(&sql, &target)),
+            constraint: None,
         }
     }));
     Ok(indexes)
@@ -515,6 +519,7 @@ pub(crate) fn fetch_foreign_keys(
                 ref_columns: split_names(&take(&mut row, 3)),
                 on_delete: Some(ReferentialAction::NoAction),
                 on_update: Some(ReferentialAction::NoAction),
+                details: ForeignKeyDetails::NONE,
             })
         })
         .collect()
@@ -790,6 +795,7 @@ pub(crate) fn fetch_table_definition(
         inbound_foreign_keys: inbound_foreign_keys(link, catalog, table, budget)?,
         source,
         options: None,
+        partitioning: None,
     })
 }
 

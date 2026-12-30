@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use tablepro_core::credentials::{SecretError, SecretKind};
 use tablepro_core::sql_syntax::script::{OpenConstruct, ScriptDiagnostic};
 use tablepro_core::{
-    BusyReason, ConfigError, DriverError, ErrorCategory, LossPhase, NetworkEndpoint, ReadOnlyRefusal, ServerCode,
-    ServerDiagnostics, SshAlgorithmKind, SshDestinationPart, SshDestinationProblem, SshFailure, SshRuntimeDirProblem,
-    StatementOutcome, TimeoutPhase, TlsFailure, TransportError,
+    BusyReason, ConfigError, DriverError, ErrorCategory, LossPhase, NetworkEndpoint, ReadOnlyRefusal, RedirectProblem,
+    ServerCode, ServerDiagnostics, SshAlgorithmKind, SshDestinationPart, SshDestinationProblem, SshFailure,
+    SshRuntimeDirProblem, StatementOutcome, TimeoutPhase, TlsFailure, TransportError,
 };
 use tablepro_session::runtime::{TaskFailure, TaskPanic};
 use tablepro_session::{ConnectError, OperationError};
@@ -149,7 +149,14 @@ fn diagnostics_codes_rendered_per_engine() {
             "SQL Server error 2627",
         ),
         (ServerCode::ClickHouse { code: 60 }, "ClickHouse code 60"),
+        (ServerCode::Oracle { number: 942 }, "ORA-00942"),
         (ServerCode::Cql { code: 0x2200 }, "CQL error 0x2200"),
+        (
+            ServerCode::LibSql {
+                code: "SQLITE_CONSTRAINT".to_owned(),
+            },
+            "libSQL error SQLITE_CONSTRAINT",
+        ),
         (
             ServerCode::Sqlite {
                 primary: 19,
@@ -365,6 +372,21 @@ fn a_refused_connection_names_the_server_it_tried() {
     let message = driver_message(&DriverError::Transport(TransportError::Refused { endpoint }));
 
     assert!(message.contains("db.internal:5432"), "{message}");
+}
+
+#[test]
+fn a_redirect_that_was_not_followed_names_where_it_went() {
+    let redirected = |target: Option<&str>, problem| {
+        let target = target.map(|host| NetworkEndpoint::new(host, 1521).expect("an endpoint"));
+        driver_message(&DriverError::Transport(TransportError::Redirect { target, problem }))
+    };
+
+    for problem in [RedirectProblem::NotForwarded, RedirectProblem::NeedsTls] {
+        let message = redirected(Some("node2.internal"), problem);
+        assert!(message.contains("node2.internal:1521"), "{message}");
+    }
+    let unnamed = redirected(None, RedirectProblem::Unreadable);
+    assert_ne!(unnamed, redirected(None, RedirectProblem::TooMany));
 }
 
 #[test]
@@ -663,7 +685,10 @@ fn a_tls_failure_with_no_sentence_of_its_own_hides_the_librarys_text() {
     });
 
     assert_eq!(other, "The secure connection failed.");
-    assert_eq!(rejected, "The server ended the secure handshake.");
+    assert_eq!(
+        rejected,
+        "The server ended the secure handshake. It may require a client certificate."
+    );
 }
 
 #[test]
@@ -695,12 +720,22 @@ fn connect_error_text_covers_every_variant() {
         ConnectError::UnknownDriver("oracle".to_owned()),
         ConnectError::Cancelled,
         ConnectError::Panicked(TaskPanic::from_payload(Box::new("boom"))),
+        ConnectError::SupabaseDirectHost {
+            host: "db.abcdefghijklmnopqrst.supabase.co".to_owned(),
+            source: Box::new(DriverError::Transport(TransportError::Timeout {
+                phase: TimeoutPhase::Connect,
+            })),
+        },
     ];
 
     let messages: std::collections::HashSet<String> = errors.iter().map(connect_error_message).collect();
 
     assert_eq!(messages.len(), errors.len(), "two connect errors share a message");
     assert!(connect_error_message(&errors[3]).contains("oracle"));
+    let supabase = connect_error_message(&errors[6]);
+    assert!(supabase.contains("db.abcdefghijklmnopqrst.supabase.co"), "{supabase}");
+    assert!(supabase.contains("Session pooler"), "{supabase}");
+    assert!(supabase.contains("paused"), "{supabase}");
 }
 
 #[test]
@@ -827,8 +862,8 @@ fn a_refused_character_set_change_says_which_one() {
     let table = build_error_text(&BuildDdlError::Unsupported(DdlOperation::AlterTableOptions));
     let column = build_error_text(&BuildDdlError::Unsupported(DdlOperation::AlterColumnCollation));
 
-    assert!(table.contains("table's character set"), "{table}");
-    assert!(column.contains("column's character set"), "{column}");
+    assert!(table.contains("table’s character set"), "{table}");
+    assert!(column.contains("column’s character set"), "{column}");
 }
 
 #[test]
@@ -843,7 +878,7 @@ fn a_column_change_beside_a_convert_says_to_save_it_first() {
 
     assert_eq!(
         text,
-        "Column email can't be changed this way. Save column and primary key changes before converting existing \
+        "Column email can’t be changed this way. Save column and primary key changes before converting existing \
          columns."
     );
 }

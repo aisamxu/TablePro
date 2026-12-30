@@ -9,16 +9,28 @@ import TableProFFI
 // Settings > Account > Teams > a team: its end-to-end keys (core ADR 0056, Teams).
 internal struct TeamKeysPage: View {
     @StateObject private var model: TeamKeysModel
+    @StateObject private var encryption: TeamEncryptionModel
     @ObservedObject private var featureAccess = FeatureAccess.shared
     private let manage: URL?
     private let openPortal: (URL) -> Void
 
     init(team: TeamKeysTeam, manage: URL?, openPortal: @escaping (URL) -> Void) {
-        self.init(model: TeamKeysModel(team: team), manage: manage, openPortal: openPortal)
+        self.init(
+            model: TeamKeysModel(team: team),
+            encryption: TeamEncryptionModel(team: team),
+            manage: manage,
+            openPortal: openPortal
+        )
     }
 
-    init(model: @autoclosure @escaping () -> TeamKeysModel, manage: URL?, openPortal: @escaping (URL) -> Void) {
+    init(
+        model: @autoclosure @escaping () -> TeamKeysModel,
+        encryption: @autoclosure @escaping () -> TeamEncryptionModel,
+        manage: URL?,
+        openPortal: @escaping (URL) -> Void
+    ) {
         _model = StateObject(wrappedValue: model())
+        _encryption = StateObject(wrappedValue: encryption())
         self.manage = manage
         self.openPortal = openPortal
     }
@@ -48,53 +60,59 @@ internal struct TeamKeysPage: View {
         .task(id: signedInWithLicenseKey) {
             guard !signedInWithLicenseKey else { return }
             await model.refresh()
+            await encryption.refresh()
         }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .confirm(let member):
-                TeamMemberConfirmSheet(model: model, member: member)
+                TeamMemberConfirmSheet(model: model, member: member, opensLibrary: encryption.status.isOn)
             case .keyChange(let member):
-                TeamKeyChangeSheet(model: model, member: member)
+                TeamKeyChangeSheet(model: model, member: member, opensLibrary: encryption.status.isOn)
             case .heldRestart:
                 TeamRestartHeldSheet(model: model)
             case .restart:
-                TeamRestartSheet(model: model)
+                TeamRestartSheet(model: model, encryption: encryption)
             case .ownWords:
                 TeamOwnWordsSheet(model: model)
             }
         }
-        .alert(
-            model.failure?.title ?? "",
-            isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } }),
-            presenting: model.failure
-        ) { _ in
-            Button(String(localized: "OK")) {}
-        } message: { failure in
-            Text(failure.message)
+        .modifier(TeamEncryptionPresentations(model: encryption, openSeats: manage.map { url in { openPortal(url) } }))
+        .errorAlert($model.failure) { $0.presentation }
+        .messageAlert(isPresented: $model.asksRotation) { [model] in
+            .command(
+                String(localized: "Rotate the Team Key?"),
+                message: TeamKeysPresentation.rotationMessage(encrypted: encryption.status.isOn),
+                verb: String(localized: "Rotate")
+            ) {
+                Task { await model.rotate() }
+            }
         }
-        .confirmationDialog(
-            String(localized: "Rotate the team key?"),
-            isPresented: $model.asksRotation,
-            titleVisibility: .visible
-        ) {
-            Button(String(localized: "Rotate")) { Task { await model.rotate() } }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: {
-            Text("Every confirmed member gets the new key. New passwords for this team can be saved again once it is done.")
+        .messageAlert(isPresented: $model.asksRotationWithoutThem) { [model] in
+            let members = model.rotationWaitsFor
+            return .command(
+                String(format: String(localized: "Rotate the Team Key Without %@?"), TeamKeysPresentation.names(members)),
+                message: String(
+                    localized: """
+                        They can't open anything the team shares after this until an owner or admin confirms them again, which may \
+                        take a newer version of TablePro. Everyone else who is confirmed gets the new key.
+                        """
+                ),
+                verb: String(localized: "Rotate")
+            ) {
+                Task { await model.rotate(without: members.map(\.account)) }
+            }
         }
-        .confirmationDialog(
-            String(localized: "Confirm this device again?"),
-            isPresented: Binding(
-                get: { model.pendingReconfirm != nil },
-                set: { if !$0 { model.pendingReconfirm = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: model.pendingReconfirm
-        ) { _ in
-            Button(String(localized: "Rotate Team Key")) { Task { await model.rotate() } }
-            Button(String(localized: "Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text("Confirming it again rotates the team key. Every confirmed member, that device included, gets the new key.")
+        .messageAlert($model.pendingReconfirm) { [model] device in
+            .command(
+                device.deviceName.map { String(format: String(localized: "Confirm “%@” Again?"), $0) }
+                    ?? String(localized: "Confirm This Device Again?"),
+                message: String(
+                    localized: "Confirming it again rotates the team key. Every confirmed member, that device included, gets the new key."
+                ),
+                verb: String(localized: "Rotate Team Key")
+            ) {
+                Task { await model.rotate() }
+            }
         }
     }
 
@@ -120,7 +138,9 @@ internal struct TeamKeysPage: View {
 
     @ViewBuilder
     private var teamKeys: some View {
-        TeamKeyStatusSection(model: model)
+        TeamEncryptionSection(model: encryption)
+
+        TeamKeyStatusSection(model: model, encrypted: encryption.status.isOn)
 
         if !model.notices.isEmpty {
             TeamKeyNoticesSection(model: model)
@@ -146,6 +166,8 @@ internal struct TeamKeysPage: View {
 
 private struct TeamKeyStatusSection: View {
     @ObservedObject var model: TeamKeysModel
+    // Its library waits on the team key too, not only its passwords.
+    let encrypted: Bool
 
     var body: some View {
         Section(String(localized: "Team Key")) {
@@ -187,6 +209,13 @@ private struct TeamKeyStatusSection: View {
                 String(localized: "This team's keys ended on this Mac. An owner needs to create a new team and share its connections again."),
                 severity: .error
             )
+        case .updateNeeded:
+            actionRow(NoticeLabel(TeamKeysFailureText.updateNeeded), title: String(localized: "Check Again")) {
+                Task { await model.checkAgain() }
+            }
+            if model.checkedJustNow {
+                RecentCheckLabel(expired: model.forgetCheck)
+            }
         case .stoppedCatchUp(let version):
             NoticeLabel(stoppedText(version))
         case .restoreWait:
@@ -202,7 +231,9 @@ private struct TeamKeyStatusSection: View {
         case .noKeys(let canCreate):
             if canCreate {
                 actionRow(
-                    Text("This team has no keys yet. Create them to share passwords with the team end-to-end.")
+                    Text(verbatim: encrypted
+                        ? String(localized: "This team has no keys yet. Create them to share connections and queries with the team.")
+                        : String(localized: "This team has no keys yet. Create them to share passwords with the team end-to-end."))
                         .fixedSize(horizontal: false, vertical: true),
                     title: String(localized: "Create Team Keys")
                 ) { Task { await model.createKeys() } }
@@ -218,7 +249,9 @@ private struct TeamKeyStatusSection: View {
         case .noHolderLeft(let canRestart):
             if canRestart {
                 actionRow(
-                    NoticeLabel(String(localized: "No one on this team holds the current team key. Start it over to share passwords with the team again.")),
+                    NoticeLabel(encrypted
+                        ? String(localized: "No one on this team holds the current team key, so no one can open its library. Start it over to use it again.")
+                        : String(localized: "No one on this team holds the current team key. Start it over to share passwords with the team again.")),
                     title: String(localized: "Start Over…")
                 ) { model.sheet = .restart }
             } else {
@@ -240,16 +273,29 @@ private struct TeamKeyStatusSection: View {
             ) { model.sheet = .ownWords }
         case .rotationDue:
             actionRow(
-                NoticeLabel(String(localized: "A team key rotation is due. New passwords for this team wait until the key is rotated.")),
+                NoticeLabel(encrypted
+                    ? String(localized: "A team key change is due. Changes to this team's library go up once a computer that holds the key finishes it.")
+                    : String(localized: "A team key rotation is due. New passwords for this team wait until the key is rotated.")),
                 title: String(localized: "Rotate Team Key…")
             ) { model.asksRotation = true }
+        case .rotationWaits(let members):
+            if model.team.managesKeys {
+                actionRow(
+                    NoticeLabel(TeamKeysPresentation.rotationWaitsText(for: members)),
+                    title: String(localized: "Rotate Without Them…")
+                ) { model.asksRotationWithoutThem = true }
+            } else {
+                NoticeLabel(TeamKeysPresentation.rotationWaitsText(for: members))
+            }
         case .holder(let version):
             LabeledContent(String(localized: "Team key")) {
                 Text(String(format: String(localized: "Version %lld"), Int64(version)))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            Text("This Mac holds the team key and can share passwords with the team.")
+            Text(verbatim: encrypted
+                ? String(localized: "This Mac holds the team key and can open this team's library.")
+                : String(localized: "This Mac holds the team key and can share passwords with the team."))
                 .foregroundStyle(.secondary)
         }
     }
@@ -273,7 +319,7 @@ private struct TeamKeyStatusSection: View {
             Spacer(minLength: 12)
             Button(title, action: action)
                 .fixedSize()
-                .disabled(model.work != nil)
+                .disabled(model.work != nil || model.isChecking)
         }
     }
 }
@@ -355,7 +401,7 @@ private struct TeamStoppedDevicesSection: View {
         Section {
             ForEach(snapshot.stoppedDevices) { device in
                 SettingsRecordRow(title: title(device), subtitle: subtitle(device)) {
-                    if device.canReconfirm {
+                    if device.canReconfirm, !snapshot.needsUpdate {
                         Button(String(localized: "Confirm Again…")) { model.pendingReconfirm = device }
                             .fixedSize()
                             .disabled(model.work != nil)
@@ -365,10 +411,12 @@ private struct TeamStoppedDevicesSection: View {
         } header: {
             Text("Stopped Devices")
         } footer: {
-            Text("""
-                These devices couldn't verify a newer team key and stopped using it. An owner or admin who held the version a \
-                device stopped at confirms it again by rotating the key.
-                """)
+            FormFooter {
+                Text("""
+                    These devices couldn't verify a newer team key and stopped using it. An owner or admin who held the version a \
+                    device stopped at confirms it again by rotating the key.
+                    """)
+            }
         }
     }
 
@@ -411,7 +459,9 @@ private struct TeamCredentialsSection: View {
         } header: {
             Text("Credentials to Rotate")
         } footer: {
-            Text("Someone who left this team could read these before they left. Change them on the database servers, then save the new ones in TablePro.")
+            FormFooter {
+                Text("Someone who left this team could read these before they left. Change them on the database servers, then save the new ones in TablePro.")
+            }
         }
     }
 }

@@ -17,7 +17,11 @@ internal static partial class Mapping
             item.UpdatedBy,
             item.UpdatedAtMs is { } at ? DateTimeOffset.FromUnixTimeMilliseconds(at) : null,
             item.Connection is { } connection ? new TeamConnectionCopy(connection, item.FieldsJson) : null))],
-        team.SyncsPasswords);
+        team.SyncsPasswords,
+        team.Encryption is { } encryption ? Encryption(encryption) : null,
+        team.Access is { } access ? Access(access) : null,
+        checked((int)team.UnreadableItems),
+        checked((int)team.WaitingItems));
 
     public static TeamScopeStatus TeamStatus(Native.TeamScopeStatusInfo status) => new(
         status.TeamId,
@@ -145,8 +149,10 @@ internal static partial class Mapping
                 Native.MemberKeyStatusTag.AwaitingConfirmation => MemberKeyStatus.AwaitingConfirmation,
                 Native.MemberKeyStatusTag.Holder => MemberKeyStatus.Holder,
                 Native.MemberKeyStatusTag.Alert => MemberKeyStatus.Alert,
+                Native.MemberKeyStatusTag.UpdateNeeded => MemberKeyStatus.UpdateNeeded,
                 _ => MemberKeyStatus.NoKeys,
-            }))],
+            },
+            member.Holder))],
         [.. keys.Stopped.Select(stopped => new StoppedDevice(
             stopped.Account,
             stopped.Name,
@@ -159,6 +165,7 @@ internal static partial class Mapping
         SoleConfirmer = keys.SoleConfirmer,
         HoldersKnown = keys.HoldersKnown,
         RosterKnown = keys.RosterKnown,
+        NeedsUpdate = keys.NeedsUpdate,
     };
 
     private static TeamItemKind Kind(Native.TeamLibraryKindTag kind) => kind switch

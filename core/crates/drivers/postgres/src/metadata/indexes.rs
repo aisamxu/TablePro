@@ -4,12 +4,15 @@ use tablepro_core::DriverError;
 use tablepro_core::meta::{IndexInfo, IndexKey};
 use tokio_postgres::Client;
 
-use super::{decode_error, text_rows};
+use super::{cockroach, decode_error, text_rows};
 use crate::catalog_release::CatalogRelease;
 
 /// One row per key column, the INCLUDE columns past `indnkeyatts` left
 /// out. Attribute number 0 marks an expression, which only
-/// `pg_get_indexdef` can print.
+/// `pg_get_indexdef` can print. A key column's first option bit is DESC,
+/// which CockroachDB has too, without `pg_index_column_has_property`.
+/// CockroachDB lists an index it is still building, and a placeholder
+/// beside it, with no definition to print.
 pub(super) const INDEXES_SQL: &str = "\
 SELECT ic.relname::text,
        i.indisunique,
@@ -17,12 +20,14 @@ SELECT ic.relname::text,
        pg_catalog.pg_get_expr(i.indpred, i.indrelid)::text,
        a.attname::text,
        pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int4, true)::text,
-       COALESCE(pg_catalog.pg_index_column_has_property(i.indexrelid, k.ord::int4, 'desc'), false)
+       (k.option & 1::int2) = 1::int2
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
-CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+CROSS JOIN LATERAL ROWS FROM (pg_catalog.unnest(i.indkey::int2[]), pg_catalog.unnest(i.indoption::int2[]))
+     WITH ORDINALITY AS k(attnum, option, ord)
 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
 WHERE i.indrelid = $1::text::oid AND k.ord <= {i.indnkeyatts}
+  AND pg_catalog.pg_get_indexdef(i.indexrelid) IS NOT NULL
 ORDER BY ic.relname, k.ord";
 
 pub(crate) async fn fetch_indexes(
@@ -47,12 +52,14 @@ pub(crate) async fn fetch_indexes(
         match indexes.last_mut() {
             Some(index) if index.name == name => index.keys.push(key),
             _ => indexes.push(IndexInfo {
+                schema: None,
                 name,
                 keys: vec![key],
                 unique: row.try_get(1).map_err(&field)?,
                 primary: row.try_get(2).map_err(&field)?,
                 predicate: row.try_get(3).map_err(&field)?,
                 definition: None,
+                constraint: None,
             }),
         }
     }
@@ -79,10 +86,33 @@ WHERE i.indrelid = $1::text::oid
       WHERE c.conindid = i.indexrelid AND c.conrelid = i.indrelid AND c.contype IN ('p', 'u', 'x'))
   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid = i.indexrelid)";
 
-pub(super) async fn fetch_index_statements(
+/// The PRIMARY KEY, UNIQUE and EXCLUDE constraints as the server prints
+/// them, each by the name it shares with its index.
+pub(super) const INDEX_CONSTRAINTS_SQL: &str = "\
+SELECT c.conname::text, pg_catalog.pg_get_constraintdef(c.oid)::text
+FROM pg_catalog.pg_constraint c
+WHERE c.conrelid = $1::text::oid AND c.contype IN ('p', 'u', 'x')";
+
+pub(super) async fn fetch_index_constraints(
     client: &Client,
     relation: &str,
 ) -> Result<HashMap<String, String>, DriverError> {
+    let field = decode_error("pg_constraint");
+    text_rows(client, INDEX_CONSTRAINTS_SQL, &[relation])
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0).map_err(&field)?, row.try_get(1).map_err(&field)?)))
+        .collect()
+}
+
+pub(super) async fn fetch_index_statements(
+    client: &Client,
+    release: CatalogRelease,
+    relation: &str,
+) -> Result<HashMap<String, String>, DriverError> {
+    if release.is_cockroach() {
+        return cockroach::index_statements(client, relation).await;
+    }
     let field = decode_error("pg_index");
     text_rows(client, INDEX_STATEMENTS_SQL, &[relation])
         .await?

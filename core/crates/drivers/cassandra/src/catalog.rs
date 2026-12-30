@@ -333,23 +333,27 @@ fn primary_index(table: &CatalogTable, columns: &[ColumnRow]) -> Option<IndexInf
         })
         .collect();
     (!keys.is_empty()).then(|| IndexInfo {
+        schema: None,
         name: format!("{}_primary_key", table.name),
         keys,
         unique: true,
         primary: true,
         predicate: None,
         definition: None,
+        constraint: None,
     })
 }
 
 fn secondary_index(table: &CatalogTable, index: &IndexRow) -> IndexInfo {
     IndexInfo {
+        schema: None,
         name: index.name.clone(),
         keys: vec![index_key(&index.target)],
         unique: false,
         primary: false,
         predicate: None,
         definition: Some(create_index(table, index)),
+        constraint: None,
     }
 }
 
@@ -518,6 +522,7 @@ pub(crate) async fn fetch_table_definition(
             dependents,
         }),
         options: None,
+        partitioning: None,
     })
 }
 

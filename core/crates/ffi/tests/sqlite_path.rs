@@ -85,6 +85,7 @@ fn request(path: &Path, create: bool) -> FileOpenRequest {
         driver_id: None,
         read_only: false,
         create,
+        key: None,
     }
 }
 
@@ -157,12 +158,14 @@ fn free(cursor: u64) {
 }
 
 #[test]
-fn every_engine_of_the_first_release_is_listed_and_sqlite_opens_files() {
+fn every_engine_is_listed_and_sqlite_opens_files() {
     let drivers = core().drivers();
 
-    assert_eq!(drivers.len(), 10);
+    assert_eq!(drivers.len(), 12);
     let sqlite = drivers.iter().find(|driver| driver.id == "sqlite").unwrap();
-    assert!(matches!(&sqlite.endpoint, EndpointInfo::File { suffixes } if suffixes.contains(&"sqlite3".to_owned())));
+    assert!(
+        matches!(&sqlite.endpoint, EndpointInfo::File { suffixes, .. } if suffixes.contains(&"sqlite3".to_owned()))
+    );
 }
 
 #[tokio::test]
@@ -310,6 +313,7 @@ async fn a_new_file_never_replaces_one_made_after_the_path_was_checked() {
                     driver_id: Some(engine.to_owned()),
                     read_only: false,
                     create: true,
+                    key: None,
                 },
                 None,
             )
@@ -579,12 +583,52 @@ async fn a_run_reports_the_transaction_it_leaves_open() {
     };
 
     let (_, began, _) = run(&editor, "BEGIN", RunSettings::default()).await;
-    let lost = editor.is_lost();
+    let lost = editor.loss().is_some();
     let (_, rolled_back, _) = run(&editor, "ROLLBACK", RunSettings::default()).await;
 
     assert_eq!(finished(&began), TransactionStateTag::InTransaction);
     assert_eq!(finished(&rolled_back), TransactionStateTag::Idle);
     assert!(!lost);
+}
+
+#[tokio::test]
+async fn a_check_of_a_live_session_leaves_its_open_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session, editor) = fixture(dir.path()).await;
+    run(&editor, "BEGIN", RunSettings::default()).await;
+    run(
+        &editor,
+        "INSERT INTO people (name) VALUES ('Linus')",
+        RunSettings::default(),
+    )
+    .await;
+
+    session.check_connection();
+    session.reachability(false);
+    let changed = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.health_change(SessionHealthTag::Online, None),
+    )
+    .await;
+    let (_, kept, _) = run(
+        &editor,
+        "DELETE FROM people WHERE name = 'Linus'",
+        RunSettings::default(),
+    )
+    .await;
+
+    assert!(changed.is_err(), "the session did not stay online: {changed:?}");
+    assert!(editor.loss().is_none());
+    assert!(
+        matches!(
+            kept.last(),
+            Some(RunEvent::Finished {
+                transaction: TransactionStateTag::InTransaction,
+                ..
+            })
+        ),
+        "{kept:?}"
+    );
 }
 
 #[tokio::test]

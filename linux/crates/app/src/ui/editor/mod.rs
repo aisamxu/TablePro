@@ -11,9 +11,9 @@ mod editor_session_slot;
 mod editor_view;
 mod find_bar;
 mod find_state;
-mod format_plan;
 mod imp;
 mod inline_suggestion;
+pub(crate) mod query_plan;
 mod result_editing;
 mod result_item;
 mod result_widgets;
@@ -24,7 +24,6 @@ mod run_scope;
 mod safe_mode_gate;
 mod script_runner;
 mod sidebar_policy;
-mod significant_tokens;
 mod sql_file;
 mod statement_cursor;
 mod tab_scope;
@@ -44,9 +43,13 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use sourceview5::prelude::*;
 use tablepro_core::dialect::SqlDialect;
+use tablepro_core::plan::ExplainVariant;
 use tablepro_core::sql_syntax::SqlGrammar;
+use tablepro_core::sql_syntax::format::format_script;
+use tablepro_core::sql_syntax::script::LexicalSettings;
 use tablepro_core::{ByteLimit, RowLimit, UserSql};
 use tablepro_session::runtime::{ProcessHold, Tasks};
+use tablepro_storage::query_history::RunSource;
 use tokio_util::sync::CancellationToken;
 
 use self::buffer_edit::{CursorAnchor, replace_all_undoable};
@@ -90,6 +93,8 @@ pub struct SqlEditorInit {
     pub hold: Rc<dyn ProcessHold>,
     pub close_timeout: Duration,
     pub snippets: Rc<SnippetLibrary>,
+    /// How Explain Query asks for a plan, `None` where the engine has none.
+    pub explain_variant: Option<&'static ExplainVariant>,
 }
 
 /// What one run sends, planned before Safe Mode asks about it, so the
@@ -100,6 +105,8 @@ struct PlannedRun {
     policy: tablepro_core::sql_syntax::script::BatchErrorPolicy,
     warnings: Vec<String>,
     grammar: SqlGrammar,
+    /// Set to ask for the statement's plan instead of running it.
+    explain: Option<&'static ExplainVariant>,
 }
 
 pub(crate) struct EditorDeps {
@@ -110,6 +117,7 @@ pub(crate) struct EditorDeps {
     hold: Rc<dyn ProcessHold>,
     close_timeout: Duration,
     snippets: Rc<SnippetLibrary>,
+    explain_variant: Option<&'static ExplainVariant>,
 }
 
 impl SqlEditor {
@@ -124,6 +132,7 @@ impl SqlEditor {
             hold: init.hold,
             close_timeout: init.close_timeout,
             snippets: init.snippets,
+            explain_variant: init.explain_variant,
         });
         let grammar = editor.grammar();
         let initial_text = init
@@ -271,19 +280,50 @@ impl SqlEditor {
         if self.is_running() {
             return;
         }
+        match self.statement_at_cursor() {
+            Some(statement) => self.execute(self.select_statement(&statement)),
+            None => self.say(&crate::i18n::gettext("No statement at the cursor.")),
+        }
+    }
+
+    /// Show the plan of the selection's first statement, or of the one the
+    /// cursor is in, without running it.
+    pub fn explain(&self) {
+        let Some(variant) = self.explain_variant().filter(|_| !self.is_running()) else {
+            return;
+        };
+        match self.first_selected_statement().or_else(|| self.statement_at_cursor()) {
+            Some(statement) => self.send(self.select_statement(&statement), Some(variant)),
+            None => self.say(&crate::i18n::gettext("No statement at the cursor.")),
+        }
+    }
+
+    fn explain_variant(&self) -> Option<&'static ExplainVariant> {
+        self.deps()?.explain_variant
+    }
+
+    fn first_selected_statement(&self) -> Option<(gtk4::TextIter, gtk4::TextIter)> {
+        let buffer = self.buffer();
+        let (start, end) = buffer.selection_bounds()?;
+        statement_cursor::first_statement_between(&buffer, &start, &end, self.grammar())
+    }
+
+    fn statement_at_cursor(&self) -> Option<(gtk4::TextIter, gtk4::TextIter)> {
         let buffer = self.buffer();
         let text = buffer_text(&buffer);
         let plan = statement_cursor::plan_for(&text, self.grammar());
         let cursor = usize::try_from(buffer.iter_at_mark(&buffer.get_insert()).offset()).unwrap_or_default();
-        let Some((start, end)) = statement_cursor::statement_bounds_at(&buffer, &plan, &text, cursor) else {
-            self.say(&crate::i18n::gettext("No statement at the cursor."));
-            return;
-        };
-        buffer.select_range(&start, &end);
-        self.execute(ScopedText {
-            text: buffer.text(&start, &end, false).to_string(),
+        statement_cursor::statement_bounds_at(&buffer, &plan, &text, cursor)
+    }
+
+    // Selected, so the user sees which of the buffer's statements is sent.
+    fn select_statement(&self, (start, end): &(gtk4::TextIter, gtk4::TextIter)) -> ScopedText {
+        let buffer = self.buffer();
+        buffer.select_range(start, end);
+        ScopedText {
+            text: buffer.text(start, end, false).to_string(),
             base_char: usize::try_from(start.offset()).unwrap_or_default(),
-        });
+        }
     }
 
     /// Reformat the buffer per statement, as one undo step, keeping the
@@ -299,8 +339,8 @@ impl SqlEditor {
         if !grammar.is_sql() {
             return;
         }
-        let settings = tablepro_core::sql_syntax::script::LexicalSettings::default_for(grammar);
-        let formatted = format_plan::format_script(&text, grammar, settings);
+        let settings = LexicalSettings::default_for(grammar);
+        let formatted = format_script(&text, grammar, settings);
         if formatted == text {
             return;
         }
@@ -431,12 +471,16 @@ impl SqlEditor {
     }
 
     fn execute(&self, scoped: ScopedText) {
+        self.send(scoped, None);
+    }
+
+    fn send(&self, scoped: ScopedText, explain: Option<&'static ExplainVariant>) {
         let imp = self.imp();
         if self.is_running() || imp.shut_down.get() || imp.confirming.get() {
             return;
         }
         let retry = scoped.clone();
-        if !self.results_may_change(move |editor| editor.execute(retry.clone())) {
+        if !self.results_may_change(move |editor| editor.send(retry.clone(), explain)) {
             return;
         }
         let Some(deps) = self.deps() else {
@@ -459,13 +503,14 @@ impl SqlEditor {
             self.say(&crate::i18n::gettext("There is nothing to run."));
             return;
         }
-        let gated = safe_mode_gate::gate(batches, grammar, session.safe_mode());
+        let gated = safe_mode_gate::gate(batches, explain, grammar, session.safe_mode());
         let planned = PlannedRun {
             scoped,
             batches: gated.batches,
             policy,
             warnings,
             grammar,
+            explain,
         };
         if gated.confirm.is_empty() {
             self.start_run(session, planned);
@@ -502,21 +547,19 @@ impl SqlEditor {
             policy,
             warnings,
             grammar,
+            explain,
         } = planned;
-        imp.changes_catalog.set(
-            batches
-                .iter()
-                .any(|batch| tablepro_core::sql_syntax::changes_catalog(&batch.text, grammar)),
-        );
-        self.note_run_moves_database(
-            batches
-                .iter()
-                .any(|batch| tablepro_core::sql_syntax::may_change_database(&batch.text, grammar)),
-        );
+        let runs = explain.is_none_or(ExplainVariant::runs_statement);
+        let any_runs =
+            |does: fn(&str, SqlGrammar) -> bool| runs && batches.iter().any(|batch| does(&batch.text, grammar));
+        imp.changes_catalog
+            .set(any_runs(tablepro_core::sql_syntax::changes_catalog));
+        self.note_run_moves_database(any_runs(tablepro_core::sql_syntax::may_change_database));
         let statements = batches.iter().map(|batch| UserSql::new(batch.text.as_str())).collect();
         let run = ScriptRun {
             batches,
             policy,
+            grammar,
             statement_timeout: session
                 .workspace_settings()
                 .editor_timeout
@@ -524,6 +567,16 @@ impl SqlEditor {
             row_limit: RowLimit::EDITOR_DEFAULT,
             run_row_limit: RUN_ROW_LIMIT,
             byte_limit: ByteLimit::EDITOR_DEFAULT,
+            explain,
+        };
+        // An explained statement did not run, so history keeps the text that asked for its plan.
+        let (query, source, status) = match explain {
+            Some(variant) => (
+                variant.sent_text(&scoped.text),
+                RunSource::Explain,
+                crate::i18n::gettext("Explaining…"),
+            ),
+            None => (scoped.text, RunSource::Editor, crate::i18n::gettext("Running…")),
         };
         let metadata = session.metadata().clone();
         // Read again at the end from the run's own session, never the
@@ -549,7 +602,7 @@ impl SqlEditor {
         self.starts_quiet_run();
         imp.results.clear();
         imp.results.set_running(true);
-        imp.results.set_summary(&crate::i18n::gettext("Running…"));
+        imp.results.set_summary(&status);
         imp.run_button.set_sensitive(false);
         imp.stop_button.set_visible(true);
         imp.log.replace(Some(RunLog::new(statements, warnings)));
@@ -557,7 +610,6 @@ impl SqlEditor {
         self.emit_by_name::<()>("run-state-changed", &[&true]);
 
         let weak = self.downgrade();
-        let query = scoped.text;
         let drain = glib::spawn_future_local(async move {
             while let Some(event) = received.recv().await {
                 let Some(editor) = weak.upgrade() else {
@@ -567,7 +619,7 @@ impl SqlEditor {
                 editor.apply_event(event);
                 if finished {
                     let dialect = dialect.or_else(|| ran_on.current_dialect());
-                    editor.finish_run(query, &metadata, started_at, dialect, ran_in);
+                    editor.finish_run(query, source, &metadata, started_at, dialect, ran_in);
                     return;
                 }
             }
@@ -576,7 +628,7 @@ impl SqlEditor {
             if let Some(editor) = weak.upgrade() {
                 editor.apply_event(RunEvent::Finished);
                 let dialect = dialect.or_else(|| ran_on.current_dialect());
-                editor.finish_run(query, &metadata, started_at, dialect, ran_in);
+                editor.finish_run(query, source, &metadata, started_at, dialect, ran_in);
             }
         });
         imp.running.replace(Some(RunningScript { cancel, drain }));
@@ -688,6 +740,7 @@ impl SqlEditor {
     fn finish_run(
         &self,
         query: String,
+        source: RunSource,
         metadata: &tablepro_session::ConnectionMetadata,
         started_at: SystemTime,
         dialect: Option<Arc<dyn SqlDialect>>,
@@ -707,7 +760,7 @@ impl SqlEditor {
                 log.summary(),
                 RunTransaction::of(log),
                 log.first_to_show(),
-                run_history::history_entry(query, metadata, started_at, log, ran_in),
+                run_history::history_entry(query, metadata, started_at, log, ran_in, source),
                 log.outcome(),
             )
         };
@@ -1071,8 +1124,8 @@ impl SqlEditor {
                 "The file is loaded into this tab, and what is written here now is replaced. Undo brings it back.",
             )),
         );
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("replace", &crate::i18n::gettext("Replace"));
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("replace", &crate::i18n::gettext("_Replace"));
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         let weak = self.downgrade();
@@ -1156,10 +1209,10 @@ fn show_cursor_position(label: &gtk4::Label, view: &EditorView) {
 
 fn label_run_button(button: &gtk4::Button, has_selection: bool) {
     if has_selection {
-        button.set_label(&crate::i18n::gettext("Run Selection"));
+        button.set_label(&crate::i18n::gettext("_Run Selection"));
         button.set_tooltip_text(Some(&crate::i18n::gettext("Run the Selected Text")));
     } else {
-        button.set_label(&crate::i18n::gettext("Run"));
+        button.set_label(&crate::i18n::gettext("_Run"));
         button.set_tooltip_text(Some(&crate::i18n::gettext("Run the Script")));
     }
 }
@@ -1282,6 +1335,8 @@ fn sample_statement(grammar: SqlGrammar) -> &'static str {
     match grammar {
         SqlGrammar::Redis => "PING",
         SqlGrammar::Mongo => "db.getCollectionNames()",
+        // FROM is optional only from 23ai.
+        SqlGrammar::Oracle => "SELECT 1 FROM DUAL;",
         _ => "SELECT 1;",
     }
 }

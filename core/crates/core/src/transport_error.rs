@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::{ErrorCategory, LocalSocketProblem, NetworkEndpoint, SshFailure, TimeoutPhase};
+use crate::{
+    ErrorCategory, InstanceProblem, LocalSocketProblem, NetworkEndpoint, RedirectProblem, SshFailure, TimeoutPhase,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -16,11 +18,30 @@ pub enum TransportError {
     #[error("could not reach {endpoint}: {detail}")]
     Unreachable { endpoint: NetworkEndpoint, detail: String },
 
+    // Android drops the packets of an app without its local network permission, which looks like a timeout otherwise.
+    #[error("the system keeps this app from the local network, where {endpoint} is")]
+    LocalNetworkBlocked { endpoint: NetworkEndpoint },
+
     #[error("timed out during {phase}")]
     Timeout { phase: TimeoutPhase },
 
     #[error("could not connect to the socket {}: {problem}", .path.display())]
     LocalSocket { path: PathBuf, problem: LocalSocketProblem },
+
+    #[error("could not find the port of {host}\\{instance}: {problem}")]
+    NamedInstance {
+        host: String,
+        instance: String,
+        problem: InstanceProblem,
+    },
+
+    /// The listener sent the login to `target`, which is `None` where it
+    /// could not be read.
+    #[error("the listener redirected the login{}: {problem}", .target.as_ref().map(|target| format!(" to {target}")).unwrap_or_default())]
+    Redirect {
+        target: Option<NetworkEndpoint>,
+        problem: RedirectProblem,
+    },
 
     #[error(transparent)]
     Ssh(#[from] SshFailure),
@@ -34,8 +55,11 @@ impl TransportError {
             Self::NameResolution { .. } => "transport.name_resolution",
             Self::Refused { .. } => "transport.refused",
             Self::Unreachable { .. } => "transport.unreachable",
+            Self::LocalNetworkBlocked { .. } => "transport.local_network_blocked",
             Self::Timeout { .. } => "transport.timeout",
             Self::LocalSocket { .. } => "transport.local_socket",
+            Self::NamedInstance { .. } => "transport.named_instance",
+            Self::Redirect { .. } => "transport.redirect",
             Self::Ssh(..) => "transport.ssh",
         }
     }
@@ -47,7 +71,10 @@ impl TransportError {
             Self::NameResolution { .. }
             | Self::Refused { .. }
             | Self::Unreachable { .. }
-            | Self::LocalSocket { .. } => ErrorCategory::Network,
+            | Self::LocalNetworkBlocked { .. }
+            | Self::LocalSocket { .. }
+            | Self::NamedInstance { .. }
+            | Self::Redirect { .. } => ErrorCategory::Network,
             Self::Timeout { .. } => ErrorCategory::Timeout,
             Self::Ssh(failure) => failure.category(),
         }
@@ -78,6 +105,12 @@ mod tests {
             ),
             (
                 TransportError::Refused {
+                    endpoint: endpoint.clone(),
+                },
+                ErrorCategory::Network,
+            ),
+            (
+                TransportError::LocalNetworkBlocked {
                     endpoint: endpoint.clone(),
                 },
                 ErrorCategory::Network,

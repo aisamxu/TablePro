@@ -34,7 +34,7 @@ internal struct CompareRunner {
         guard session.canCompare else { return }
         session.cancelRunningWork()
         session.errorMessage = nil
-        session.informationalMessage = nil
+        session.notice = nil
 
         let claim = session.currentClaim
         let startedAt = ContinuousClock.now
@@ -57,7 +57,8 @@ internal struct CompareRunner {
                     try await runDataCompare(context, claim: claim)
                 }
                 guard session.ownsAnswer(claim) else { return }
-                session.informationalMessage = session.crossEngineNotice
+                // A data comparison with no table ticked has already said so.
+                session.notice = session.notice ?? session.engineNotice
                 report(.compareRun, startedAt: startedAt, outcome: .succeeded(OperationSummary()))
             } catch is CancellationError {
                 report(.compareRun, startedAt: startedAt, outcome: .cancelled)
@@ -135,7 +136,7 @@ internal struct CompareRunner {
                 /// The full claim, not the answer alone: a build that failed for a selection the
                 /// user has since changed would blame an object they had just excluded.
                 guard session.owns(claim) else { return }
-                session.errorMessage = error.localizedDescription
+                session.reportScriptFailure(error)
             }
         }
     }
@@ -183,17 +184,21 @@ internal struct CompareRunner {
                         nonTransactionalObjects: nonTransactionalObjects
                     )
                 }
-                // Set from the result: a declined run must not flip the strip to written.
-                session.hasWrittenToTarget = session.hasWrittenToTarget || result.writtenStatementCount > 0
+                // Set from what the target kept: a declined, stopped or rolled-back run must not flip the strip to written.
+                let wrote = result.writtenStatementCount > 0 || result.transactionOutcome == .unconfirmed
+                // A lost reply may have written, but nothing confirmed it, so the strip names no applied statements.
+                session.hasWrittenToTarget = session.hasWrittenToTarget || wrote || result.isUnconfirmed
                 // The fence if the setup changed anyway: the result describes the pair it ran against.
                 guard session.isCurrent(setupGeneration) else {
                     Self.announceCatalogChange(in: target)
                     return
                 }
                 session.runResult = result
-                session.lastAction = .applied(
-                    Date(), target: target.qualifiedDescription, statements: result.executedCount
-                )
+                if wrote {
+                    session.lastAction = .applied(
+                        Date(), target: target.qualifiedDescription, statements: result.writtenStatementCount
+                    )
+                }
                 // The Apply sheet closed before the run, so the result is reported on the window.
                 session.reportRunResult(result, target: target)
                 if let problem = session.errorMessage {
@@ -207,7 +212,7 @@ internal struct CompareRunner {
                         outcome: .succeeded(OperationSummary(statementCount: result.executedCount))
                     )
                 }
-                // The script describes work the target already had; a second Apply would run it again.
+                // Even a run that reports nothing written may have changed the target, so it compares again first.
                 session.markAppliedAndStale()
                 Self.announceCatalogChange(in: target)
             } catch is CancellationError {

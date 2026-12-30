@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use tablepro_core::column::{ColumnType, ResultColumn};
 use tablepro_core::{
-    DriverError, EditorSession, QueryTimeout, ResultBatch, ResultEvent, TransactionState, Truncation, Value,
+    DriverError, EditorSession, QueryTimeout, ResultBatch, ResultEvent, RunEnd, TransactionState, Truncation, Value,
 };
 use tablepro_session::Session;
 use tablepro_session::fakes::{FakeConnector, FakeCredentialSource};
 use tablepro_session::operation::DefaultDeadlines;
 use tablepro_test_support::{ConnectionScript, FakeEditorSession, FakeReply, FakeRun, Replies};
 
+use super::run_log::TimeLimit;
 use super::*;
 use crate::services::history_preferences::HistoryPreferences;
 use crate::test_support::{MemorySettings, SignalLog, wait_until};
@@ -71,6 +72,16 @@ fn build_editor_on(
     text: &str,
     history: impl FnOnce(&Tasks) -> Option<HistoryService>,
 ) -> Harness {
+    build_editor_with(settings, runs, text, history, None)
+}
+
+fn build_editor_with(
+    settings: MemorySettings,
+    runs: Replies<FakeRun>,
+    text: &str,
+    history: impl FnOnce(&Tasks) -> Option<HistoryService>,
+    explain_variant: Option<&'static ExplainVariant>,
+) -> Harness {
     crate::register_test_resources();
     let runtime = crate::test_support::test_runtime();
     let fake = Arc::new(FakeEditorSession::new(runs));
@@ -86,6 +97,7 @@ fn build_editor_on(
         hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
         close_timeout: Duration::from_secs(5),
         snippets: crate::test_support::builtin_snippets_only(),
+        explain_variant,
     });
     Harness {
         editor,
@@ -103,14 +115,16 @@ fn editor_with_history(root: &tempfile::TempDir, text: &str) -> Harness {
 }
 
 fn editor_with_history_runs(root: &tempfile::TempDir, runs: Replies<FakeRun>, text: &str) -> Harness {
+    build_editor(runs, text, |tasks| Some(history_under(root, tasks)))
+}
+
+fn history_under(root: &tempfile::TempDir, tasks: &Tasks) -> HistoryService {
     let paths = tablepro_storage::StoragePaths::under(root.path(), "tablepro-test", "app.tablepro.TablePro.Devel");
-    build_editor(runs, text, |tasks| {
-        let preferences = HistoryPreferences {
-            retention_days: tokio::sync::watch::channel(30).1,
-            save: tokio::sync::watch::channel(true).1,
-        };
-        Some(HistoryService::start(paths, preferences, tasks))
-    })
+    let preferences = HistoryPreferences {
+        retention_days: tokio::sync::watch::channel(30).1,
+        save: tokio::sync::watch::channel(true).1,
+    };
+    HistoryService::start(paths, preferences, tasks)
 }
 
 fn answering() -> Replies<FakeRun> {
@@ -138,7 +152,7 @@ fn selected_text_is_the_only_sql_sent() {
     buffer.select_range(&start, &end);
     assert_eq!(
         harness.editor.imp().run_button.label().as_deref(),
-        Some("Run Selection")
+        Some("_Run Selection")
     );
 
     run_and_wait(&harness);
@@ -243,7 +257,9 @@ fn read_only_refuses_a_write_without_sending_it() {
     let log = harness.editor.imp().log.borrow();
     assert_eq!(
         log.as_ref().and_then(|log| log.first_failure()),
-        Some("Safe Mode is Read-Only on this connection. Choose another level in the main menu to make changes.")
+        Some(
+            "Safe Mode is Read-Only on this connection. Choose another level under Safe Mode in the Session Menu to make changes."
+        )
     );
 }
 
@@ -415,10 +431,13 @@ fn commit_runs_on_the_tabs_session_and_keeps_the_script() {
     let _window = InWindow::new(&harness.editor);
     run_and_wait(&harness);
     let before = sent(&harness.fake);
-    let commit = button_labelled(&harness, "Commit");
+    let commit = button_labelled(&harness, "Co_mmit");
     assert_eq!(hidden_ancestor(&harness, &commit), None);
     assert!(commit.is_sensitive(), "Commit is off with a transaction open");
-    assert_eq!(hidden_ancestor(&harness, &button_labelled(&harness, "Roll Back")), None);
+    assert_eq!(
+        hidden_ancestor(&harness, &button_labelled(&harness, "Roll _Back")),
+        None
+    );
 
     commit.emit_clicked();
     assert!(harness.editor.is_running(), "Commit did not start a run");
@@ -447,12 +466,15 @@ fn a_failed_transaction_offers_only_roll_back() {
     run_and_wait(&harness);
 
     assert_eq!(harness.editor.open_transaction(), Some(OpenTransaction::Failed));
-    assert_eq!(hidden_ancestor(&harness, &button_labelled(&harness, "Roll Back")), None);
-    assert!(!widget_shown(&harness, &button_labelled(&harness, "Commit")));
+    assert_eq!(
+        hidden_ancestor(&harness, &button_labelled(&harness, "Roll _Back")),
+        None
+    );
+    assert!(!widget_shown(&harness, &button_labelled(&harness, "Co_mmit")));
 }
 
 fn roll_back_prompt(harness: &Harness, window: &crate::test_support::OwnedWindow<adw::Window>) -> adw::AlertDialog {
-    button_labelled(harness, "Roll Back").emit_clicked();
+    button_labelled(harness, "Roll _Back").emit_clicked();
     let mut alert = None;
     wait_until(WAIT, || {
         alert = crate::workspace::visible_alert(window);
@@ -503,7 +525,7 @@ fn roll_back_once_confirmed_runs_on_the_tabs_session() {
 
     assert_eq!(buffer_text(&harness.editor.buffer()), OPENS_A_TRANSACTION);
     assert!(!harness.editor.has_open_transaction());
-    assert!(!widget_shown(&harness, &button_labelled(&harness, "Roll Back")));
+    assert!(!widget_shown(&harness, &button_labelled(&harness, "Roll _Back")));
 }
 
 #[gtk4::test]
@@ -543,6 +565,24 @@ fn the_connection_query_timeout_wins_over_the_preference() {
 
     wait_until(WAIT, || !harness.editor.is_running()).expect("the connection's timeout to end the run");
     assert_eq!(harness.editor.imp().results.n_entries(), 1);
+    assert_eq!(limit_reached(&harness), Some(TimeLimit::Connection));
+}
+
+#[gtk4::test]
+fn a_connection_without_its_own_timeout_times_out_by_the_preference() {
+    let mut runs = Replies::default();
+    runs.always(FakeRun::until_stopped());
+    let settings = MemorySettings::new();
+    settings.get().set_query_timeout_secs(1).expect("the preference");
+    let harness = build_editor_on(settings, runs, "SELECT pg_sleep(60)", |_| None);
+
+    run_and_wait(&harness);
+
+    assert_eq!(limit_reached(&harness), Some(TimeLimit::Preferences));
+}
+
+fn limit_reached(harness: &Harness) -> Option<TimeLimit> {
+    harness.editor.imp().log.borrow().as_ref().and_then(RunLog::timed_out)
 }
 
 #[gtk4::test]
@@ -573,6 +613,26 @@ fn format_keeps_the_old_text_one_undo_away() {
 
     harness.editor.undo();
     assert_eq!(buffer_text(&harness.editor.buffer()), "select a,b from t where x=1");
+}
+
+#[gtk4::test]
+fn format_leaves_copy_rows_and_psql_lines_as_they_are() {
+    let rows = "1\tAda  Lovelace\n2\tselect a,b from t\n\\.\n";
+    let source = format!("copy t (a, b) from stdin;\n{rows}select a,b from t;\n\\restrict key  one\nselect 1;\n");
+    let harness = editor_with(answering(), &source);
+
+    harness.editor.format();
+
+    let formatted = buffer_text(&harness.editor.buffer());
+    assert_ne!(formatted, source, "nothing was formatted");
+    assert!(
+        formatted.contains(&format!(";\n{rows}")),
+        "the rows changed: {formatted}"
+    );
+    assert!(
+        formatted.contains("\n\\restrict key  one\nselect 1;"),
+        "the psql line changed: {formatted}"
+    );
 }
 
 #[gtk4::test]
@@ -891,7 +951,7 @@ fn truncated_result_reveals_banner_and_complete_result_hides_it() {
         capped.title(),
         "Showing the first 3 rows: the server stopped the statement at the row limit, before its end"
     );
-    assert_eq!(capped.button_label().as_deref(), Some("Export All…"));
+    assert_eq!(capped.button_label().as_deref(), Some("_Export All…"));
     assert!(!complete.is_revealed(), "a complete result shows a banner");
 }
 
@@ -1068,6 +1128,7 @@ fn unconnected_editor(settings: &MemorySettings, tasks: Tasks) -> SqlEditor {
         hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
         close_timeout: Duration::from_secs(5),
         snippets: crate::test_support::builtin_snippets_only(),
+        explain_variant: None,
     })
 }
 
@@ -2010,7 +2071,7 @@ fn nothing_to_replace_leaves_the_buffer_alone() {
     let harness = editor_with(answering(), "SELECT 1");
     let _window = InWindow::new(&harness.editor);
     let bar = search(&harness, "orders");
-    assert_eq!(bar.count_text(), "No results");
+    assert_eq!(bar.count_text(), "No Matches");
 
     let actions = bar.actions().expect("the find actions");
     assert!(
@@ -2759,6 +2820,7 @@ fn command_editor() -> (SqlEditor, crate::runtime::AppRuntime, MemorySettings) {
         hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
         close_timeout: Duration::from_secs(5),
         snippets: crate::test_support::builtin_snippets_only(),
+        explain_variant: None,
     });
     (editor, runtime, settings)
 }
@@ -2856,6 +2918,7 @@ fn scoped_editor_keeping(
         hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
         close_timeout: Duration::from_secs(5),
         snippets: crate::test_support::builtin_snippets_only(),
+        explain_variant: None,
     });
     Harness {
         editor,
@@ -3301,6 +3364,7 @@ mod result_edits {
             hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
             close_timeout: Duration::from_secs(5),
             snippets: crate::test_support::builtin_snippets_only(),
+            explain_variant: None,
         });
         let tracker = ChangeTrackerRegistry::default().register(uuid::Uuid::new_v4());
         editor.attach_row_tracker(tracker.clone());
@@ -3358,7 +3422,7 @@ mod result_edits {
     }
 
     #[gtk4::test]
-    fn header_save_action_commits_result_inline_edits_and_follows_save_state() {
+    fn saving_the_results_commits_an_open_inline_edit() {
         let (harness, tracker) = editing(
             rows_of(vec![traced("id", "id"), traced("x", "a")], TransactionState::Idle),
             "SELECT id, a AS x FROM t",
@@ -3367,8 +3431,6 @@ mod result_edits {
         run_and_wait(&harness);
         assert_eq!(settled(&harness), None);
         let grid = shown_grid(&harness);
-        let action = harness.editor.save_changes_action().expect("the data save action");
-        assert!(!action.is_enabled(), "clean rows have nothing to save");
         let mut cell = None;
         wait_until(WAIT, || {
             cell = grid.focus_cell(0, 1);
@@ -3379,21 +3441,14 @@ mod result_edits {
         assert!(grid.edit().edit_cell(&cell));
         grid.edit().open_text().expect("inline field").set_text("changed");
         assert_eq!(tracker.pending_count(), 0);
-        assert!(action.is_enabled(), "the first inline edit enables Save Changes");
         let saves = SignalLog::connect(&harness.editor, "save-rows", |_| ());
 
-        action.activate(None);
+        let results = harness.editor.imp().results.get();
+        WidgetExt::activate_action(&results, "results.save", None).expect("Ctrl+S in the results");
 
         assert_eq!(tracker.pending_count(), 1);
         assert_eq!(saves.count(), 1);
         assert!(!cell.is_editing());
-        harness.editor.rows_save_started();
-        assert!(!action.is_enabled());
-        harness.editor.rows_save_failed(None);
-        assert!(action.is_enabled());
-        let _ = tracker.discard();
-        harness.editor.rows_discarded(false);
-        assert!(!action.is_enabled());
     }
 
     #[gtk4::test]
@@ -3607,4 +3662,233 @@ fn share_result_shares_the_rows_and_the_statement_in_front() {
     let rows = subject.rows.as_ref().expect("the result's rows");
     assert_eq!(rows.total(), 3);
     assert_eq!(rows.columns[0].name, "n");
+}
+
+fn postgres_explain_variant() -> &'static ExplainVariant {
+    let variants = tablepro_core::DatabaseDriver::explain_variants(&tablepro_driver_postgres::PgDriver);
+    query_plan::explain_variant("postgres", variants).expect("PostgreSQL has a way to explain")
+}
+
+fn explaining(runs: Replies<FakeRun>, text: &str) -> Harness {
+    explaining_with(runs, text, |_| None)
+}
+
+fn explaining_with(
+    runs: Replies<FakeRun>,
+    text: &str,
+    history: impl FnOnce(&Tasks) -> Option<HistoryService>,
+) -> Harness {
+    build_editor_with(
+        MemorySettings::new(),
+        runs,
+        text,
+        history,
+        Some(postgres_explain_variant()),
+    )
+}
+
+const ORDERS_PLAN: &str = r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "orders",
+    "Startup Cost": 0.0, "Total Cost": 5.0, "Plan Rows": 10}}]"#;
+
+fn plan_answer(payload: &str) -> FakeRun {
+    let columns: Arc<[ResultColumn]> = vec![ResultColumn::new("QUERY PLAN", ColumnType::untyped_text("json"))].into();
+    FakeRun::completed(vec![
+        ResultEvent::ResultSetStarted { columns },
+        ResultEvent::Rows(ResultBatch::from_rows(vec![vec![Value::Text(payload.to_owned())]])),
+        ResultEvent::ResultSetFinished {
+            retained: 1,
+            total_rows: Some(1),
+            truncation: Truncation::Complete,
+        },
+    ])
+}
+
+fn answering_with_a_plan() -> Replies<FakeRun> {
+    let mut runs = Replies::default();
+    runs.always(plan_answer(ORDERS_PLAN));
+    runs
+}
+
+fn explain_and_wait(harness: &Harness) {
+    harness.editor.explain();
+    assert!(harness.editor.is_running(), "asking for the plan did not start");
+    wait_until(WAIT, || !harness.editor.is_running()).expect("the plan to arrive");
+}
+
+fn first_entry(harness: &Harness) -> EntryKind {
+    let log = harness.editor.imp().log.borrow();
+    let entry = log.as_ref().and_then(|log| log.entries().first()).expect("an entry");
+    entry.kind.clone()
+}
+
+#[gtk4::test]
+fn explain_is_offered_only_where_the_engine_has_a_plan() {
+    let enabled = |harness: &Harness| {
+        let actions = harness.editor.imp().actions.get().expect("the editor's actions");
+        actions.lookup_action("explain").expect("the action").is_enabled()
+    };
+
+    assert!(!enabled(&editor_with(answering(), "SELECT 1;")));
+    assert!(enabled(&explaining(answering(), "SELECT 1;")));
+}
+
+#[gtk4::test]
+fn explain_asks_for_the_plan_of_the_statement_at_the_cursor_and_selects_it() {
+    let harness = explaining(answering_with_a_plan(), "SELECT 1;\nSELECT id FROM orders;\nSELECT 3;");
+    let buffer = harness.editor.buffer();
+    buffer.place_cursor(&buffer.iter_at_offset(14));
+
+    explain_and_wait(&harness);
+
+    assert_eq!(sent(&harness.fake), ["EXPLAIN (FORMAT JSON) SELECT id FROM orders"]);
+    assert_eq!(selected(&buffer), Some((10, 31)));
+    let results = harness.editor.imp().results.imp();
+    let page = results.stack.visible_child().expect("the plan's page");
+    assert!(page.is::<query_plan::QueryPlanView>(), "the plan is not on show");
+    assert!(!results.details_toggle.is_visible());
+    assert!(!results.view_button.is_visible());
+}
+
+// The prefix goes before the text as a whole, so the server would run every statement after the first.
+#[gtk4::test]
+fn explain_never_sends_the_statements_after_the_first_one_selected() {
+    let text = "SELECT id FROM orders; DELETE FROM orders WHERE id = 1; SELECT 3";
+    let harness = explaining(answering_with_a_plan(), text);
+    let buffer = harness.editor.buffer();
+    buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+
+    explain_and_wait(&harness);
+
+    assert_eq!(sent(&harness.fake), ["EXPLAIN (FORMAT JSON) SELECT id FROM orders"]);
+    assert_eq!(selected(&buffer), Some((0, 21)));
+}
+
+#[gtk4::test]
+fn explaining_a_write_asks_nothing_and_is_allowed_on_a_read_only_connection() {
+    let harness = explaining(answering_with_a_plan(), "DELETE FROM orders");
+    harness.active.replace(session_on(
+        harness.fake.clone(),
+        harness.runtime.tasks(),
+        ConnectionScript {
+            read_only: true,
+            ..ConnectionScript::default()
+        },
+    ));
+
+    explain_and_wait(&harness);
+
+    assert_eq!(sent(&harness.fake), ["EXPLAIN (FORMAT JSON) DELETE FROM orders"]);
+    assert!(matches!(first_entry(&harness), EntryKind::QueryPlan(_)));
+}
+
+#[gtk4::test]
+fn explaining_ddl_changes_no_catalog() {
+    let harness = explaining(answering_with_a_plan(), "CREATE TABLE copied AS SELECT 1");
+
+    explain_and_wait(&harness);
+
+    assert!(!harness.editor.last_run_changes_catalog());
+}
+
+#[gtk4::test]
+fn an_answer_that_is_no_plan_keeps_its_text() {
+    let mut runs = Replies::default();
+    runs.always(plan_answer("not json"));
+    let harness = explaining(runs, "SELECT 1;");
+
+    explain_and_wait(&harness);
+
+    let EntryKind::QueryPlan(answer) = first_entry(&harness) else {
+        panic!("no plan entry: {:?}", first_entry(&harness));
+    };
+    assert!(answer.plan.is_none());
+    assert_eq!(answer.raw_text, "not json");
+}
+
+#[gtk4::test]
+fn a_refused_explain_points_at_the_word_in_the_buffer() {
+    let mut diagnostics = tablepro_core::ServerDiagnostics::new(None, "relation \"missing\" does not exist");
+    // Counted by the server, from 1, in "EXPLAIN (FORMAT JSON) SELECT * FROM missing".
+    diagnostics.position = Some(37);
+    let mut runs = Replies::default();
+    runs.always(FakeRun::failed(DriverError::Server(Box::new(diagnostics))));
+    let harness = explaining(runs, "SELECT 1;\nSELECT * FROM missing;");
+    let buffer = harness.editor.buffer();
+    buffer.place_cursor(&buffer.end_iter());
+
+    explain_and_wait(&harness);
+
+    let EntryKind::Failed {
+        message, error_char, ..
+    } = first_entry(&harness)
+    else {
+        panic!("no failure: {:?}", first_entry(&harness));
+    };
+    assert!(message.contains("missing"), "{message}");
+    assert_eq!(error_char, Some(24));
+}
+
+#[gtk4::test]
+fn stop_ends_an_explain() {
+    let mut runs = Replies::default();
+    runs.always(FakeRun::until_stopped());
+    let harness = explaining(runs, "SELECT * FROM orders");
+
+    harness.editor.explain();
+    wait_until(WAIT, || !harness.fake.texts().is_empty()).expect("the plan to be asked for");
+    harness.editor.stop();
+    wait_until(WAIT, || !harness.editor.is_running()).expect("the explain to end");
+
+    assert_eq!(harness.fake.stopped_runs(), 1);
+}
+
+#[gtk4::test]
+fn an_explain_that_loses_the_session_in_a_transaction_refuses_the_next_run() {
+    let mut runs = Replies::default();
+    runs.when_sql_contains(
+        "BEGIN",
+        FakeRun::completed(Vec::new()).leaving(TransactionState::InTransaction),
+    )
+    .always(
+        FakeRun {
+            end: Ok(RunEnd::TimedOut {
+                server_cancelled: false,
+            }),
+            ..FakeRun::completed(Vec::new())
+        }
+        .losing_the_session(),
+    );
+    let harness = explaining(runs, "BEGIN");
+    run_and_wait(&harness);
+    assert!(harness.editor.has_open_transaction());
+
+    harness.editor.buffer().set_text("SELECT * FROM orders");
+    explain_and_wait(&harness);
+    harness.editor.buffer().set_text("SELECT 2");
+    run_and_wait(&harness);
+
+    assert_eq!(
+        sent(&harness.fake),
+        ["BEGIN", "EXPLAIN (FORMAT JSON) SELECT * FROM orders"],
+        "a run went out as if its transaction were still open"
+    );
+    let EntryKind::Failed { message, .. } = first_entry(&harness) else {
+        panic!("no failure: {:?}", first_entry(&harness));
+    };
+    assert!(message.contains("rolled back"), "{message}");
+}
+
+#[gtk4::test]
+fn history_keeps_what_an_explain_sent_and_says_it_was_one() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let harness = explaining_with(answering_with_a_plan(), "DELETE FROM orders", |tasks| {
+        Some(history_under(&root, tasks))
+    });
+
+    explain_and_wait(&harness);
+
+    wait_until(WAIT, || !recorded_entries(&harness).is_empty()).expect("the explain to be recorded");
+    let entries = recorded_entries(&harness);
+    assert_eq!(entries[0].query, "EXPLAIN (FORMAT JSON) DELETE FROM orders");
+    assert_eq!(entries[0].details.source, Some(RunSource::Explain));
 }

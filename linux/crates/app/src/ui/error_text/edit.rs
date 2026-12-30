@@ -44,6 +44,9 @@ pub fn edit_parse_message(error: &EditParseError) -> String {
         EditParseError::InvalidTime => gettext("Enter a time as HH:MM:SS"),
         EditParseError::TimeOutOfRange => gettext("This time is outside the range the column can hold"),
         EditParseError::InvalidTimestamp => gettext("Enter a date and time as YYYY-MM-DD HH:MM:SS"),
+        EditParseError::InvalidOffsetTimestamp => {
+            gettext("Enter a date, time and time zone offset, such as 2024-01-31 09:30:00+00:00")
+        }
         EditParseError::OffsetRequired => gettext("Add a time zone offset, such as +02:00"),
         EditParseError::InvalidInterval => gettext("Enter an interval, such as 1 day 02:00:00"),
         EditParseError::InvalidBits => gettext("Enter bits as 0 and 1"),
@@ -83,11 +86,11 @@ pub fn row_error_message(error: &CsvRowError) -> String {
 
 fn not_editable_message(reason: ReadOnlyReason) -> String {
     match reason {
-        ReadOnlyReason::Bytes => gettext("Binary values can't be edited here"),
-        ReadOnlyReason::Spatial => gettext("Spatial values can't be edited here"),
-        ReadOnlyReason::Undecodable => gettext("This value couldn't be read, so it can't be edited"),
-        ReadOnlyReason::Composite => gettext("Arrays and composite values can't be edited here"),
-        ReadOnlyReason::Variant => gettext("Values whose type changes by row can't be edited here"),
+        ReadOnlyReason::Bytes => gettext("Binary values can’t be edited here"),
+        ReadOnlyReason::Spatial => gettext("Spatial values can’t be edited here"),
+        ReadOnlyReason::Undecodable => gettext("This value couldn’t be read, so it can’t be edited"),
+        ReadOnlyReason::Composite => gettext("Arrays and composite values can’t be edited here"),
+        ReadOnlyReason::Variant => gettext("Values whose type changes by row can’t be edited here"),
     }
 }
 
@@ -141,6 +144,7 @@ mod tests {
             EditParseError::InvalidTime,
             EditParseError::TimeOutOfRange,
             EditParseError::InvalidTimestamp,
+            EditParseError::InvalidOffsetTimestamp,
             EditParseError::OffsetRequired,
             EditParseError::InvalidInterval,
             EditParseError::InvalidBits,

@@ -10,11 +10,12 @@ impl SqlGrammar {
         match engine {
             "postgres" | "PostgreSQL" => Some(Self::PostgreSql),
             "mysql" | "MySQL" | "MariaDB" => Some(Self::MySql),
-            "sqlite" | "SQLite" => Some(Self::Sqlite),
+            "sqlite" | "SQLite" | "libsql" | "libSQL" | "Turso" => Some(Self::Sqlite),
             "mssql" | "SQL Server" => Some(Self::MsSql),
             "clickhouse" | "ClickHouse" => Some(Self::ClickHouse),
             "duckdb" | "DuckDB" => Some(Self::DuckDb),
             "cassandra" | "Cassandra" | "ScyllaDB" => Some(Self::Cql),
+            "oracle" | "Oracle" => Some(Self::Oracle),
             "redis" | "Redis" => Some(Self::Redis),
             "mongodb" | "MongoDB" => Some(Self::Mongo),
             _ => None,
@@ -36,6 +37,7 @@ impl SqlGrammar {
             Self::ClickHouse => &CLICKHOUSE,
             Self::DuckDb => &DUCKDB,
             Self::Cql => &CQL,
+            Self::Oracle => &ORACLE,
             Self::Redis | Self::Mongo => &ARGUMENTS,
         }
     }
@@ -124,7 +126,8 @@ const MYSQL: CredentialRules = CredentialRules {
 };
 
 // Statements whose text can hold an encryption key, on builds with
-// SQLCipher or the SQLite Encryption Extension.
+// SQLCipher or the SQLite Encryption Extension. An ATTACH takes the key
+// after KEY or as a parameter of a `file:` URI.
 const SQLITE: CredentialRules = CredentialRules {
     statement_prefixes: &[],
     conditional_prefixes: &[
@@ -132,7 +135,7 @@ const SQLITE: CredentialRules = CredentialRules {
             &["PRAGMA"],
             &["KEY", "REKEY", "HEXKEY", "HEXREKEY", "TEXTKEY", "TEXTREKEY"],
         ),
-        (&["ATTACH"], &["KEY"]),
+        (&["ATTACH"], &["KEY", "HEXKEY", "TEXTKEY"]),
     ],
     carriers: &[],
     secret_parameters: &[],
@@ -359,6 +362,61 @@ const CQL: CredentialRules = CredentialRules {
     ],
     carriers: &[],
     secret_parameters: &[],
+};
+
+// Every password a statement sets follows IDENTIFIED BY, a word Oracle reserves: in CREATE and ALTER USER, GRANT, the
+// roles, SET ROLE, a database link, a keystore and a column's ENCRYPT. The statements that exist to hold one count
+// without it too, since the history keeps a run that failed on a typing mistake.
+const ORACLE: CredentialRules = CredentialRules {
+    statement_prefixes: &[
+        &["IDENTIFIED", "BY"],
+        &["CREATE", "USER"],
+        &["ALTER", "USER"],
+        &["CREATE", "DATABASE", "LINK"],
+        &["CREATE", "PUBLIC", "DATABASE", "LINK"],
+        &["CREATE", "SHARED", "DATABASE", "LINK"],
+        &["CREATE", "SHARED", "PUBLIC", "DATABASE", "LINK"],
+        &["ALTER", "DATABASE", "LINK"],
+        &["ALTER", "PUBLIC", "DATABASE", "LINK"],
+        &["ALTER", "SHARED", "DATABASE", "LINK"],
+        &["ALTER", "SHARED", "PUBLIC", "DATABASE", "LINK"],
+        &["ADMINISTER", "KEY", "MANAGEMENT"],
+        &["SET", "ENCRYPTION"],
+    ],
+    // A pluggable database moves with its keys under a transport secret.
+    conditional_prefixes: &[(&["PLUGGABLE", "DATABASE"], &["ENCRYPT", "DECRYPT"])],
+    carriers: &[
+        // DBMS_CREDENTIAL, DBMS_SCHEDULER, DBMS_CLOUD and DBMS_VECTOR.
+        "CREATE_CREDENTIAL",
+        "UPDATE_CREDENTIAL",
+        "SET_AGENT_REGISTRATION_PASS",
+        // UTL_HTTP, whose request takes a wallet's password and whose proxy can hold a login.
+        "SET_WALLET",
+        "SET_AUTHENTICATION",
+        "SET_AUTHENTICATION_FROM_WALLET",
+        "SET_PROXY",
+        "REQUEST",
+        "REQUEST_PIECES",
+        "CREATE_REQUEST_CONTEXT",
+        // UTL_SMTP and UTL_TCP.
+        "AUTH",
+        "OPEN_CONNECTION",
+        // DBMS_LDAP.
+        "SIMPLE_BIND_S",
+        "BIND_S",
+        "OPEN_SSL",
+        // DBMS_DATAPUMP's ENCRYPTION_PASSWORD.
+        "SET_PARAMETER",
+        // DBMS_CRYPTO and DBMS_OBFUSCATION_TOOLKIT take the key.
+        "ENCRYPT",
+        "DECRYPT",
+        "MAC",
+        "DESENCRYPT",
+        "DESDECRYPT",
+        "DES3ENCRYPT",
+        "DES3DECRYPT",
+    ],
+    secret_parameters: &["PASSWORD", "PASSWD", "PWD", "PASSPHRASE", "SECRET", "PRIVATE_KEY"],
 };
 
 #[cfg(test)]

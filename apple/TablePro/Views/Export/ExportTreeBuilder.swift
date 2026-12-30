@@ -162,10 +162,10 @@ struct ExportTreeBuilder {
     let exportDatabaseName: String
     let preselection: ExportPreselection
     let supportedObjectKinds: Set<PluginExportObjectKind>
-    /// The sidebar's schema filter, empty for none. A schema-grouped tree lists only these, plus
-    /// the schemas the dialog was asked about and `pinnedSchemas`.
-    let schemaFilter: Set<String>
-    let pinnedSchemas: Set<String>
+    // The sidebar's schema filter, empty for none. A schema-grouped tree lists only these, the schemas the dialog was
+    // asked about and `pinnedSchemas`.
+    let schemaFilter: Set<CatalogName>
+    let pinnedSchemas: Set<CatalogName>
     let reader: any ExportMetadataReading
 
     /// What one table listing answers. A schema the tree opens collapsed reads only these until it
@@ -299,7 +299,7 @@ struct ExportTreeBuilder {
             items.append(ExportDatabaseItem(
                 name: dbName,
                 objects: objectItems,
-                isExpanded: isCurrentDB || preselection.containerNames.contains { CatalogName.same($0, dbName) }
+                isExpanded: isCurrentDB || preselectionNames(.database(dbName))
             ))
         }
         items.sort { item1, item2 in
@@ -332,20 +332,23 @@ struct ExportTreeBuilder {
         }
     }
 
-    /// A schema the dialog was asked about is listed whatever the sidebar filter hides: a filter
-    /// must not make a preselection or a saved selection export less than it names.
+    // A filter must not make a preselection or a saved selection export less than it names.
     private func isShown(_ schema: String, defaultSchema: String) -> Bool {
         schemaFilter.isEmpty
-            || schemaFilter.contains { CatalogName.same($0, schema) }
-            || pinnedSchemas.contains { CatalogName.same($0, schema) }
+            || schemaFilter.contains(CatalogName(schema))
+            || pinnedSchemas.contains(CatalogName(schema))
             || schema.caseInsensitiveCompare(defaultSchema) == .orderedSame
             || preselectionNames(schema)
             || selectsWholeSchema(schema)
     }
 
     private func preselectionNames(_ schema: String) -> Bool {
-        preselection.containerNames.contains { CatalogName.same($0, schema) }
-            || CatalogName.same(preselection.scopedSchema, schema)
+        preselectionNames(.schema(database: exportDatabaseName, schema: schema))
+    }
+
+    private func preselectionNames(_ container: DatabaseContainerRef) -> Bool {
+        preselection.containerNames.contains { CatalogName.same($0, container.name) }
+            || preselection.tableScopes.contains(container)
     }
 
     /// Exporting a whole database or schema selects every kind in it, so none of it can wait for

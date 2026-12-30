@@ -195,6 +195,41 @@ fn populate_alias_dot_lists_columns_with_types() {
 }
 
 #[gtk4::test]
+fn a_subquery_alias_hides_the_outer_one_it_shares_a_name_with() {
+    let mut script = ConnectionScript::default();
+    script
+        .fetch_columns
+        .when_sql_contains("orders", FakeReply::ok(vec![column("total", "numeric")]));
+    script
+        .fetch_columns
+        .when_sql_contains("users", FakeReply::ok(vec![column("email", "text")]));
+    let harness = connected(
+        script,
+        vec![object("users", ObjectKind::Table), object("orders", ObjectKind::Table)],
+    );
+
+    let found = proposals(
+        &harness,
+        "SELECT * FROM users u WHERE EXISTS (SELECT 1 FROM orders u WHERE u.|)",
+    );
+
+    assert_eq!(labels(&found), ["total"]);
+}
+
+#[gtk4::test]
+fn a_table_named_like_a_keyword_keeps_its_alias() {
+    let mut script = ConnectionScript::default();
+    script
+        .fetch_columns
+        .when_sql_contains("count", FakeReply::ok(vec![column("hits", "integer")]));
+    let harness = connected(script, vec![object("count", ObjectKind::Table)]);
+
+    let found = proposals(&harness, "SELECT c.| FROM count c");
+
+    assert_eq!(labels(&found), ["hits"]);
+}
+
+#[gtk4::test]
 fn general_scope_offers_the_statements_columns_and_keywords() {
     let mut script = ConnectionScript::default();
     script
@@ -505,6 +540,15 @@ fn shown(view: &sourceview5::View) -> Vec<String> {
         .collect()
 }
 
+/// Whether a row of the completion list on screen for `view` is chosen.
+fn row_chosen(view: &sourceview5::View) -> bool {
+    descendants(view).iter().any(|widget| {
+        widget.type_().name() == "GtkSourceCompletionListBoxRow"
+            && widget.is_mapped()
+            && widget.state_flags().contains(gtk4::StateFlags::SELECTED)
+    })
+}
+
 /// An editor in a window on screen, with the focus in its text.
 struct OnScreen {
     editor: SqlEditor,
@@ -541,6 +585,7 @@ impl OnScreen {
             hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
             close_timeout: Duration::from_secs(5),
             snippets,
+            explain_variant: None,
         });
         let window = gtk4::Window::new();
         window.set_child(Some(&editor));
@@ -903,6 +948,8 @@ mod real_keys {
         screen.wait_for("TEXT").expect("TEXT in the list");
         // GtkSourceView shows the list with no row chosen.
         press(gdk::Key::Down);
+        // Return before the list has a row chosen breaks the line instead.
+        wait_until(WAIT, || row_chosen(&view)).expect("a row chosen in the list");
         press(gdk::Key::Return);
 
         wait_until(WAIT, || text(&buffer) == "CREATE TABLE notes (body TEXT)")

@@ -41,7 +41,7 @@ public sealed class TableEditor : IDisposable
     // The table a save writes; null while a query result is locked.
     public TableName? Table => _editor.Table() is { } table ? new TableName(table.Schema, table.Name) : null;
 
-    // A query result row whose values read as the server's text for a float, a time or money does not copy exactly.
+    // A row holding the server's text for a float, a time or money, or a value the driver could not decode, does not copy exactly.
     public bool CopiesExactly(ResultSet rows, long row)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -238,7 +238,8 @@ public sealed class TableEditor : IDisposable
         [.. overlay.DeletedRows.Select(row => checked((long)row))],
         [.. overlay.Drafts.Select(draft => (IReadOnlyList<PendingCell>)[.. draft.Cells.Select(CellOf)])]);
 
-    private static PendingCell CellOf(Native.PendingCell cell) => new(PendingKindOf(cell.Kind), cell.Text);
+    private static PendingCell CellOf(Native.PendingCell cell) =>
+        new(PendingKindOf(cell.Kind), cell.Text, cell.Float, cell.Toggle);
 
     private static PendingKind PendingKindOf(Native.PendingKind kind) => kind switch
     {

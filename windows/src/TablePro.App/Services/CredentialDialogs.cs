@@ -2,6 +2,8 @@ using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using TablePro.App.Model;
+using TablePro.Graphics;
 using TablePro.Interop;
 
 namespace TablePro.App.Services;
@@ -13,26 +15,38 @@ internal sealed class CredentialDialogs(FrameworkElement owner) : ICredentialPro
     public Task<CredentialAnswer?> PromptAsync(CredentialPrompt prompt, CancellationToken cancellationToken)
     {
         var completion = new TaskCompletionSource<CredentialAnswer?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!owner.DispatcherQueue.TryEnqueue(async () =>
-        {
-            try
+        if (!owner.DispatcherQueue.TryEnqueueUi(
+            async () =>
             {
-                completion.TrySetResult(await ShowAsync(prompt, cancellationToken).ConfigureAwait(true));
-            }
-            catch (OperationCanceledException)
-            {
-                completion.TrySetCanceled(cancellationToken);
-            }
-            catch (Exception exception)
-            {
-                completion.TrySetException(exception);
-            }
-        }))
+                try
+                {
+                    completion.TrySetResult(await ShowAsync(prompt, cancellationToken).ConfigureAwait(true));
+                }
+                catch (OperationCanceledException)
+                {
+                    completion.TrySetCanceled(cancellationToken);
+                }
+                catch (Exception exception)
+                {
+                    completion.TrySetException(exception);
+                }
+            },
+            () => completion.TrySetResult(null)))
         {
             completion.TrySetResult(null);
         }
 
         return completion.Task.WaitAsync(cancellationToken);
+    }
+
+    // A key can be kept only for a saved connection; name is what the question stands for.
+    internal async Task<SecretAnswer?> AskFileKeyAsync(
+        PromptPurpose.FileKey question, string name, bool offerSave, CancellationToken cancellationToken)
+    {
+        var answer = await PromptAsync(
+            new CredentialPrompt(question, name, [new PromptField(string.Empty, true)], offerSave), cancellationToken)
+            .ConfigureAwait(true);
+        return answer is { Values.Count: 1 } ? new SecretAnswer(answer.Values[0], answer.Remember) : null;
     }
 
     internal async Task<bool> RecoverHostKeyAsync(
@@ -130,7 +144,9 @@ internal sealed class CredentialDialogs(FrameworkElement owner) : ICredentialPro
             {
                 XamlRoot = owner.XamlRoot,
                 RequestedTheme = owner.ActualTheme,
-                Title = Strings.Get(title ?? (trust ? "SshTrustTitle" : "SecretRequiredTitle")),
+                Title = prompt.Purpose is PromptPurpose.FileKey file
+                    ? Strings.Format("FileKeyTitle", Path.GetFileName(file.Path))
+                    : Strings.Get(title ?? (trust ? "SshTrustTitle" : "SecretRequiredTitle")),
                 Content = new ScrollViewer { Content = content, MaxHeight = 480 },
                 PrimaryButtonText = Strings.Get(primaryButton ?? (trust ? "SshTrustButton" : "ConnectButtonText")),
                 CloseButtonText = Strings.Get("Cancel"),
@@ -138,7 +154,7 @@ internal sealed class CredentialDialogs(FrameworkElement owner) : ICredentialPro
             };
             AutomationProperties.SetAutomationId(dialog, "CredentialDialog");
             var shown = WindowDialogs.ShowAsync(dialog, owner, cancellationToken);
-            using var registration = cancellationToken.Register(() => owner.DispatcherQueue.TryEnqueue(dialog.Hide));
+            using var registration = cancellationToken.Register(() => owner.DispatcherQueue.TryEnqueueUi(dialog.Hide));
             var result = await shown;
             cancellationToken.ThrowIfCancellationRequested();
             return result == ContentDialogResult.Primary
@@ -161,6 +177,7 @@ internal sealed class CredentialDialogs(FrameworkElement owner) : ICredentialPro
         PromptPurpose.DatabasePassword => Strings.Get("Secret_DatabasePassword"),
         PromptPurpose.SshPassword => Strings.Get("Secret_SshPassword"),
         PromptPurpose.SshPassphrase => Strings.Get("Secret_SshPassphrase"),
+        PromptPurpose.FileKey => Strings.Get("Secret_FileKey"),
         _ => field.Label,
     };
 
@@ -171,6 +188,8 @@ internal sealed class CredentialDialogs(FrameworkElement owner) : ICredentialPro
         PromptPurpose.SshKeyboardInteractive keyboard => string.Join(Environment.NewLine,
             new[] { prompt.Target, keyboard.Name, keyboard.Instructions }.Where(value => value.Length > 0)),
         PromptPurpose.SshConfirmation confirmation => confirmation.Text,
+        PromptPurpose.FileKey { Reason: PromptReason.Rejected } => Strings.Get("Error_driver_file_key_refused"),
+        PromptPurpose.FileKey => Strings.Get("FileKeyRequiredMessage"),
         _ => Strings.Format("SecretRequiredMessage", prompt.Target),
     };
 }

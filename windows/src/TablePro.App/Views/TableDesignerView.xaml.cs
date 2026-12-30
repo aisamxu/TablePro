@@ -182,6 +182,9 @@ public sealed partial class TableDesignerView : UserControl, ITableDesignView
 
     public Task<bool> ConfirmDiscardAsync() => RowEditDialogs.ConfirmDiscardAsync(_owner());
 
+    public Task<SaveBeforeClose> AskSaveBeforeRefreshAsync(bool offerSave) =>
+        RowEditDialogs.AskSaveBeforeReloadAsync(_owner(), Title(), Strings.Get("SaveBeforeStructureRefresh"), offerSave);
+
     private static Visibility Show(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
 
     private string Title() => _design is { } design && design.Name.Trim().Length > 0
@@ -409,7 +412,7 @@ public sealed partial class TableDesignerView : UserControl, ITableDesignView
         var plan = design.Plan;
         SqlText.Text = plan.Blocked is { } blocked
             ? DesignText.Blocker(blocked)
-            : string.Join("\n\n", plan.Statements.Select(statement => statement + ";"));
+            : StatementScript.Of(plan.Statements);
     }
 
     private void ShowFooter(TableDesign design)

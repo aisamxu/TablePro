@@ -13,7 +13,7 @@ public sealed class VerticalPathTests
         var sqlite = core.Engines.Single(engine => engine.Id == "sqlite");
 
         Assert.Equal(
-            ["cassandra", "clickhouse", "duckdb", "hana", "mongodb", "mssql", "mysql", "postgres", "redis", "sqlite"],
+            ["cassandra", "clickhouse", "duckdb", "hana", "libsql", "mongodb", "mssql", "mysql", "oracle", "postgres", "redis", "sqlite"],
             ids);
         Assert.Contains("sqlite3", sqlite.FileSuffixes);
         Assert.Null(sqlite.DefaultPort);
@@ -97,12 +97,12 @@ public sealed class VerticalPathTests
         await using var database = await SqliteDatabase.CreateAsync();
 
         var began = await Finished(database, "BEGIN");
-        var lost = database.Editor.IsLost;
+        var loss = database.Editor.Loss;
         var rolledBack = await Finished(database, "ROLLBACK");
 
         Assert.Equal(TransactionState.InTransaction, began.Transaction);
         Assert.Equal(TransactionState.Idle, rolledBack.Transaction);
-        Assert.False(lost);
+        Assert.Null(loss);
     }
 
     [Fact]

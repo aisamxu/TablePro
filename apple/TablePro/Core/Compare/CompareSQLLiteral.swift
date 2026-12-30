@@ -35,11 +35,17 @@ internal enum CompareSQLLiteral {
         driver: any PluginDatabaseDriver,
         keptInScript: Bool = true
     ) -> String {
+        if let literal = columnType?.rawType.flatMap({ driver.literal(for: .text(text), valueType: $0) }) {
+            return literal
+        }
         if let columnType, ColumnTypeSQLQuoting.isNumericLiteral(text, for: columnType) {
             return text
         }
         if isBitNumber(text, columnType: columnType, databaseType: databaseType) {
             return text
+        }
+        if keptInScript, databaseType == .oracle, let literal = OracleTextLiteral.withoutLineBreaks(text) {
+            return literal
         }
         // ClickHouse and MySQL read a backslash as one, so a value ending in `\'` left single closed the literal early
         // (#3777). The script is also copied and saved with no mode declared, so there MySQL gets its own set; a lookup

@@ -1,5 +1,5 @@
 pub use tablepro_account::SignInMethod;
-use tablepro_keys::encoding::{AccountId, Version};
+use tablepro_keys::encoding::{AccountId, TeamId, Version};
 
 use super::ids::{DeviceRowId, EpochId, ScopeName};
 
@@ -14,6 +14,12 @@ pub struct ScopesBody {
     pub capabilities: Vec<String>,
     pub idempotency_retention_secs: u64,
     pub poll_interval_secs: u64,
+}
+
+impl ScopesBody {
+    pub fn lists(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|listed| listed == capability)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +43,46 @@ pub struct ScopeInfo {
     pub stopped: Vec<StopReport>,
     // The personal and history scopes, when the request carried a DPoP proof.
     pub approved: Option<bool>,
+    // A team's Team Library, from a server that seals one (0152). None from an older server.
+    pub library: Option<LibraryInfo>,
+    // The other team a team scope belongs to, and what the scope is called (0152, Several scopes of one team). None from
+    // today's server, where every team scope is its own team.
+    pub team: Option<TeamId>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryInfo {
+    pub state: LibraryState,
+    // The cloud's date after which it takes no unsealed item from a team that is still `off`, as RFC 3339.
+    pub required_after: Option<String>,
+}
+
+// The server's word on a team's Team Library, which only ever moves forward: a device that opened the team's marker
+// never follows it back (0152, The marker and its pin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibraryState {
+    // Items are plaintext, as before 0152.
+    Off,
+    // An owner turned encryption on and the items are being sealed.
+    Sealing,
+    Sealed,
+}
+
+impl LibraryState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Sealing => "sealing",
+            Self::Sealed => "sealed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Off, Self::Sealing, Self::Sealed]
+            .into_iter()
+            .find(|state| state.as_str() == text)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

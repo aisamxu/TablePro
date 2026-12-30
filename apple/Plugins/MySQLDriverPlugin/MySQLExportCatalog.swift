@@ -96,12 +96,25 @@ nonisolated struct MySQLExportCatalog: Sendable {
         return result.rows.first?[safe: 1]?.asText
     }
 
-    // SHOW CREATE VIEW leaves the database out of the name and of its tables only on a session that is on the view's
-    // own (measured on MySQL 8.4 and MariaDB 11.4), so a dump that restores elsewhere reads it there. With no database
-    // selected the session could not be put back.
+    // SHOW CREATE VIEW leaves the database out of most names only on a session that is on the view's own (measured on
+    // MySQL 8.4 and MariaDB 11.4), so a dump that restores elsewhere reads it there; `MySQLViewDatabaseQualifiers`
+    // takes the ones it keeps. With no database selected the session could not be put back.
     func viewDefinitionForExport(view: String, schema: String?, hooks: SessionHooks) async throws -> String? {
         let database = effectiveSchema(schema)
-        guard flavor.hasMySQLObjectCatalogs, !database.isEmpty, !database.utf8.elementsEqual(activeDatabase.utf8) else {
+        guard flavor.hasMySQLObjectCatalogs, !database.isEmpty else {
+            return try await viewDefinition(view: view, schema: schema)
+        }
+        let definition = try await viewDefinitionOnItsDatabase(view: view, schema: schema, database: database, hooks: hooks)
+        return definition.map { MySQLViewDatabaseQualifiers.definitionForExport($0, view: view, database: database) }
+    }
+
+    private func viewDefinitionOnItsDatabase(
+        view: String,
+        schema: String?,
+        database: String,
+        hooks: SessionHooks
+    ) async throws -> String? {
+        guard !database.utf8.elementsEqual(activeDatabase.utf8) else {
             return try await viewDefinition(view: view, schema: schema)
         }
         guard !activeDatabase.isEmpty else { throw MySQLViewExportRefusal(view: view) }
@@ -229,6 +242,31 @@ nonisolated struct MySQLExportCatalog: Sendable {
             throw PluginObjectSourceError.insufficientPrivilege(routine.name)
         }
         return ddl
+    }
+
+    // A listing without a signature came from a server that can't say what the routine takes.
+    func canCallRoutine(_ routine: PluginRoutineInfo) -> Bool {
+        flavor.hasMySQLObjectCatalogs && routine.argumentSignature != nil
+    }
+
+    func routineCall(for routine: PluginRoutineInfo) async throws -> MySQLRoutineCall {
+        let schema = effectiveSchema(routine.schema)
+        let isFunction = routine.kind == .function
+        let kind = isFunction ? "FUNCTION" : "PROCEDURE"
+        let result = try await run(MySQLObjectQueries.routineParameters(
+            schema: schema,
+            routine: routine.name,
+            exactSchema: await schemaNamesAreCaseSensitive()
+        ))
+        let parameters = result.rows.compactMap { row -> MySQLRoutineCall.Parameter? in
+            guard row[safe: 0]?.asText == routine.name, row[safe: 1]?.asText?.uppercased() == kind,
+                  let name = row[safe: 3]?.asText, let typeName = row[safe: 4]?.asText
+            else { return nil }
+            return MySQLRoutineCall.Parameter(name: name, mode: row[safe: 2]?.asText, typeName: typeName)
+        }
+        return MySQLRoutineCall(
+            schema: schema.nilIfEmpty, name: routine.name, isFunction: isFunction, parameters: parameters
+        )
     }
 
     // Nil for a flavor without stored routines, which leaves the caller's own statement.
@@ -517,7 +555,7 @@ nonisolated struct MySQLExportCatalog: Sendable {
                 createTableDefaults: createTableDefaultsByTable[tableName]
             )
 
-            let column = PluginColumnInfo(
+            var column = PluginColumnInfo(
                 name: name,
                 dataType: normalizedType,
                 isNullable: isNullable,
@@ -533,6 +571,7 @@ nonisolated struct MySQLExportCatalog: Sendable {
                 generationExpression: row[safe: 9]?.asText?.nilIfEmpty,
                 generationKind: mysqlGenerationKind(extra: extra)
             )
+            column.isInvisible = mysqlColumnIsInvisible(extra: extra)
 
             allColumns[tableName, default: []].append(column)
         }
@@ -777,6 +816,7 @@ nonisolated struct MySQLExportCatalog: Sendable {
             ? "SELECT User, Host, max_user_connections FROM mysql.user ORDER BY User, Host"
             : "SELECT User, Host FROM mysql.user ORDER BY User, Host"
         let result = try await run(query)
+        let memberships = try await roleMemberships()
 
         return result.rows.compactMap { row -> PluginPrincipalInfo? in
             guard let name = row[safe: 0]?.asText else { return nil }
@@ -787,8 +827,65 @@ nonisolated struct MySQLExportCatalog: Sendable {
                 ref: PluginPrincipalRef(name: name, host: host),
                 isRole: false,
                 canLogin: true,
+                memberOf: memberships[AccountKey(name: name, host: host)] ?? [],
                 connectionLimit: (limit ?? 0) == 0 ? nil : limit
             )
+        }
+    }
+
+    // A role read the server refuses leaves the list without memberships; a failed connection still fails the list.
+    private func roleMemberships() async throws -> [AccountKey: [String]] {
+        guard let query = Self.roleGrantsQuery(banner: banner, flavor: flavor) else { return [:] }
+        do {
+            return Self.roleMemberships(fromRows: try await run(query).rows, flavor: flavor)
+        } catch let error where settlesBlindness(error) {
+            Self.logger.warning("role grant read refused: \(error.localizedDescription)")
+            return [:]
+        }
+    }
+
+    static func roleGrantsQuery(banner: String?, flavor: MySQLServerFlavor) -> String? {
+        guard MySQLServerVersion.hasRoles(banner: banner, flavor: flavor) else { return nil }
+        return flavor.isMariaDB
+            ? "SELECT User, Host, Role FROM mysql.roles_mapping"
+            : "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST FROM mysql.role_edges"
+    }
+
+    // Each grantee's roles, sorted. A MySQL role keeps its host, written as the Users list names an account
+    // (`reporting@%`); a MariaDB role has none.
+    static func roleMemberships(fromRows rows: [[PluginCellValue]], flavor: MySQLServerFlavor) -> [AccountKey: [String]] {
+        var memberships: [AccountKey: [String]] = [:]
+        for row in rows {
+            let role: String
+            let grantee: AccountKey
+            if flavor.isMariaDB {
+                guard let user = row[safe: 0]?.asText,
+                      let host = row[safe: 1]?.asText,
+                      let name = row[safe: 2]?.asText else { continue }
+                role = name
+                grantee = AccountKey(name: user, host: host)
+            } else {
+                guard let name = row[safe: 0]?.asText,
+                      let roleHost = row[safe: 1]?.asText,
+                      let user = row[safe: 2]?.asText,
+                      let host = row[safe: 3]?.asText else { continue }
+                role = roleHost.isEmpty ? name : "\(name)@\(roleHost)"
+                grantee = AccountKey(name: user, host: host)
+            }
+            memberships[grantee, default: []].append(role)
+        }
+        return memberships.mapValues { $0.sorted() }
+    }
+
+    // By the bytes of name and host: the server keeps NFC and NFD spellings as two accounts, and Swift's == equates
+    // them.
+    struct AccountKey: Hashable, Sendable {
+        let name: [UInt8]
+        let host: [UInt8]
+
+        init(name: String, host: String) {
+            self.name = Array(name.utf8)
+            self.host = Array(host.utf8)
         }
     }
 

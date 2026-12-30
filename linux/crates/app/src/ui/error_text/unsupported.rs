@@ -23,7 +23,7 @@ pub(super) fn unsupported_message(feature: UnsupportedFeature) -> String {
         UnsupportedFeature::CopyToStdoutInEditor => gettext("COPY TO STDOUT cannot run in the editor."),
         UnsupportedFeature::CopyFromStdin => gettext("This database cannot take the rows of COPY FROM STDIN."),
         UnsupportedFeature::TimestampInRepeatedHour => gettext(
-            "This time falls in the hour the session's time zone repeats, so the database cannot store it as one instant.",
+            "This time falls in the hour the session’s time zone repeats, so the database cannot store it as one instant.",
         ),
         UnsupportedFeature::TimeOutsideOneDay => gettext("This database has no times outside one day."),
         UnsupportedFeature::TimeWithOffset => gettext("This database has no times with an offset."),
@@ -50,11 +50,11 @@ pub(super) fn unsupported_message(feature: UnsupportedFeature) -> String {
         UnsupportedFeature::CharacterSets => gettext("This database has no character sets to pick from."),
         UnsupportedFeature::DatabaseSwitching => gettext("This connection cannot switch to another database."),
         UnsupportedFeature::DatabaseOptions => gettext("This database lists no options for a new database."),
-        UnsupportedFeature::ObjectDefinitions => gettext("This database cannot show the object's definition."),
+        UnsupportedFeature::ObjectDefinitions => gettext("This database cannot show the object’s definition."),
         UnsupportedFeature::ClrRoutine => {
             gettext("This routine runs code from a .NET assembly, so the server has no SQL for it.")
         }
-        UnsupportedFeature::EncryptedDefinition => gettext("The server keeps this object's definition encrypted."),
+        UnsupportedFeature::EncryptedDefinition => gettext("The server keeps this object’s definition encrypted."),
         UnsupportedFeature::EditorCommand { command } => gettext_f(
             "{command} cannot run in the editor: it turns the connection into a stream the editor cannot show.",
             &[("command", command)],
@@ -62,7 +62,20 @@ pub(super) fn unsupported_message(feature: UnsupportedFeature) -> String {
         UnsupportedFeature::AuthPlugin => gettext(
             "This account logs in with an authentication plugin TablePro does not support, such as ed25519. Log in with an account that uses a password or the socket.",
         ),
+        UnsupportedFeature::PasswordVerifier => gettext(
+            "The server keeps this account’s password in a form TablePro cannot use. Ask the server’s administrator to set the password again.",
+        ),
         UnsupportedFeature::SqlDump => gettext("This database cannot be exported as a SQL file."),
+        UnsupportedFeature::IncompleteTableScript => gettext(
+            "This table’s SQL file would leave out a foreign key, an index or a comment, because this account cannot see the other table or the text cannot go in a file.",
+        ),
+        UnsupportedFeature::PartitionedTableScript => {
+            gettext("This table is partitioned, and its SQL file would make it without its partitions.")
+        }
+        UnsupportedFeature::ScriptRunsCommands => gettext(
+            "A line of this object’s SQL file would run as a command of its own, so TablePro does not write it.",
+        ),
+        UnsupportedFeature::FileBackup => gettext("This database cannot be backed up to a file."),
         UnsupportedFeature::QueryPlan => gettext("There is no query plan for this statement on this connection."),
     }
 }
@@ -93,6 +106,7 @@ mod tests {
             UnsupportedFeature::DecimalOutOfRange { digits: 38 },
             UnsupportedFeature::DateOutsideYears { first: 1, last: 9999 },
             UnsupportedFeature::HiddenAttach,
+            UnsupportedFeature::PasswordVerifier,
             UnsupportedFeature::ServerPaging,
             UnsupportedFeature::Tables,
             UnsupportedFeature::Keys,
@@ -105,6 +119,10 @@ mod tests {
             UnsupportedFeature::EditorCommand { command: "MONITOR" },
             UnsupportedFeature::AuthPlugin,
             UnsupportedFeature::SqlDump,
+            UnsupportedFeature::IncompleteTableScript,
+            UnsupportedFeature::PartitionedTableScript,
+            UnsupportedFeature::ScriptRunsCommands,
+            UnsupportedFeature::FileBackup,
             UnsupportedFeature::QueryPlan,
             UnsupportedFeature::CopyFromStdin,
         ];

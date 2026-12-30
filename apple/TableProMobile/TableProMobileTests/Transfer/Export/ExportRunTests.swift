@@ -43,6 +43,35 @@ struct ExportRunTests {
         TransferFiles.remove(root)
     }
 
+    @Test("Held SQL Server rows export U+FFFD as read and the outcome says how many values hold it")
+    func unreadableTextIsReported() async throws {
+        let root = try TransferTestFolders.make("export-unreadable")
+        defer { TransferFiles.remove(root) }
+        let held = ExportRowSet(
+            columns: ["id", "name"], columnTypeNames: ["int", "varchar"],
+            rows: [[.text("1"), .text("a\u{FFFD}b")], [.text("2"), .text("Ada")]]
+        )
+        func outcome(_ type: DatabaseType) async throws -> ExportOutcome {
+            let request = ExportRequest(
+                formatId: "csv", source: .rows(held), fileName: "orders", connectionId: UUID(), databaseType: type,
+                database: "shop", schema: "dbo", safeModeLevel: .off
+            )
+            return try await ExportRun(
+                request: request, plugin: MobileExportFormats.csv, drivers: UnreachableDriverProvider(), exportsRoot: root
+            ).run { _ in }
+        }
+
+        let mssql = try await outcome(.mssql)
+        let postgres = try await outcome(.postgresql)
+
+        let text = try String(contentsOf: try #require(mssql.files.first), encoding: .utf8)
+        #expect(text.contains("a\u{FFFD}b"))
+        #expect(mssql.warnings.contains(UnreadableTextTally.warning(count: 1)))
+        #expect(!postgres.warnings.contains { $0.contains("could not be read") })
+        mssql.discard()
+        postgres.discard()
+    }
+
     @Test("A stop before the run starts throws and writes nothing")
     func stopBeforeStartLeavesNothing() async throws {
         let root = try TransferTestFolders.make("export-early-stop")
@@ -116,7 +145,7 @@ struct ExportRunTests {
         driver.scriptedRows["SELECT id, total FROM orders WHERE id > 1"] = (
             PluginStreamHeader(columns: ["id", "total"], columnTypeNames: ["int4", "numeric"]), [[.text("2"), .text("9")]]
         )
-        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: "public")) { _ in
+        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: "public")) { _, _ in
             "SELECT id, total FROM orders WHERE id > 1"
         }
         let run = ExportRun(
@@ -144,7 +173,7 @@ struct ExportRunTests {
         driver.scriptedRows["SELECT id FROM sales.orders"] = (
             PluginStreamHeader(columns: ["id"], columnTypeNames: ["int4"]), [[.text("2")]]
         )
-        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: "sales")) { _ in
+        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: "sales")) { _, _ in
             "SELECT id FROM sales.orders"
         }
         let run = ExportRun(
@@ -171,7 +200,7 @@ struct ExportRunTests {
         driver.scriptedRows["SELECT id FROM orders"] = (
             PluginStreamHeader(columns: ["id"], columnTypeNames: ["int4"]), [[.text("2")]]
         )
-        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: nil)) { _ in "SELECT id FROM orders" }
+        let select = ExportSelect(relation: ExportRelation(table: "orders", schema: nil)) { _, _ in "SELECT id FROM orders" }
         let run = ExportRun(
             request: request(.query(select), schema: nil), plugin: MobileExportFormats.sql,
             drivers: FixedDriverProvider(driver: driver), exportsRoot: root

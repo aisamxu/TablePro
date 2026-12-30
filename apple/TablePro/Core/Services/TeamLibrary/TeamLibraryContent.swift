@@ -11,6 +11,8 @@ internal struct TeamLibraryTeam: Equatable, Identifiable, Sendable {
     let name: String
     // False when the team's policy turns password sync off (core ADR 0051, Policies).
     var syncsPasswords = true
+    // Encrypted with no team key yet, and this account owns it: the first publish creates the keys.
+    var createsKeys = false
 }
 
 internal struct TeamLibraryConnection: Equatable, Identifiable, Sendable {
@@ -33,6 +35,9 @@ internal struct TeamLibraryQuery: Equatable, Identifiable, Sendable {
     let keyword: String?
     let folderName: String?
     let lastWriter: String?
+    let teamID: String
+    // As on `TeamLibraryConnection`.
+    let canWrite: Bool
 
     var detail: String? {
         lastWriter ?? folderName
@@ -137,7 +142,9 @@ internal struct TeamLibraryContent: Equatable, Sendable {
                         query: query.query,
                         keyword: query.keyword,
                         folderName: folder?.name,
-                        lastWriter: Self.writer(of: item)
+                        lastWriter: Self.writer(of: item),
+                        teamID: team.teamId,
+                        canWrite: team.canWrite
                     ), query.sortOrder)
                 case .folder:
                     continue

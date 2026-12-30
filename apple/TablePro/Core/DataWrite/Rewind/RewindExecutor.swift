@@ -26,28 +26,22 @@ struct RewindExecutor {
 
     let connection: DatabaseConnection
     let scope: DatabaseScope
+    let gate: any ExecutionGate
 
     func plan(
         for record: RewindRecord,
         factory: RowChangeStatementFactory,
         browseBuilder: (any PluginDatabaseDriver)?
     ) async throws -> RewindPlan {
-        let dialect = PluginManager.shared.sqlDialect(for: connection.type)
         let planner = RewindPlanner(
             record: record,
             factory: factory,
-            queryBuilder: TableQueryBuilder(
-                databaseType: connection.type,
-                pluginDriver: browseBuilder,
-                dialect: dialect,
-                pagination: PluginManager.shared.paginationCapability(for: connection.type),
-                dialectQuote: dialect.map { quoteIdentifierFromDialect($0, databaseType: connection.type) } ?? { SQLEscaping.quoteIdentifier($0) },
-                sessionDriver: DatabaseManager.shared.sessionDriver(holding: scope)
-            )
+            queryBuilder: Self.queryBuilder(for: connection.type, scope: scope, browseBuilder: browseBuilder)
         )
         let queries = planner.readQueries()
         let route = DatabaseManager.shared.executionRoute(for: scope)
         let recordedColumns = record.operations.first?.columns ?? []
+        let recordedTypes = Array((record.columnTypeNames ?? [:]).values)
         let matchingByName = PluginManager.shared.supportsFieldRemoval(for: connection.type)
         /// Untracked: nothing offers a Stop for a rewind plan, so registering it only exposed the
         /// read to whatever else on the connection was being cancelled.
@@ -59,7 +53,7 @@ struct RewindExecutor {
             var rows: [RewindCurrentRow] = []
             for query in queries {
                 rows.append(contentsOf: RewindCurrentRow.rows(
-                    of: try await driver.execute(query: query),
+                    of: try await MySQLServerValues.execute(query: query, typeNames: recordedTypes, on: driver),
                     alignedTo: recordedColumns,
                     matchingByName: matchingByName
                 ))
@@ -69,10 +63,43 @@ struct RewindExecutor {
         return try planner.plan(currentRows: currentRows)
     }
 
+    private static func queryBuilder(
+        for databaseType: DatabaseType,
+        scope: DatabaseScope,
+        browseBuilder: (any PluginDatabaseDriver)?
+    ) -> TableQueryBuilder {
+        let dialect = PluginManager.shared.sqlDialect(for: databaseType)
+        return TableQueryBuilder(
+            databaseType: databaseType,
+            pluginDriver: browseBuilder,
+            dialect: dialect,
+            pagination: PluginManager.shared.paginationCapability(for: databaseType),
+            dialectQuote: dialect.map { quoteIdentifierFromDialect($0, databaseType: databaseType) } ?? { SQLEscaping.quoteIdentifier($0) },
+            sessionDriver: DatabaseManager.shared.sessionDriver(holding: scope)
+        )
+    }
+
+    static func valueTypeReads(
+        for operations: [RowWriteOperation],
+        columnTypeNames: [String: String],
+        databaseType: DatabaseType,
+        scope: DatabaseScope
+    ) -> ValueTypeReads? {
+        guard AppSettingsManager.shared.history.keepRewindHistory,
+              let driver = DatabaseManager.shared.driver(for: scope.connectionId) else { return nil }
+        return ValueTypeReads(
+            operations: operations,
+            columnTypeNames: columnTypeNames,
+            databaseType: databaseType,
+            queryBuilder: queryBuilder(for: databaseType, scope: scope, browseBuilder: nil),
+            expression: driver.valueTypeExpression
+        )
+    }
+
     /// A restore is an ordinary write, so it goes into query history like one.
     private func recordHistory(for plan: RewindPlan, results: [DataWriteStepResult]) {
-        for (statement, result) in zip(plan.statements, results) {
-            let sql = statement.sql.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (statement, result) in zip(plan.historyStatements, results) {
+            let sql = statement.trimmingCharacters(in: .whitespacesAndNewlines)
             let request = QueryHistoryRecordRequest(
                 query: sql.hasSuffix(";") ? sql : sql + ";",
                 connectionId: connection.id,
@@ -112,9 +139,8 @@ struct RewindExecutor {
     /// Keeps the restore itself restorable, by storing it as the save it is: the rows it touched,
     /// with the images the other way round. Undoing an undo is then the same operation again
     /// rather than a special case.
-    private func captureInverseRecord(for plan: RewindPlan) async {
+    private func captureInverseRecord(for plan: RewindPlan, operations: [RowWriteOperation]) async {
         guard AppSettingsManager.shared.history.keepRewindHistory else { return }
-        let operations = Self.inverseOperations(of: plan)
         guard !operations.isEmpty else { return }
 
         await QueryHistoryManager.shared.recordRewindSnapshot(
@@ -129,7 +155,8 @@ struct RewindExecutor {
                 identityColumns: plan.record.identityColumns,
                 columnTypeNames: plan.record.columnTypeNames,
                 operations: operations,
-                writtenThroughView: plan.record.writtenThroughView
+                writtenThroughView: plan.record.writtenThroughView,
+                viewBaseTable: plan.record.viewBaseTable
             )
         )
     }
@@ -172,7 +199,7 @@ struct RewindExecutor {
     func apply(_ plan: RewindPlan) async throws -> RewindApplyResult {
         let displaySQL = plan.displayStatements.joined(separator: "\n")
 
-        let writePlan = DataWritePlan(
+        var writePlan = DataWritePlan(
             scope: scope,
             databaseType: connection.type,
             steps: zip(plan.statements, plan.lookups).map { statement, lookup in
@@ -188,10 +215,18 @@ struct RewindExecutor {
             epilogue: plan.epilogue,
             prologueIsRequired: true
         )
+        let inverse = Self.inverseOperations(of: plan)
+        writePlan.valueTypeReads = Self.valueTypeReads(
+            for: inverse,
+            columnTypeNames: plan.record.columnTypeNames ?? [:],
+            databaseType: connection.type,
+            scope: scope
+        )
+        let savedPlan = writePlan
 
         let route = DatabaseManager.shared.executionRoute(for: scope)
         let commitMode = DatabaseManager.shared.commitMode(for: connection.id)
-        let run = try await ExecutionGateProvider.shared.authorizing(
+        let run = try await gate.authorizing(
             OperationRequest(
                 connectionId: connection.id,
                 databaseType: connection.type,
@@ -207,13 +242,13 @@ struct RewindExecutor {
                 route: route,
                 cancellation: .protectedWrite
             ) { driver in
-                try await DataWriteExecutor.run(writePlan, commitMode: commitMode, on: driver)
+                try await DataWriteExecutor.run(savedPlan, commitMode: commitMode, on: driver)
             }
         }
 
         recordHistory(for: plan, results: run.results)
         recordSideStatementHistory(run.sideStatements)
-        await captureInverseRecord(for: plan)
+        await captureInverseRecord(for: plan, operations: inverse.recording(valueTypes: run.valueTypes))
 
         Self.logger.info(
             "Restored \(plan.restorableCount, privacy: .public) rows in \(run.results.count, privacy: .public) statements"

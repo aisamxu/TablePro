@@ -2,25 +2,31 @@
 // the store under the session lock, then a pass that pushes it. What a publish wrote of this device's own items
 // becomes this device's to remove once the team holds it as sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 use tablepro_keys::encoding::TeamId;
 use tablepro_records::record_id::library_ids_match;
-use tablepro_storage::{TeamLibraryCopy, TeamLibraryKind, TeamLibraryRef};
+use tablepro_storage::{
+    TeamLibraryCopy, TeamLibraryItem, TeamLibraryKind, TeamLibraryMove, TeamLibraryQuestion, TeamLibraryRef,
+    TeamLibrarySave, TeamLibraryStore,
+};
 
+use super::super::library_seal::{CAPABILITY, pinned};
 use super::super::{ServiceSync, Session, begin};
-use super::plan::{Planned, TeamView, kind_of, same_item, secret_targets};
+use super::ledger::Ledger;
+use super::placed::Placed;
+use super::plan::{Plan, Planned, TeamView, kind_of, same_item, secret_targets};
+use super::secrets::{EnvelopeWrites, drop_kept};
 use super::unsent::{Unsent, settled};
 use super::writes;
 use crate::adapters::approval::{self, Contest, split_under};
 use crate::adapters::conflict::{contested, left_open, overlay};
-use crate::api::adapter::LocalChange;
 use crate::api::control::PassReason;
 use crate::api::error::SyncError;
 use crate::api::ids::{KindName, RecordKey, ScopeName};
-use crate::api::scopes::ScopeInfo;
+use crate::api::scopes::{LibraryState, ScopeInfo};
 use crate::api::state::{ConflictRow, Row, RowKey, RowRange, Table};
 use crate::api::team_library::{TeamConnection, TeamLibraryError, TeamPublish, UnsentState};
 
@@ -29,22 +35,63 @@ impl ServiceSync {
     pub(super) async fn publish(
         &self,
         team: TeamId,
-        plan: impl FnOnce(&TeamView<'_>) -> Vec<Planned> + Send,
+        plan: impl FnOnce(&TeamView<'_>) -> Result<Plan, TeamLibraryError> + Send,
         secrets: &[TeamConnection],
     ) -> Result<TeamPublish, SyncError> {
         let scope = ScopeName::Team(team);
         self.signed_in()?;
+        // What an earlier publish that never ended left is not this one's to bring back.
+        self.drop_kept_unasked(scope).await?;
+        let publishing = self.publishing(scope, secrets);
+        let published = self.publish_named(scope, plan, secrets).await;
+        drop(publishing);
+        if let Err(error) = self.drop_kept_unasked(scope).await {
+            tracing::warn!(code = error.code(), "copies a publish kept wait for the next pass");
+        }
+        published
+    }
+
+    async fn drop_kept_unasked(&self, scope: ScopeName) -> Result<(), SyncError> {
+        let _session = self.session.lock().await;
+        self.signed_in()?;
+        self.ask_saved(scope, None).await?;
+        self.drop_uncontested(scope).await
+    }
+
+    async fn publish_named(
+        &self,
+        scope: ScopeName,
+        plan: impl FnOnce(&TeamView<'_>) -> Result<Plan, TeamLibraryError> + Send,
+        secrets: &[TeamConnection],
+    ) -> Result<TeamPublish, SyncError> {
+        let shown = self.team_items(scope).await?;
+        // The app listed My Queries before this call, so a move the first pass ends is still one its list knows nothing of.
+        let moving = self.live_rows().await?;
         let first = self.run_pass(PassReason::Person).await;
         self.signed_in()?;
         let session = self.session.lock().await;
         let info = self.writable_team(&session, scope, first.as_ref().err()).await?;
+        self.may_start_library(&session, &info).await?;
+        self.ask_saved(scope, None).await?;
         self.settle_ownership(scope).await?;
         let items = self.team_items(scope).await?;
         let bases = self.team_bases(scope).await?;
         let local = self.team_local(scope).await?;
-        let view = TeamView::new(&items, &bases, &local);
-        let targets = secret_targets(&view, secrets);
-        let planned = plan(&view);
+        let mut view = TeamView::new(&items, &bases, &local);
+        view.asked = self.asked_about(scope).await?;
+        view.mine = self.mine_in_conflict(scope).await?;
+        view.contested = self.contested_in(scope).await?;
+        let rows = self.live_rows().await?;
+        view.moving = moving.into_iter().chain(rows.iter().cloned()).collect();
+        let targets = secret_targets(&view, &shown, secrets);
+        let Plan {
+            writes: planned,
+            left_out,
+        } = plan(&view)?;
+        let ledger = Ledger {
+            changed: edited_on_the_way(scope, &rows, &view, &planned),
+            ..Ledger::default()
+        };
         let removed: Vec<String> = planned
             .iter()
             .filter_map(|planned| match planned {
@@ -56,15 +103,16 @@ impl ServiceSync {
             })
             .collect();
         // Sealed before the policy read is taken: the keys answer from the state file alone.
-        let envelopes = self.envelope_writes(scope, &info, targets, &removed).await?;
+        let mut envelopes = self.envelope_writes(scope, &info, targets, &removed).await?;
+        self.leave_behind(scope, &planned, &mut envelopes).await?;
         let read = self.policy_read().await?;
-        self.write_planned(scope, &planned, &read).await?;
-        self.write_envelopes(scope, &envelopes, Some(&read)).await?;
+        self.write_planned(scope, &planned, &envelopes, ledger, &read).await?;
         drop(read);
         drop(session);
         if planned.is_empty() && envelopes.is_empty() {
             return Ok(TeamPublish {
                 secrets_left_out: envelopes.left_out,
+                left_out,
                 ..TeamPublish::default()
             });
         }
@@ -72,7 +120,11 @@ impl ServiceSync {
         let _session = self.session.lock().await;
         let unsent = self.team_diff(scope).await?;
         let waiting = self.envelopes_waiting(scope, &envelopes).await?;
-        let mut publish = outcome(&planned, &unsent, &info, second.err());
+        let waits = second
+            .as_ref()
+            .ok()
+            .and_then(|report| report.team_problems.get(&scope).cloned());
+        let mut publish = outcome(&planned, &unsent, &info, second.err(), waits);
         publish.edits = publish
             .edits
             .saturating_add(u32::try_from(envelopes.count()).unwrap_or(u32::MAX));
@@ -83,12 +135,30 @@ impl ServiceSync {
             publish.problem = self.envelope_refusal(scope, &envelopes).await?;
         }
         publish.secrets_left_out = envelopes.left_out;
+        publish.left_out = left_out;
         Ok(publish)
+    }
+
+    // An app that can encrypt never starts a team's library unencrypted (0152, New teams).
+    pub(super) async fn may_start_library(&self, session: &Session, info: &ScopeInfo) -> Result<(), SyncError> {
+        let listed = session.body.as_ref().is_some_and(|body| body.lists(CAPABILITY));
+        let Some(state) = info.library.as_ref().map(|library| library.state).filter(|_| listed) else {
+            return Ok(());
+        };
+        if state == LibraryState::Off {
+            let pinned = pinned(begin(&self.state).await?.as_mut(), info.scope).await?;
+            return if !pinned && self.library_empty(info.scope).await? {
+                Err(TeamLibraryError::EncryptionOff.into())
+            } else {
+                Ok(())
+            };
+        }
+        Ok(())
     }
 
     // The team as the scopes body has it, when this account writes its library and it was pulled at least once: an
     // edit planned against nothing would overwrite what the team holds.
-    async fn writable_team(
+    pub(super) async fn writable_team(
         &self,
         session: &Session,
         scope: ScopeName,
@@ -110,16 +180,23 @@ impl ServiceSync {
         Ok(info)
     }
 
-    // Conflicts first: an open one takes the new copy as its side, so Keep Mine never puts back an older one and a sheet
-    // showing that older one is turned away by its digest. The old base no longer says which members this device
-    // changed, so the new copy stands against the team's whole, and the store holds the agreed members with the team's
-    // value in each contested one, as a pull leaves a conflict. Each write checks the sign-in just before it lands.
-    async fn write_planned(
+    // One store write holds the items, their envelopes, the claims and the questions, so an app that dies leaves the
+    // whole save or none of it, and no password stays sealed for a destination its connection no longer has. The
+    // questions then land in the state file: here, or first thing in the next pass, choice or save.
+    // An open conflict takes the new copy as its side, so Keep Mine never puts back an older one and a sheet showing
+    // that older one is turned away by its digest. The old base no longer says which members this device changed, so
+    // the new copy stands against the team's whole, and the store holds the agreed members with the team's value in
+    // each contested one, as a pull leaves a conflict. Each write checks the sign-in just before it lands.
+    pub(super) async fn write_planned(
         &self,
         scope: ScopeName,
         planned: &[Planned],
+        envelopes: &EnvelopeWrites,
+        moves: Ledger,
         read: &Arc<tablepro_account::PolicyRead>,
     ) -> Result<(), SyncError> {
+        // This save's questions take the place of an earlier save's, whose answers may be nowhere else yet.
+        self.ask_saved(scope, Some(read)).await?;
         let open: HashMap<RecordKey, ConflictRow> = begin(&self.state)
             .await?
             .scan(&RowRange::Scope(Table::Conflicts, scope))
@@ -130,70 +207,156 @@ impl ServiceSync {
                 _ => None,
             })
             .collect();
-        let ConflictWrites { rows, stored } = conflict_rows(scope, planned, &open);
-        if !rows.is_empty() {
-            let mut txn = begin(&self.state).await?;
-            for row in rows {
-                match row {
-                    Ok(Row::Conflict(row)) => {
-                        // A member the conflict now contests waits for the choice, not in the review as well.
-                        let open = left_open(Some(&row));
-                        for waiting in approval::rows_of(txn.as_mut(), &row.key).await? {
-                            if waiting.decision.is_waiting() && open(&waiting.field) == Contest::Open {
-                                txn.delete(&RowKey::Approval(waiting.key, waiting.field)).await?;
-                            }
-                        }
-                        txn.put(Row::Conflict(row)).await?;
-                    }
-                    Ok(row) => txn.put(row).await?,
-                    Err(key) => txn.delete(&key).await?,
+        let ConflictWrites { questions, stored } = conflict_writes(scope, planned, &open);
+        let items = planned
+            .iter()
+            .filter_map(|planned| {
+                let (Planned::Put { kind, id, fields, .. } | Planned::Contest { kind, id, fields, .. }) = planned
+                else {
+                    return None;
+                };
+                let fields = match stored.get(id) {
+                    Some(projected) => projected.clone()?,
+                    None => fields.clone(),
+                };
+                Some(TeamLibraryItem {
+                    kind: *kind,
+                    id: id.clone(),
+                    fields,
+                })
+            })
+            .collect();
+        let removed_items: Vec<(TeamLibraryKind, String)> = planned
+            .iter()
+            .filter_map(|planned| match planned {
+                Planned::Delete { kind, id } => Some((*kind, id.clone())),
+                _ => None,
+            })
+            .collect();
+        let removed: HashSet<String> = removed_items
+            .iter()
+            .filter(|(kind, _)| *kind == TeamLibraryKind::Connection)
+            .map(|(_, id)| id.to_lowercase())
+            .collect();
+        let save = TeamLibrarySave {
+            items,
+            removed_items,
+            envelopes: envelopes.puts.clone(),
+            removed_envelopes: envelopes.removes.clone(),
+        };
+        let claims = claims_of(planned);
+        let left = envelopes.left.clone();
+        let mut settled = envelopes.back.clone();
+        settled.extend(envelopes.puts.iter().map(|put| put.id.clone()));
+        let own: Vec<String> = envelopes.removes.iter().chain(&envelopes.set).cloned().collect();
+        let team = scope.wire();
+        self.team_commit_check()?;
+        self.store_write_holding(Some(read), move |store| {
+            store.save_with_ledger_blocking(&team, save, |ledger| {
+                moves.write(ledger);
+                let local = ledger.local(&team);
+                drop_kept(&mut local.kept_envelopes, |connection| {
+                    !removed.contains(&connection.to_lowercase())
+                });
+                // Keep Mine brings back no secret the person cleared or set.
+                local.kept_envelopes.retain(|envelope| !own.contains(&envelope.id));
+                local.agreed_envelopes.retain(|agreed| !own.contains(&agreed.id));
+                local.left_envelopes.retain(|held| {
+                    ![&own, &settled].iter().any(|ids| ids.contains(&held.id))
+                        && !left.iter().any(|left| left.id == held.id)
+                });
+                local.left_envelopes.extend(left);
+                for (kind, id, claim) in claims {
+                    local
+                        .claims
+                        .retain(|held| !(held.kind == kind && library_ids_match(&held.id, &id)));
+                    local.claims.extend(claim);
+                }
+                local.questions = questions;
+            })
+        })
+        .await?;
+        self.ask_saved(scope, Some(read)).await
+    }
+
+    // The rows commit before the store forgets the questions, so an app that dies between the two writes the same rows
+    // again.
+    pub(in crate::service) async fn ask_saved(
+        &self,
+        scope: ScopeName,
+        read: Option<&Arc<tablepro_account::PolicyRead>>,
+    ) -> Result<(), SyncError> {
+        let questions = self.team_local(scope).await?.questions;
+        if questions.is_empty() {
+            return Ok(());
+        }
+        let mut txn = begin(&self.state).await?;
+        for question in questions {
+            let key = RecordKey::new(scope, KindName::of(kind_of(question.kind)), question.id);
+            if question.mine.is_none() && question.theirs.is_none() {
+                txn.delete(&RowKey::Conflict(key)).await?;
+                continue;
+            }
+            let row = ConflictRow {
+                key,
+                base: question.base,
+                mine: question.mine,
+                theirs: question.theirs,
+            };
+            // A member the conflict now contests waits for the choice, not in the review as well.
+            let open = left_open(Some(&row));
+            for waiting in approval::rows_of(txn.as_mut(), &row.key).await? {
+                if waiting.decision.is_waiting() && open(&waiting.field) == Contest::Open {
+                    txn.delete(&RowKey::Approval(waiting.key, waiting.field)).await?;
                 }
             }
-            self.team_commit_check()?;
-            txn.commit_holding(Box::new(Arc::clone(read))).await?;
-            self.refresh_counts().await;
+            txn.put(Row::Conflict(row)).await?;
         }
-        for (kind, adapter) in self.library_adapters(scope) {
-            let changes: Vec<LocalChange> = planned
-                .iter()
-                .filter_map(|planned| match planned {
-                    Planned::Put {
-                        kind: of, id, fields, ..
-                    } if *of == kind => match stored.get(id) {
-                        Some(None) => None,
-                        Some(Some(projected)) => Some(LocalChange::Put {
-                            record_id: id.clone(),
-                            fields: projected.clone(),
-                        }),
-                        None => Some(LocalChange::Put {
-                            record_id: id.clone(),
-                            fields: fields.clone(),
-                        }),
-                    },
-                    Planned::Delete { kind: of, id } if *of == kind => {
-                        Some(LocalChange::Delete { record_id: id.clone() })
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !changes.is_empty() {
-                self.team_commit_check()?;
-                adapter
-                    .apply_holding(scope, changes, Box::new(Arc::clone(read)))
-                    .await?;
-            }
-        }
-        let claims = claims_of(planned);
         self.team_commit_check()?;
-        self.update_local_holding(scope, Some(read), move |local| {
-            for (kind, id, claim) in claims {
-                local
-                    .claims
-                    .retain(|held| !(held.kind == kind && library_ids_match(&held.id, &id)));
-                local.claims.extend(claim);
+        txn.commit_holding(Box::new(read.cloned())).await?;
+        self.team_commit_check()?;
+        self.update_local_holding(scope, read, |local| local.questions.clear())
+            .await?;
+        self.refresh_counts().await;
+        Ok(())
+    }
+
+    // Before anything reads the team scopes. A file that does not read says nothing of the personal scope, which syncs on.
+    pub(in crate::service) async fn finish_saves_before_pass(&self) -> Result<(), SyncError> {
+        match self.unfinished_saves().await {
+            Ok(scopes) => self.ask_saved_in(scopes).await,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    "a save's questions wait for a team library that reads"
+                );
+                Ok(())
             }
-        })
-        .await
+        }
+    }
+
+    pub(in crate::service) async fn finish_saves(&self) -> Result<(), SyncError> {
+        let scopes = self.unfinished_saves().await?;
+        self.ask_saved_in(scopes).await
+    }
+
+    // A sign-in that ended finishes nothing: the save waits for the same account.
+    async fn unfinished_saves(&self) -> Result<Vec<ScopeName>, SyncError> {
+        if self.signed_in().is_err() {
+            return Ok(Vec::new());
+        }
+        let locals = self.store_read(TeamLibraryStore::locals_blocking).await?;
+        let asking = locals.iter().filter(|local| !local.questions.is_empty());
+        Ok(asking
+            .filter_map(|local| ScopeName::parse(&local.team_id).ok())
+            .collect())
+    }
+
+    async fn ask_saved_in(&self, scopes: Vec<ScopeName>) -> Result<(), SyncError> {
+        for scope in scopes {
+            self.ask_saved(scope, None).await?;
+        }
+        Ok(())
     }
 
     // A claim becomes this device's once the team holds the copy it claimed and nothing of it waits to go up; a team
@@ -204,7 +367,7 @@ impl ServiceSync {
             return Ok(());
         }
         let local = self.team_local(scope).await?;
-        if local.claims.is_empty() && local.published.is_empty() {
+        if local.claims.is_empty() && local.published.is_empty() && local.moved_in.is_empty() {
             return Ok(());
         }
         let unsent = self.team_diff(scope).await?;
@@ -242,7 +405,13 @@ impl ServiceSync {
             .filter(|held| live(held.kind, &held.id).is_none() && !waiting(held.kind, &held.id))
             .map(|held| (held.kind, held.id.clone()))
             .collect();
-        if taken.is_empty() && ended.is_empty() && released.is_empty() {
+        let left: Vec<(TeamLibraryKind, String)> = local
+            .moved_in
+            .iter()
+            .filter(|held| live(held.kind, &held.id).is_none() && !waiting(held.kind, &held.id))
+            .map(|held| (held.kind, held.id.clone()))
+            .collect();
+        if taken.is_empty() && ended.is_empty() && released.is_empty() && left.is_empty() {
             return Ok(());
         }
         self.update_local(scope, move |local| {
@@ -255,6 +424,7 @@ impl ServiceSync {
                 .retain(|claim| !named(claim.kind, &claim.id, &taken) && !named(claim.kind, &claim.id, &ended));
             local.declined.retain(|copy| !named(copy.kind, &copy.id, &taken));
             local.published.retain(|held| !named(held.kind, &held.id, &released));
+            local.moved_in.retain(|held| !named(held.kind, &held.id, &left));
             for (kind, id) in taken {
                 if !local.published.iter().any(|held| held.names(kind, &id)) {
                     local.published.push(TeamLibraryRef { kind, id });
@@ -264,44 +434,90 @@ impl ServiceSync {
         .await
     }
 }
+
+// This person's edits of copies still arriving here, so the move does not ask about them. One a teammate changed first
+// still asks.
+fn edited_on_the_way(
+    scope: ScopeName,
+    rows: &[TeamLibraryMove],
+    view: &TeamView<'_>,
+    planned: &[Planned],
+) -> Vec<(TeamLibraryMove, TeamLibraryMove)> {
+    let team = scope.wire();
+    planned
+        .iter()
+        .filter_map(|planned| {
+            let Planned::Put { kind, id, fields, .. } = planned else {
+                return None;
+            };
+            let row = rows
+                .iter()
+                .find(|row| row.to.as_deref() == Some(&team) && row.names(*kind, id))?;
+            let held = Placed::of_team(view.held(*kind, id)?)?;
+            let now = Placed::of_team(&TeamLibraryItem {
+                kind: *kind,
+                id: id.clone(),
+                fields: fields.clone(),
+            })?;
+            held.is_expected(row).then(|| {
+                let accepted = TeamLibraryMove {
+                    accepted: Some(now.content()),
+                    ..row.clone()
+                };
+                (row.clone(), accepted)
+            })
+        })
+        .collect()
+}
+
 // What each planned item does to the conflict open on it, or the ask it opens.
 struct ConflictWrites {
-    // A row to put, or the key of one to drop.
-    rows: Vec<Result<Row, RowKey>>,
+    questions: Vec<TeamLibraryQuestion>,
     // The copy the store takes of each conflicted item: None while it stands against a deletion.
     stored: HashMap<String, Option<Value>>,
 }
 
-fn conflict_rows(scope: ScopeName, planned: &[Planned], open: &HashMap<RecordKey, ConflictRow>) -> ConflictWrites {
-    let mut rows: Vec<Result<Row, RowKey>> = Vec::new();
+fn conflict_writes(scope: ScopeName, planned: &[Planned], open: &HashMap<RecordKey, ConflictRow>) -> ConflictWrites {
+    let mut questions: Vec<TeamLibraryQuestion> = Vec::new();
     let mut stored: HashMap<String, Option<Value>> = HashMap::new();
     for planned in planned {
         let item = planned.item();
         let key = RecordKey::new(scope, KindName::of(kind_of(item.kind)), item.id.clone());
-        let Some(held) = open.get(&key) else {
-            if let Planned::Ask { fields, .. } = planned {
-                rows.push(Ok(Row::Conflict(ConflictRow {
-                    key,
-                    base: None,
-                    mine: Some(fields.clone()),
-                    theirs: None,
-                })));
-            }
-            continue;
+        let question = |base, mine, theirs| TeamLibraryQuestion {
+            kind: item.kind,
+            id: item.id.clone(),
+            base,
+            mine,
+            theirs,
         };
         let mine = match planned {
-            Planned::Put { fields, .. } | Planned::Ask { fields, .. } => Some(fields.clone()),
+            Planned::Put { fields, .. } | Planned::Ask { fields, .. } | Planned::Contest { fields, .. } => {
+                Some(fields.clone())
+            }
             Planned::Delete { .. } => None,
         };
-        if mine == held.theirs {
-            rows.push(Err(RowKey::Conflict(key)));
-            continue;
-        }
-        let row = ConflictRow {
-            key,
-            base: if mine.is_some() { None } else { held.base.clone() },
-            mine,
-            theirs: held.theirs.clone(),
+        let row = match (open.get(&key), planned) {
+            (Some(held), _) if mine == held.theirs => {
+                questions.push(question(None, None, None));
+                continue;
+            }
+            (Some(held), _) => ConflictRow {
+                key,
+                base: if mine.is_some() { None } else { held.base.clone() },
+                mine,
+                theirs: held.theirs.clone(),
+            },
+            (None, Planned::Contest { base, theirs, .. }) => ConflictRow {
+                key,
+                base: Some(base.clone()),
+                mine,
+                theirs: Some(theirs.clone()),
+            },
+            (None, Planned::Ask { .. }) => {
+                questions.push(question(None, mine, None));
+                continue;
+            }
+            (None, _) => continue,
         };
         if let Some(fields) = &row.mine {
             // Against a deletion the store holds nothing until the person answers, as an ask leaves it. A contested
@@ -318,11 +534,11 @@ fn conflict_rows(scope: ScopeName, planned: &[Planned], open: &HashMap<RecordKey
                 )
                 .fields
             });
-            stored.insert(item.id, projected);
+            stored.insert(item.id.clone(), projected);
         }
-        rows.push(Ok(Row::Conflict(row)));
+        questions.push(question(row.base, row.mine, row.theirs));
     }
-    ConflictWrites { rows, stored }
+    ConflictWrites { questions, stored }
 }
 
 // Each planned item's claim: an own item's copy, or none for a move of someone else's item or a removal.
@@ -342,12 +558,18 @@ fn claims_of(planned: &[Planned]) -> Vec<(TeamLibraryKind, String, Option<TeamLi
                     fields: fields.clone(),
                 }),
             ),
-            Planned::Delete { kind, id } => (*kind, id.clone(), None),
+            Planned::Contest { kind, id, .. } | Planned::Delete { kind, id } => (*kind, id.clone(), None),
         })
         .collect()
 }
 
-fn outcome(planned: &[Planned], unsent: &[Unsent], info: &ScopeInfo, failed: Option<SyncError>) -> TeamPublish {
+fn outcome(
+    planned: &[Planned],
+    unsent: &[Unsent],
+    info: &ScopeInfo,
+    failed: Option<SyncError>,
+    waits: Option<String>,
+) -> TeamPublish {
     let mine: Vec<&Unsent> = unsent
         .iter()
         .filter(|unsent| {
@@ -367,6 +589,7 @@ fn outcome(planned: &[Planned], unsent: &[Unsent], info: &ScopeInfo, failed: Opt
     let problem = failed
         .map(|error| error.code().to_owned())
         .or_else(|| (!info.writable).then(|| TeamLibraryError::PullOnly.code().to_owned()))
+        .or(waits)
         .or(refused);
     TeamPublish {
         edits: u32::try_from(planned.len()).unwrap_or(u32::MAX),
@@ -374,5 +597,6 @@ fn outcome(planned: &[Planned], unsent: &[Unsent], info: &ScopeInfo, failed: Opt
         unsent: u32::try_from(mine.len() - conflicts).unwrap_or(u32::MAX),
         problem,
         secrets_left_out: None,
+        left_out: Vec::new(),
     }
 }

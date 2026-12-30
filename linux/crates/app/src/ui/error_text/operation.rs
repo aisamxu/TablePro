@@ -27,6 +27,10 @@ pub fn operation_error_message(error: &OperationError) -> String {
 pub fn connect_error_message(error: &ConnectError) -> String {
     match error {
         ConnectError::Driver(error) => driver_message(error),
+        ConnectError::SupabaseDirectHost { host, .. } => crate::i18n::gettext_f(
+            "Could not reach {host}. Supabase gives this host only an IPv6 address unless the project has the IPv4 add-on, and this network may not support IPv6. The same happens when the project is paused, the host name is mistyped, or this computer is offline. In the Supabase dashboard, check that the project is not paused. Then click Connect, choose Session pooler, and use the host, port and username it shows.",
+            &[("host", host)],
+        ),
         ConnectError::Keyring(KeyringError::SecretNotStored { .. }) => crate::i18n::gettext(
             "No password is saved for this connection, and none was entered. Connect again to type it.",
         ),
@@ -34,7 +38,7 @@ pub fn connect_error_message(error: &ConnectError) -> String {
         ConnectError::UnknownDriver(driver) => {
             crate::i18n::gettext_f("This build of TablePro has no {driver} driver.", &[("driver", driver)])
         }
-        ConnectError::Cancelled => crate::i18n::gettext("The connection was cancelled."),
+        ConnectError::Cancelled => crate::i18n::gettext("Connecting was stopped."),
         ConnectError::Panicked(panic) => panic_message(panic),
     }
 }
@@ -86,7 +90,7 @@ fn build_message(error: &BuildSqlError) -> String {
         ),
         BuildSqlError::NothingToUpdate | BuildSqlError::NoInsertValues => crate::i18n::gettext("No changes to save."),
         BuildSqlError::UndecodableKey => crate::i18n::gettext(
-            "Part of this row's key could not be read from the server, so the row cannot be changed.",
+            "Part of this row’s key could not be read from the server, so the row cannot be changed.",
         ),
         other => crate::i18n::gettext_f(
             "This change cannot be saved: {reason}",

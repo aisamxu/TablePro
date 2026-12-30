@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import TableProCoreTypes
 import TableProPluginKit
 import TableProRedisCore
 
@@ -126,15 +127,13 @@ struct ConnectionURLParser {
         }
 
         var scheme = trimmed[trimmed.startIndex..<schemeEnd.lowerBound].lowercased()
-        let transportSuffix = scheme.lastIndex(of: "+").map { String(scheme[$0...]) }
-
-        var isSSH = false
-        if scheme.hasSuffix("+ssh") {
-            isSSH = true
+        let isSSH = scheme.hasSuffix("+ssh")
+        if isSSH {
             scheme = String(scheme.dropLast(4))
-        } else if let plusIdx = scheme.lastIndex(of: "+"),
-                  !scheme.hasSuffix("+srv") {
-            scheme = String(scheme[scheme.startIndex..<plusIdx])
+        }
+        let transportSuffix = scheme.lastIndex(of: "+").map { String(scheme[$0...]) }
+        if let transportSuffix, transportSuffix != "+srv" {
+            scheme = String(scheme.dropLast(transportSuffix.count))
         }
         scheme = schemeWithoutJDBCPrefix(scheme)
 
@@ -143,24 +142,31 @@ struct ConnectionURLParser {
         }
 
         let isSrv = scheme == "mongodb+srv"
+        let schemeMode = schemeSSLMode(scheme, transportSuffix: transportSuffix)
 
         if opensDatabaseFile(dbType), dbType != .duckdb || scheme == "duckdb" {
             return parseFileURL(String(trimmed[schemeEnd.upperBound...]), type: dbType)
         }
 
         if isSSH {
-            return parseSSHURL(trimmed, schemeEnd: schemeEnd, dbType: dbType)
+            // Such a driver dials the address itself, so the SSH server the link names would never be used.
+            guard !dbType.keepsServerInOwnField else { return .failure(.unsupportedScheme("\(scheme)+ssh")) }
+            return parseSSHURL(trimmed, schemeEnd: schemeEnd, dbType: dbType, schemeMode: schemeMode, isSrv: isSrv)
         }
 
         // Multi-host MongoDB URI: URLComponents can't parse comma-separated hosts
         if dbType == .mongodb && !isSrv {
             let afterScheme = String(trimmed[schemeEnd.upperBound...])
-            if let multiHostResult = parseMultiHostMongoDB(afterScheme, dbType: dbType, isSrv: isSrv) {
+            if let multiHostResult = parseMultiHostMongoDB(afterScheme, dbType: dbType, schemeMode: schemeMode) {
                 return .success(multiHostResult)
             }
         }
 
-        let httpURL = "http://" + String(trimmed[schemeEnd.upperBound...])
+        var afterScheme = String(trimmed[schemeEnd.upperBound...])
+        if dbType == .mssql {
+            afterScheme = escapingInstanceSeparator(in: afterScheme)
+        }
+        let httpURL = "http://" + afterScheme
         guard let components = URLComponents(string: httpURL) else {
             return .failure(.invalidURL)
         }
@@ -171,10 +177,10 @@ struct ConnectionURLParser {
         case .failure(let error): return .failure(error)
         }
 
-        var ext = parseQueryItems(components.percentEncodedQueryItems, dbType: dbType)
+        let ext = parseQueryItems(components.percentEncodedQueryItems, dbType: dbType)
 
         let rawPort = endpoint.port ?? components.port
-        var sslMode = ext.resolvedSSLMode(for: dbType, port: rawPort ?? dbType.defaultPort)
+        let sslMode = ext.resolvedSSLMode(for: dbType, port: rawPort ?? dbType.defaultPort, schemeMode: schemeMode)
         let port = significantPort(rawPort, for: dbType, sslMode: sslMode)
         let username = components.percentEncodedUser.flatMap {
             $0.removingPercentEncoding
@@ -185,7 +191,10 @@ struct ConnectionURLParser {
 
         let catalogPath = databasePath(components.path, type: dbType)
         var database = catalogPath.database
-        // Redis-specific: parse database index from path and handle TLS scheme
+        guard let serverFields = dbType.serverFields(host: endpoint.host, port: port) else {
+            return .failure(.invalidURL)
+        }
+        // Redis-specific: parse database index from path
         var redisDatabase: Int?
         if dbType == .redis {
             switch redisDatabaseIndex(fromPath: database) {
@@ -195,15 +204,7 @@ struct ConnectionURLParser {
             case .failure(let error):
                 return .failure(error)
             }
-            if scheme == "rediss" {
-                sslMode = sslMode ?? .required
-            }
         }
-
-        if scheme == "etcds" {
-            sslMode = sslMode ?? .required
-        }
-        sslMode = sslMode ?? transportSSLMode(transportSuffix)
 
         // Oracle-specific: path component is the service name, not the database name
         var oracleServiceName: String?
@@ -212,13 +213,7 @@ struct ConnectionURLParser {
             database = ""
         }
 
-        // SRV implies TLS and no explicit port
-        if isSrv {
-            ext.useSrv = true
-            if sslMode == nil {
-                sslMode = .required
-            }
-        }
+        // An SRV record names the ports itself.
         let effectivePort = isSrv ? nil : port
         let tls = ImportedTLS(sslMode: sslMode, disablesTLS: ext.disablesTLS, sslFingerprint: ext.sslFingerprint, type: dbType)
 
@@ -253,12 +248,13 @@ struct ConnectionURLParser {
             filterCondition: ext.filterCondition,
             oracleServiceName: oracleServiceName,
             safeModeLevel: ext.safeModeLevel,
-            useSrv: ext.useSrv,
+            useSrv: isSrv,
             mongoQueryParams: ext.mongoQueryParams,
             multiHost: nil,
             additionalFields: tls.additionalFields.merging(endpoint.socketFields) { _, socket in socket }
                 .merging(catalogPath.fields) { current, _ in current }
                 .merging(quackFields(type: dbType, host: endpoint.host, port: rawPort, alias: database)) { current, _ in current }
+                .merging(serverFields) { current, _ in current }
         ))
     }
 
@@ -370,13 +366,33 @@ struct ConnectionURLParser {
             guard let host = components.host, !host.isEmpty else {
                 return .failure(.missingHost)
             }
-            return .success((bareHost(host), [:], nil))
+            guard !holdsJDBCProperties(host, type: type) else { return .failure(.invalidURL) }
+            return .success((instanceHost(bareHost(host), port: components.port, type: type), [:], nil))
         }
+    }
+
+    // `HOST\NAME` is how SQL Server names an instance, and URLComponents refuses the bare backslash.
+    private static func escapingInstanceSeparator(in afterScheme: String) -> String {
+        let end = afterScheme.firstIndex { "/?#".contains($0) } ?? afterScheme.endIndex
+        let start = afterScheme[..<end].lastIndex(of: "@") ?? afterScheme.startIndex
+        guard let separator = afterScheme[start..<end].firstIndex(of: "\\") else { return afterScheme }
+        return afterScheme.replacingCharacters(in: separator...separator, with: "%5C")
+    }
+
+    // A written port goes straight to the instance, 1433 too, so its name says nothing more.
+    private static func instanceHost(_ host: String, port: Int?, type: DatabaseType) -> String {
+        guard type == .mssql, port != nil else { return host }
+        return ServerInstanceName(host).host
+    }
+
+    // `;databaseName=...` after a SQL Server's host, which URLComponents reads as part of it.
+    private static func holdsJDBCProperties(_ host: String, type: DatabaseType) -> Bool {
+        type == .mssql && host.contains(";")
     }
 
     // URLComponents keeps an IPv6 literal's brackets, which are URL syntax: a driver dials the bare address,
     // as the SSH form already reads it.
-    private static func bareHost(_ host: String) -> String {
+    static func bareHost(_ host: String) -> String {
         guard host.hasPrefix("["), host.hasSuffix("]"), host.count > 2 else { return host }
         return String(host.dropFirst().dropLast())
     }
@@ -458,16 +474,21 @@ struct ConnectionURLParser {
         return .success(path)
     }
 
-    // The Bolt convention, as in `neo4j+s://`: `+s` verifies the certificate, `+ssc` accepts a self-signed one.
-    private static func transportSSLMode(_ suffix: String?) -> SSLMode? {
-        switch suffix {
+    // The TLS a scheme asks for by its name, which the query can turn off or set a stricter or looser check for. `+s` and `+ssc` are the
+    // Bolt convention, as in `neo4j+s://`: the first verifies the certificate, the second accepts a self-signed one.
+    private static func schemeSSLMode(_ scheme: String, transportSuffix: String?) -> SSLMode? {
+        switch transportSuffix {
         case "+s": return .verifyIdentity
         case "+ssc": return .required
+        default: break
+        }
+        switch scheme {
+        case "rediss", "etcds", "mongodb+srv": return .required
         default: return nil
         }
     }
 
-    private static func resolveDBType(from scheme: String) -> DatabaseType? {
+    static func resolveDBType(from scheme: String) -> DatabaseType? {
         switch scheme {
         case "postgresql", "postgres":
             return .postgresql
@@ -507,7 +528,9 @@ struct ConnectionURLParser {
     private static func parseSSHURL(
         _ urlString: String,
         schemeEnd: Range<String.Index>,
-        dbType: DatabaseType
+        dbType: DatabaseType,
+        schemeMode: SSLMode?,
+        isSrv: Bool
     ) -> Result<ParsedConnectionURL, ConnectionURLParseError> {
         let afterScheme = String(urlString[schemeEnd.upperBound...])
 
@@ -599,14 +622,18 @@ struct ConnectionURLParser {
             host = dbHostPort
         }
 
+        if dbType == .mssql {
+            host = instanceHost(host.removingPercentEncoding ?? host, port: port, type: dbType)
+        }
+        guard !holdsJDBCProperties(host, type: dbType) else { return .failure(.invalidURL) }
         if host.isEmpty {
             host = "127.0.0.1"
         }
 
         let ext = parseSSHQueryString(queryString, dbType: dbType)
-        let sslMode = ext.resolvedSSLMode(for: dbType, port: port ?? dbType.defaultPort)
+        let sslMode = ext.resolvedSSLMode(for: dbType, port: port ?? dbType.defaultPort, schemeMode: schemeMode)
         let explicitPort = port
-        port = significantPort(port, for: dbType, sslMode: sslMode)
+        port = isSrv ? nil : significantPort(port, for: dbType, sslMode: sslMode)
         let tls = ImportedTLS(sslMode: sslMode, disablesTLS: ext.disablesTLS, sslFingerprint: ext.sslFingerprint, type: dbType)
         let catalogPath = databasePath(database, type: dbType, percentEncoded: true)
         database = catalogPath.database
@@ -660,7 +687,7 @@ struct ConnectionURLParser {
             filterCondition: ext.filterCondition,
             oracleServiceName: oracleServiceName,
             safeModeLevel: ext.safeModeLevel,
-            useSrv: ext.useSrv,
+            useSrv: isSrv,
             mongoQueryParams: ext.mongoQueryParams,
             multiHost: nil,
             additionalFields: tls.additionalFields.merging(catalogPath.fields) { current, _ in current }
@@ -673,7 +700,7 @@ struct ConnectionURLParser {
     private static func parseMultiHostMongoDB(
         _ afterScheme: String,
         dbType: DatabaseType,
-        isSrv: Bool
+        schemeMode: SSLMode?
     ) -> ParsedConnectionURL? {
         var mainPart = afterScheme
         var queryString: String?
@@ -728,7 +755,7 @@ struct ConnectionURLParser {
             database: database,
             username: username,
             password: password,
-            sslMode: ext.resolvedSSLMode(for: dbType, port: firstPort ?? dbType.defaultPort),
+            sslMode: ext.resolvedSSLMode(for: dbType, port: firstPort ?? dbType.defaultPort, schemeMode: schemeMode),
             disablesTLS: ext.disablesTLS,
             authSource: ext.authSource,
             sshHost: nil,
@@ -752,7 +779,7 @@ struct ConnectionURLParser {
             filterCondition: ext.filterCondition,
             oracleServiceName: nil,
             safeModeLevel: ext.safeModeLevel,
-            useSrv: isSrv,
+            useSrv: false,
             mongoQueryParams: ext.mongoQueryParams,
             multiHost: multiHost,
             additionalFields: [:]
@@ -785,15 +812,14 @@ struct ConnectionURLParser {
         var filterValue: String?
         var filterCondition: String?
         var safeModeLevel: Int?
-        var useSrv: Bool = false
         var mongoQueryParams: [String: String] = [:]
 
-        func resolvedSSLMode(for type: DatabaseType, port: Int) -> SSLMode? {
+        func resolvedSSLMode(for type: DatabaseType, port: Int, schemeMode: SSLMode?) -> SSLMode? {
             if let sslMode { return sslMode }
             guard !disablesTLS else { return nil }
             let portImpliesTLS = type.impliedSSLMode(forPort: port) != nil
-            guard requestsTLS || portImpliesTLS else { return nil }
-            if let tlsVerification { return tlsVerification }
+            guard schemeMode != nil || requestsTLS || portImpliesTLS else { return nil }
+            if let mode = tlsVerification ?? schemeMode { return mode }
             return requestsTLS ? type.sslModeWhenTLSEnabled : nil
         }
     }

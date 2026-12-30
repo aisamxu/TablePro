@@ -73,12 +73,14 @@ pub(crate) async fn fetch_indexes(calls: &CallClient, table: &CatalogTable) -> R
     let sorting = index_keys(&keys.sorting_key);
     if !sorting.is_empty() {
         indexes.push(IndexInfo {
+            schema: None,
             name: format!("{}_sorting_key", table.name),
             keys: sorting,
             unique: false,
             primary: true,
             predicate: None,
             definition: None,
+            constraint: None,
         });
     }
     let sql = "SELECT name, expr, type_full, granularity FROM system.data_skipping_indices \
@@ -98,12 +100,14 @@ pub(crate) async fn fetch_indexes(calls: &CallClient, table: &CatalogTable) -> R
             row.optional_u64(3)?.unwrap_or(1)
         );
         indexes.push(IndexInfo {
+            schema: None,
             keys: index_keys(&expression),
             name,
             unique: false,
             primary: false,
             predicate: None,
             definition: Some(definition),
+            constraint: None,
         });
     }
     Ok(indexes)

@@ -111,6 +111,7 @@ fn record(name: &str, database: &str) -> ConnectionRecord {
         connect_timeout_secs: None,
         allows_file_access: None,
         edited_from: None,
+        oracle: None,
     }
 }
 
@@ -148,6 +149,7 @@ async fn connected(core: &Core, dir: &Path, name: &str, project: Option<&str>) -
         driver_id: None,
         read_only: false,
         create: true,
+        key: None,
     };
     core.open_file(request, None).await.unwrap().close().await.unwrap();
     let mut record = record(name, &path.display().to_string());

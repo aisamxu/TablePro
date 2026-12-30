@@ -38,15 +38,19 @@ extension QueryExecutionCoordinator {
         )
     }
 
-    func parseSchemaMetadata(_ schema: FetchedTableSchema) -> ParsedSchemaMetadata {
-        QueryExecutor.parseSchemaMetadata(
+    // Only a table tab's rows hold their FLOAT values in full; a typed query keeps the server's text for them.
+    func parseSchemaMetadata(_ schema: FetchedTableSchema, tabId: UUID) -> ParsedSchemaMetadata {
+        let isTableTab = parent.tabManager.tabs.first { $0.id == tabId }?.tabType == .table
+        return QueryExecutor.parseSchemaMetadata(
             schema,
             rowMatchExcludedTypePrefixes: PluginManager.shared.rowMatchExcludedTypePrefixes(
                 for: parent.connection.type
             ),
             rowMatchTextTypePrefixes: PluginManager.shared.rowMatchTextTypePrefixes(
                 for: parent.connection.type
-            )
+            ),
+            readsWholeFloats: isTableTab
+                && MySQLServerValues.sendsWholeFloats(parent.connection.type, server: parent.serverIdentity)
         )
     }
 
@@ -227,6 +231,8 @@ extension QueryExecutionCoordinator {
         absentCells: [Int: Set<Int>] = [:],
         unloadedCells: [Int: [Int: Int]] = [:],
         columnOrigins: [PluginColumnOrigin?]? = nil,
+        valueTypes: [Int: [String?]] = [:],
+        unreadableColumn: String? = nil,
         store: StoredResult? = nil,
         prepared: TableRows.PreparedRows? = nil,
         trigger: TableLoadTrigger = .userInitiated
@@ -276,11 +282,12 @@ extension QueryExecutionCoordinator {
             exportDocuments: exportDocuments,
             absentCells: absentCells,
             unloadedCells: unloadedCells,
+            valueTypes: valueTypes,
             shape: shape,
             store: store
         )
 
-        let newTableRows = TableRows.from(
+        var newTableRows = TableRows.from(
             prepared: builtRows,
             columnTypes: columnTypes,
             columnDefaults: resolved.columnDefaults,
@@ -296,6 +303,7 @@ extension QueryExecutionCoordinator {
             foreignKeysFetched: resolved.foreignKeysFetched,
             columnOrigins: columnOrigins
         )
+        newTableRows.unreadableColumn = unreadableColumn
         let previousTableName = parent.tabManager.tabs[idx].tableContext.tableName
         let definitionChanged = parent.tabSessionRegistry.needsDefinition(existingTabId)
         parent.flushBufferToActiveResult(tabId: existingTabId, pinnedOnly: true)
@@ -554,7 +562,7 @@ extension QueryExecutionCoordinator {
         tableName: String,
         resultSetId: UUID?
     ) {
-        let parsed = parseSchemaMetadata(schema)
+        let parsed = parseSchemaMetadata(schema, tabId: tabId)
         guard resultStillActive(tabId, resultSetId) else {
             // Dropping it left the result with no account of server-owned columns, and nothing re-fetches on the way back.
             applyPhase2MetadataToInactiveResult(parsed: parsed, tabId: tabId, resultSetId: resultSetId)
@@ -954,7 +962,8 @@ extension QueryExecutionCoordinator {
         connection conn: DatabaseConnection,
         serverOutput: PluginServerOutput = .none,
         trigger: TableLoadTrigger = .userInitiated,
-        historySource: QueryHistorySource? = nil
+        historySource: QueryHistorySource? = nil,
+        origin: TabErrorOrigin = .statement(nil)
     ) {
         let diagnosis = DatabaseWriteRejectionDiagnosis.formatted(error)
         let message = ServerOutputCapture.failureMessage(diagnosis, output: serverOutput)
@@ -964,6 +973,7 @@ extension QueryExecutionCoordinator {
         let offer = ConnectionSettingOffer(error)
         presentTabFailure(message, announcing: diagnosis, onTab: tabId) { tab in
             tab.execution.errorQuery = sql
+            tab.execution.errorOrigin = origin
             tab.execution.lastExecutedAt = Date()
             tab.execution.executionTime = nil
             tab.execution.settingOffer = offer

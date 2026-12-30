@@ -82,12 +82,7 @@ private extension NavicatImporter {
             throw ForeignAppImportError.fileNotFound(displayName)
         }
 
-        let document: XMLDocument
-        do {
-            document = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
-        } catch {
-            throw ForeignAppImportError.parseError(error.localizedDescription)
-        }
+        let document = try ForeignAppXML.document(data)
 
         let nodes = (try? document.nodes(forXPath: "//Connection")) ?? []
         return nodes.compactMap { $0 as? XMLElement }
@@ -203,7 +198,8 @@ private extension NavicatImporter {
         case "VERIFY-CA": return SSLMode.verifyCa.rawValue
         case "VERIFY-FULL": return SSLMode.verifyIdentity.rawValue
         case "PREFER", "ALLOW": return SSLMode.preferred.rawValue
-        default: return SSLMode.required.rawValue
+        case "", "REQUIRE", "DISABLE": return SSLMode.required.rawValue
+        default: return raw
         }
     }
 }

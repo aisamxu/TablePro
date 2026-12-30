@@ -17,10 +17,7 @@ extension MainContentView {
                 mode: .tables(
                     connection: exportConnection,
                     preselection: coordinator.exportPreselection
-                        ?? .tables(
-                            fromSidebarSelection: coordinator.windowSidebarState.selectedTables,
-                            grouping: PluginManager.shared.databaseGroupingStrategy(for: connection.type)
-                        )
+                        ?? coordinator.exportPreselection(of: coordinator.selectedTablesForExport)
                 ),
                 sidebarTables: tables,
                 initialFormatId: coordinator.exportFormatId,
@@ -29,7 +26,7 @@ extension MainContentView {
         case .exportQueryResults:
             if let tab = coordinator.tabManager.selectedTab {
                 let fileName = tab.tableContext.tableName ?? "query_results"
-                if tab.pagination.hasMoreRows, let baseQuery = tab.pagination.baseQueryForMore {
+                if coordinator.exportsByRunningAgain(tab), let baseQuery = tab.pagination.baseQueryForMore {
                     ExportDialog(
                         isPresented: dismissBinding,
                         mode: .streamingQuery(
@@ -44,9 +41,10 @@ extension MainContentView {
                         isPresented: dismissBinding,
                         mode: .queryResults(
                             connection: connectionWithCurrentDatabase,
-                            tableRows: coordinator.tabSessionRegistry.tableRows(for: tab.id),
+                            tableRows: coordinator.exportedRows(of: tab),
                             suggestedFileName: fileName,
-                            fillUnloaded: coordinator.unloadedValueFill(for: tab)
+                            fillUnloaded: coordinator.unloadedValueFill(for: tab),
+                            hasMoreRows: tab.pagination.hasMoreRows
                         ),
                         sheetWork: coordinator.sheetWork
                     )
@@ -86,8 +84,6 @@ extension MainContentView {
                     leftOut: batch.leftOut
                 )
             }
-        case .transferTables(let launch):
-            transferSheet(launch: launch, dismiss: dismissBinding)
         case .backupDatabase(let databases):
             BackupDatabaseFlow(
                 isPresented: dismissBinding,

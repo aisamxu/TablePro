@@ -198,6 +198,44 @@ public sealed class TableDesignTests
     }
 
     [Fact]
+    public async Task ARefreshSavesOrDropsTheDraftFirstAndGoesOnOnlyThen()
+    {
+        var (design, designer, view) = await OpenAsync();
+
+        // Nothing to lose, so nothing to ask.
+        Assert.True(await design.RefreshAsync());
+        Assert.Empty(view.RefreshesAsked);
+        Assert.Equal(2, designer.Opens);
+        design.SetColumnName(design.Columns[1], "title");
+
+        Assert.False(await design.RefreshAsync());
+        view.RefreshAnswer = SaveBeforeClose.Save;
+        designer.Outcome = new TableSaveOutcome.Failed(Error("driver.syntax"));
+        Assert.False(await design.RefreshAsync());
+
+        Assert.Equal(1, designer.Runs);
+        Assert.Equal(2, designer.Opens);
+        Assert.True(design.HasChanges);
+        Assert.Equal("title", design.Columns[1].Current.Name);
+
+        designer.Outcome = TableSaveOutcome.Done.Instance;
+        Assert.True(await design.RefreshAsync());
+
+        Assert.Equal(2, designer.Runs);
+        Assert.False(design.HasChanges);
+        Assert.Equal("title", design.Columns[1].Current.Name);
+
+        design.SetColumnName(design.Columns[1], "label");
+        view.RefreshAnswer = SaveBeforeClose.DontSave;
+        Assert.True(await design.RefreshAsync());
+
+        Assert.Equal(2, designer.Runs);
+        Assert.False(design.HasChanges);
+        Assert.Equal("title", design.Columns[1].Current.Name);
+        Assert.Equal<bool>([true, true, true, true], view.RefreshesAsked);
+    }
+
+    [Fact]
     public async Task AnUnknownOutcomeHoldsTheNextSaveUntilDiscardReadsTheTableAgain()
     {
         var designer = new FakeTableDesigner(People())
@@ -395,6 +433,16 @@ public sealed class TableDesignTests
         Assert.Null(design.ExpressionProblem("1=1; DROP TABLE people"));
     }
 
+    [Fact]
+    public async Task OnUpdateIsAChoiceOnlyWhereTheEngineTakesAnAction()
+    {
+        var (design, _, _) = await OpenAsync();
+        var (oracle, _, _) = await OpenAsync(new FakeTableDesigner(People()) { UpdateActions = [ReferentialAction.NoAction] });
+
+        Assert.True(design.Abilities.ChoosesUpdateAction);
+        Assert.False(oracle.Abilities.ChoosesUpdateAction);
+    }
+
     private static TableDraft People() => new(
         null,
         "people",
@@ -442,6 +490,9 @@ internal sealed class FakeTableDesigner(TableDraft start, bool newTable = false)
 
     public bool RefusesRename { get; set; }
 
+    public IReadOnlyList<ReferentialAction> UpdateActions { get; set; } =
+        [ReferentialAction.NoAction, ReferentialAction.Cascade];
+
     public bool TableOptions { get; set; }
 
     public TableSaveOutcome Outcome { get; set; } = TableSaveOutcome.Done.Instance;
@@ -488,7 +539,7 @@ internal sealed class FakeTableDesigner(TableDraft start, bool newTable = false)
         return new DesignerAbilities(
             newTable, true, true, true, columns, [.. draft.Indexes.Select(_ => (ChangeRefusal?)null)], null,
             false, true, false, false, TableOptions, false, true, true, true, NumbersOutsideKey, true,
-            [ReferentialAction.NoAction, ReferentialAction.Cascade], false, "TEXT", ["INTEGER", "TEXT"],
+            [ReferentialAction.NoAction, ReferentialAction.Cascade], UpdateActions, false, "TEXT", ["INTEGER", "TEXT"],
             TableOptions ? 127UL : null);
     }
 
@@ -598,4 +649,15 @@ internal sealed class FakeDesignView : ITableDesignView
     }
 
     public Task<bool> ConfirmDiscardAsync() => Task.FromResult(true);
+
+    public SaveBeforeClose RefreshAnswer { get; set; } = SaveBeforeClose.Cancel;
+
+    // Whether each question before a Refresh offered Save.
+    public List<bool> RefreshesAsked { get; } = [];
+
+    public Task<SaveBeforeClose> AskSaveBeforeRefreshAsync(bool offerSave)
+    {
+        RefreshesAsked.Add(offerSave);
+        return Task.FromResult(RefreshAnswer);
+    }
 }

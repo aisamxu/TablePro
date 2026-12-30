@@ -111,6 +111,13 @@ pub(super) fn saved_query_option(app: ForeignApp) -> OptionText {
     }
 }
 
+pub(super) fn missing_banner(app: ForeignApp) -> String {
+    gettext_f(
+        "Some {app} connections could not be read, so they are not listed",
+        &[("app", app.display_name())],
+    )
+}
+
 pub(super) fn password_banner(app: ForeignApp, outcome: PasswordOutcome) -> Option<String> {
     match outcome {
         PasswordOutcome::LeftInKeychain => Some(gettext_f(
@@ -141,7 +148,7 @@ pub(super) fn collect_failure(app: ForeignApp, error: &ForeignImportError) -> St
                 &[("app", app.display_name())],
             )
         }
-        ForeignImportError::Cancelled => gettext("The import was cancelled."),
+        ForeignImportError::Cancelled => gettext("The import was stopped."),
     }
 }
 
@@ -197,7 +204,13 @@ pub(super) fn note_text(note: &RowNote) -> String {
             "SSL {from} becomes {to}",
             &[("from", &ssl_mode_name(*from)), ("to", &tls_mode_name(*to))],
         ),
-        RowNote::TlsSettingsNotRead => gettext("Its TLS settings could not be read, so it would connect without TLS"),
+        RowNote::TlsSettingsNotRead { mode: TlsMode::Disable } => {
+            gettext("Its TLS settings could not be read, and this engine connects without TLS")
+        }
+        RowNote::TlsSettingsNotRead { mode } => gettext_f(
+            "Its TLS settings could not be read, so it imports with SSL set to “{mode}”",
+            &[("mode", &tls_mode_name(*mode))],
+        ),
         RowNote::TlsFromDriverDefault { mode } => gettext_f(
             "SSL {mode} is on because the other app encrypts this connection by default",
             &[("mode", &ssl_mode_name(*mode))],
@@ -225,6 +238,7 @@ pub(super) fn note_text(note: &RowNote) -> String {
             "The key {path} of jump host {host} is not kept",
             &[("host", host), ("path", path)],
         ),
+        RowNote::SshConfigFileNotKept { path } => gettext_f("SSH config file {path} is not kept", &[("path", path)]),
         RowNote::FieldsNotKept { fields } => gettext_f("Not kept: {fields}", &[("fields", &fields.join(", "))]),
     }
 }
@@ -260,7 +274,7 @@ pub(super) fn query_subtitle(row: &QueryRow, status: Option<QueryStatus>) -> Str
         }
         Some(QueryAvailability::ConnectionSkipped) => gettext("Not imported: its connection is not imported"),
         Some(QueryAvailability::TooLarge) => gettext("Not imported: larger than a saved query can be"),
-        Some(QueryAvailability::NameTooLong) => gettext("Not imported: its name is longer than a saved query's can be"),
+        Some(QueryAvailability::NameTooLong) => gettext("Not imported: its name is longer than a saved query’s can be"),
         Some(QueryAvailability::AddedByAnotherRow) => {
             gettext("Another query of this name is imported for its connection")
         }

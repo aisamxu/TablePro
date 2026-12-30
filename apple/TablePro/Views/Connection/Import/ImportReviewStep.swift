@@ -4,6 +4,7 @@ import TableProImport
 
 internal enum ImportReviewBanner: Equatable {
     case credentialsNotRead
+    case warning(String)
     case notice(String)
 }
 
@@ -48,14 +49,14 @@ internal struct ImportReviewStep: View {
                     .disabled(isRequestingImport)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: String(
-                    format: String(localized: "%d of %d connections selected"),
+                Text(verbatim: String.localizedStringWithFormat(
+                    String(localized: "%d of %d connections selected"),
                     review.selectedConnectionCount,
                     review.preview.connections.count
                 ))
                 if !review.preview.queries.isEmpty {
-                    Text(verbatim: String(
-                        format: String(localized: "%d of %d saved queries selected"),
+                    Text(verbatim: String.localizedStringWithFormat(
+                        String(localized: "%d of %d saved queries selected"),
                         review.includedQueryCount,
                         review.preview.queries.count
                     ))
@@ -89,8 +90,8 @@ internal struct ImportReviewStep: View {
         let connections = preview.connections
         guard !connections.isEmpty, selectedCount == 0,
               connections.allSatisfy({ $0.duplicate != nil }) else { return nil }
-        return String(
-            format: String(localized: "All %lld connections are already in your library. Select the ones to add again and choose how."),
+        return String.localizedStringWithFormat(
+            String(localized: "All %lld connections are already in your library. Select the ones to add again and choose how."),
             connections.count
         )
     }
@@ -104,6 +105,9 @@ internal struct ImportReviewStep: View {
                 severity: .warning
             )
             .font(.callout)
+        case .warning(let text):
+            NoticeLabel(text, severity: .warning)
+                .font(.callout)
         case .notice(let text):
             NoticeLabel(text, severity: .info)
                 .font(.callout)
@@ -147,6 +151,12 @@ internal struct ImportReviewStep: View {
         }
         let rules = preview.environment.rules
         let collected = preview.collected
+        if collected.connectionsMissing, case .foreignApp(let name) = collected.source {
+            banners.append(.warning(String(
+                format: String(localized: "Some %@ connections could not be read, so they are not listed."),
+                name
+            )))
+        }
         if !rules.supportsSavedQueries,
            !collected.bundle.savedQueries.isEmpty || !collected.oversizedQueries.isEmpty {
             banners.append(.notice(String(localized: "Saved queries can't be read right now, so they are not imported.")))

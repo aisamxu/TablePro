@@ -10,11 +10,13 @@ mod client_relay;
 pub mod completion;
 pub mod connect;
 pub mod diagram;
+pub mod editor_read;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fakes;
 pub mod health;
 pub mod link;
 pub mod operation;
+pub mod processes;
 pub mod registry;
 pub mod runtime;
 pub mod session;
@@ -28,7 +30,9 @@ pub use connect::{
     ConnectionMetadata, Connector, CredentialSource, DriverConnector, NoStoredCredentials, PendingSave, PendingSession,
     PersistReport, RefreshedRequest, RequestTarget, persist_pending_save, resolve_saved,
 };
-pub use health::{FailureCause, LinkGeneration, MonitorSignal, ReachabilityTarget, ReviewedHostKey, SessionHealth};
+pub use health::{
+    FailureCause, LinkGeneration, MonitorSignal, Reachability, ReachabilityTarget, ReviewedHostKey, SessionHealth,
+};
 pub use link::{CloseReport, ConnectionLease, EstablishedConnection};
 pub use operation::{DeadlinePolicy, DefaultDeadlines, OperationError, OperationKind, OperationRunner};
 pub use registry::{ClaimError, RegistryEvent, SessionClaim, SessionKey, SessionRegistry};

@@ -143,6 +143,17 @@ impl TeamBook {
         self.rings.get(&version)
     }
 
+    // Where the walk down the rings from the version in force ends at a restart this account signed.
+    pub(crate) fn restarted_at(&self) -> Option<Version> {
+        let mut at = self.row.as_ref()?.version;
+        while self.rings.contains_key(&at) {
+            at = at.previous()?;
+        }
+        self.version_record(at)
+            .filter(|record| record.start == Start::Over && record.signer == self.me && at > Version::FIRST)
+            .map(|record| record.key.version)
+    }
+
     pub(crate) fn wraps_of(&self, version: Version) -> impl Iterator<Item = &Wrap> {
         self.wraps.get(&version).into_iter().flatten().map(|item| &item.value)
     }
@@ -386,6 +397,27 @@ impl TeamBook {
         Ok(())
     }
 
+    // How the next version starts, when `step` holds it because its signer's key change is open. The row stays as it is,
+    // so this is only what the person is told.
+    pub(crate) async fn held_behind_key_change(&self, facts: &mut dyn TeamFacts) -> Result<Option<Start>, SyncError> {
+        let Some(row) = self.row.as_ref().filter(|row| row.state == KeyVersionState::Ok) else {
+            return Ok(None);
+        };
+        let Some(item) = row.version.next().ok().and_then(|next| self.versions.get(&next)) else {
+            return Ok(None);
+        };
+        let record = &item.value;
+        if !facts.pin(record.signer).await?.is_some_and(|pin| pin.alert) {
+            return Ok(None);
+        }
+        let Some(Certificate::Alerted(signer) | Certificate::Usable(signer)) =
+            facts.certificate(record.signer, record.signer_av).await?
+        else {
+            return Ok(None);
+        };
+        Ok(record.verify(&self.origin, &signer.ask).is_ok().then_some(record.start))
+    }
+
     // A flow that uses the version the device holds checks first that the record it holds there is the anchored one.
     pub(crate) fn check_anchor(&self) -> Result<(), SyncError> {
         if let Some(row) = &self.row
@@ -430,7 +462,7 @@ impl TeamBook {
     // before; then the device goes up the chain above it by the holder rule and takes the newest version there that
     // Advancing takes. The versions it passes are historical: a signature counts as it did when it was made, so a
     // signer's later `av` never stops a device on the team's history.
-    async fn join(&mut self, facts: &mut dyn TeamFacts, progress: &mut Progress) -> Result<(), SyncError> {
+    pub(crate) async fn join(&mut self, facts: &mut dyn TeamFacts, progress: &mut Progress) -> Result<(), SyncError> {
         let Some((first, holders)) = self.first_use(facts, progress).await? else {
             return Ok(());
         };
@@ -445,6 +477,58 @@ impl TeamBook {
         self.take(version, digest, holders);
         progress.events.push(TeamEvent::Joined { version });
         Ok(())
+    }
+
+    // A device that opens nothing of the version it holds goes up from it as one new to the team (0100): the wraps its
+    // account signed there under the keys it left would no longer count, and the version an owner or admin wrote to let
+    // it back in would stop it. Until the chain has one to take it waits. None leaves the team to Advancing, as with
+    // no next version, one above it that starts over, or another record in the place of the one held.
+    pub(crate) async fn rejoin(&mut self, facts: &mut dyn TeamFacts) -> Result<Option<Progress>, SyncError> {
+        let Some(row) = self.row.clone() else { return Ok(None) };
+        let continues = row
+            .version
+            .next()
+            .ok()
+            .and_then(|next| self.versions.get(&next))
+            .is_some_and(|item| item.value.start == Start::Next);
+        if !continues || self.check_anchor().is_err() {
+            return Ok(None);
+        }
+        let mut holders: BTreeSet<Holder> = row.holders.iter().copied().collect();
+        if holders.is_empty() {
+            let Some((signer, av)) = self
+                .versions
+                .get(&row.version)
+                .map(|item| (item.value.signer, item.value.signer_av))
+            else {
+                return Ok(None);
+            };
+            let Check::Pass((signer, _)) = signer_check(facts, signer, av, true).await? else {
+                return Ok(None);
+            };
+            holders.insert(Holder {
+                account: signer.account,
+                ik: signer.ik,
+            });
+        }
+        let newest = self.newest_on_chain(row.version, &holders, facts).await?;
+        let starts_over = self
+            .versions
+            .iter()
+            .any(|(version, item)| *version > row.version && item.value.start == Start::Over);
+        if newest.is_none() && starts_over {
+            return Ok(None);
+        }
+        let mut progress = Progress::default();
+        if let Some((version, holders)) = newest
+            && let Some(item) = self.versions.get(&version)
+        {
+            let digest = item.value.digest(&self.origin)?;
+            self.take(version, digest, holders);
+            progress.events.push(TeamEvent::Advanced { version });
+        }
+        self.hold_what_lies_ahead(&mut progress);
+        Ok(Some(progress))
     }
 
     async fn newest_on_chain(

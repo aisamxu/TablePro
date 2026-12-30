@@ -233,6 +233,23 @@ final class JSONRowInspectorViewModel: ObservableObject {
         ClipboardService.shared.writeText(text)
     }
 
+    /// Each key drawn once, in the order it shows.
+    var visibleKeys: [String] {
+        Self.unique(displayRows.compactMap(\.key.text))
+    }
+
+    var visibleLinks: [String] {
+        Self.unique(displayRows.compactMap { row in
+            guard case .link(let url) = row.decoration else { return nil }
+            return url.absoluteString
+        })
+    }
+
+    private static func unique(_ texts: [String]) -> [String] {
+        var seen: Set<String> = []
+        return texts.filter { seen.insert($0).inserted }
+    }
+
     // MARK: - Foreign Keys
 
     private func autoExpandForeignKeys(in root: JSONRowNode) {
@@ -299,11 +316,10 @@ final class JSONRowInspectorViewModel: ObservableObject {
             } catch {
                 Self.logger.error("Foreign key expansion failed: \(error.localizedDescription)")
                 guard let self, !Task.isCancelled, generation == self.generation else { return }
-                let unreadable = (error as? ForeignKeyRowFetcher.FetchFailure) == .unreadableKey
+                let failure = error as? ForeignKeyRowFetcher.FetchFailure
                 self.states.failures[path] = .failed(
-                    unreadable
-                        ? ForeignKeyRowFetcher.FetchFailure.unreadableKeyMessage
-                        : String(localized: "Failed to load referenced row")
+                    failure.flatMap { $0.isAboutKey ? $0.errorDescription : nil }
+                        ?? String(localized: "Failed to load referenced row")
                 )
             }
         }

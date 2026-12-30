@@ -37,6 +37,7 @@ body:
         - iPhone / iPad (iOS / iPadOS)
         - Linux
         - Windows
+        - Android
         - All
     validations:
       required: false
@@ -55,6 +56,7 @@ body:
         - ClickHouse
         - Oracle
         - DuckDB
+        - libSQL / Turso
         - BigQuery
         - Spanner
         - Cassandra

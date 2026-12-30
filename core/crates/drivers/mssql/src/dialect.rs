@@ -284,7 +284,7 @@ impl SqlDialect for MssqlDialect {
         match column.column_type.read_form {
             ReadForm::ServerText => format!("CAST({name} AS nvarchar(max)) AS {name}"),
             ReadForm::ServerNumeric => format!("CAST({name} AS {}) AS {name}", money_decimal(&column.column_type)),
-            ReadForm::Native => name,
+            ReadForm::Native | ReadForm::Rounded => name,
         }
     }
 
@@ -435,7 +435,7 @@ fn param_type_for(column: &ColumnInfo) -> Result<ParamType, BindError> {
         | ColumnKind::Network(_)
         | ColumnKind::BitString { .. }
         | ColumnKind::Array { .. }
-        | ColumnKind::Interval => match &column_type.catalog {
+        | ColumnKind::Interval(_) => match &column_type.catalog {
             Some(catalog) => ParamType::ServerText(catalog.cast_target.clone()),
             None => {
                 return Err(BindError::MissingCatalogType {

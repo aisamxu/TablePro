@@ -153,6 +153,8 @@ extension QueryFetchResult {
         )
         reversed.unloadedCells = Dictionary(uniqueKeysWithValues: unloadedCells.map { (last - $0.key, $0.value) })
         reversed.columnOrigins = columnOrigins
+        reversed.valueTypes = valueTypes.mapValues { $0.reversed() }
+        reversed.unreadableColumn = unreadableColumn
         return reversed
     }
 }

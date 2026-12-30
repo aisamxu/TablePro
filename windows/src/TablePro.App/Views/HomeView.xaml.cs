@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using TablePro.App.Model;
 using TablePro.App.Services;
 using Microsoft.Windows.Storage.Pickers;
+using TablePro.Graphics;
 using TablePro.Interop;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
@@ -50,6 +51,7 @@ public sealed partial class HomeView : UserControl
     // The team's copies the tree was last built with, and what its section said waits.
     private IReadOnlyList<TeamConnectionRow> _shownTeamRows = [];
     private string _shownTeamDetail = string.Empty;
+    private IReadOnlyList<TeamNoticeRow> _shownTeamNotices = [];
 
     internal HomeView(Workbench workbench, IShell shell)
     {
@@ -185,7 +187,8 @@ public sealed partial class HomeView : UserControl
         }
 
         _select = null;
-        var reveal = LibraryTree.Reveal(_snapshot, LibrarySearch.Text, _collapsed, ids, _workbench.EngineName);
+        var reveal = LibraryTree.Reveal(
+            _snapshot, LibrarySearch.Text, _collapsed, ids, _workbench.EngineName, TeamConnectionRows());
         _collapsed.IntersectWith(reveal.Collapsed);
         _showRow = reveal.First;
         if (reveal.Query != LibrarySearch.Text)
@@ -248,7 +251,9 @@ public sealed partial class HomeView : UserControl
             return;
         }
 
-        var emptiness = LibraryScope.Emptiness(_snapshot);
+        var teamRows = TeamConnectionRows();
+        _shownTeamNotices = TeamNotices();
+        var emptiness = LibraryScope.Emptiness(_snapshot, teamRows.Count > 0 || _shownTeamNotices.Count > 0);
         var empty = emptiness != LibraryEmptiness.NotEmpty;
         var firstRun = emptiness == LibraryEmptiness.Library;
         GetStarted.Visibility = firstRun ? Visibility.Visible : Visibility.Collapsed;
@@ -259,7 +264,7 @@ public sealed partial class HomeView : UserControl
         }
 
         ConnectionTree.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
-        LibrarySearch.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+        SearchHost.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         foreach (var command in new UIElement[] { TagsButton, SelectButton })
         {
             command.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
@@ -286,7 +291,7 @@ public sealed partial class HomeView : UserControl
         var rebuild = ++_rebuild;
         _renaming = null;
         Items.Clear();
-        var roots = LibraryTree.Build(_snapshot, query, _workbench.EngineName, TeamConnectionRows());
+        var roots = LibraryTree.Build(_snapshot, query, _workbench.EngineName, teamRows, _shownTeamNotices);
         foreach (var node in roots)
         {
             Items.Add(ToItem(node, searching));
@@ -315,7 +320,7 @@ public sealed partial class HomeView : UserControl
         _reveal = null;
         void Settle(int passes)
         {
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            DispatcherQueue.TryEnqueueUi(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 if (rebuild != _rebuild || _windowClosed)
                 {
@@ -386,11 +391,14 @@ public sealed partial class HomeView : UserControl
             LibraryNodeKind.Group => (node.Title, string.Empty, Symbol.Folder),
             LibraryNodeKind.TeamLibrary => (Strings.Get("SectionTeamLibrary"), TeamSectionDetail(), Symbol.People),
             LibraryNodeKind.TeamConnection => (node.Title, Describe(node.TeamConnection!.Connection), Symbol.Library),
+            LibraryNodeKind.TeamNotice => (
+                TeamText.Team(node.Title),
+                TeamEncryptionText.Notice(node.TeamNotice!.Notice, node.TeamNotice.WaitingItems),
+                Symbol.Important),
             _ => (node.Title, Describe(node.Connection!), Symbol.Library),
         };
-        var fallback = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
         var tags = node.Tags
-            .Select(tag => new TagChip(tag.Name, EngineIcons.Brush(ActualTheme, tag.Color) ?? fallback))
+            .Select(tag => new TagChip(tag.Name, EngineIcons.Brush(ActualTheme, tag.Color)))
             .ToList();
         var item = new LibraryItem(node, title, detail, symbol, searching || !_collapsed.Contains(node.Key), tags);
         foreach (var child in node.Children)
@@ -406,10 +414,12 @@ public sealed partial class HomeView : UserControl
         _workbench.EngineName(connection.EngineId),
         ConnectionSearch.Describe(connection, _workbench.IsFileEngine(connection.EngineId)));
 
-    // An import's clear of the search was built before the box raised this.
-    private void OnSearchChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    private void OnSearchChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => ShowSearch();
+
+    // An import's clear of the search was built before the box raised its change.
+    private void ShowSearch()
     {
-        if (sender.Text != _shownQuery)
+        if (LibrarySearch.Text != _shownQuery)
         {
             Rebuild();
         }
@@ -418,10 +428,18 @@ public sealed partial class HomeView : UserControl
     // Enter in the search box connects to the first match, as on Linux and macOS.
     private void OnSearchSubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
     {
-        var first = Flatten(Items).FirstOrDefault(item => item.Node.Connection is not null);
-        if (first?.Node.Connection is { } connection)
+        // The box reports a change 150 ms after the last key and Enter at once, so the rows can be an earlier search's.
+        ShowSearch();
+        var first = Flatten(Items)
+            .Select(item => item.Node)
+            .FirstOrDefault(node => node.Connection is not null || node.TeamConnection is not null);
+        if (first?.Connection is { } connection)
         {
             _shell.Connect(connection);
+        }
+        else if (first?.TeamConnection is { } row)
+        {
+            _shell.Connect(row);
         }
     }
 
@@ -432,7 +450,10 @@ public sealed partial class HomeView : UserControl
             return;
         }
 
-        if (args.InvokedItem is LibraryItem { Node.Kind: not (LibraryNodeKind.Connection or LibraryNodeKind.TeamConnection) } item
+        if (args.InvokedItem is LibraryItem
+            {
+                Node.Kind: not (LibraryNodeKind.Connection or LibraryNodeKind.TeamConnection or LibraryNodeKind.TeamNotice)
+            } item
             && sender.ContainerFromItem(item) is TreeViewItem container)
         {
             container.IsExpanded = !container.IsExpanded;
@@ -511,6 +532,11 @@ public sealed partial class HomeView : UserControl
             e.Handled = true;
             _shell.Connect(row);
         }
+        else if (item.Node.TeamNotice is { } notice)
+        {
+            e.Handled = true;
+            _ = RunNoticeAsync(notice.Notice);
+        }
     }
 
     private async void OnLibraryKeyDown(object sender, KeyRoutedEventArgs e)
@@ -531,17 +557,25 @@ public sealed partial class HomeView : UserControl
                 e.Handled = true;
                 _shell.Connect(row);
                 break;
+            case VirtualKey.Enter when !Selecting && item.Node.TeamNotice is { } notice:
+                e.Handled = true;
+                await RunNoticeAsync(notice.Notice).ConfigureAwait(true);
+                break;
             case VirtualKey.F2 when item.CanRename:
                 e.Handled = true;
                 StartRename(item);
                 break;
             case VirtualKey.Delete when Selecting:
                 e.Handled = true;
-                await DeleteConnectionsAsync(SelectedConnections()).ConfigureAwait(true);
+                await DeleteSelectedAsync().ConfigureAwait(true);
                 break;
             case VirtualKey.Delete when item.Node.Connection is { } connection:
                 e.Handled = true;
                 await DeleteConnectionsAsync([connection]).ConfigureAwait(true);
+                break;
+            case VirtualKey.Delete when item.Node.TeamConnection is { CanWrite: true } row:
+                e.Handled = true;
+                await DeleteTeamRowsAsync([row]).ConfigureAwait(true);
                 break;
             case VirtualKey.Delete when item.Node.Group is { } group:
                 e.Handled = true;
@@ -564,6 +598,7 @@ public sealed partial class HomeView : UserControl
         }
 
         var menu = new MenuFlyout();
+        var mixed = Selecting && _selection.IsMixed && _selection.IsChecked(item.Node);
         if (item.Node.Connection is { } connection)
         {
             List<SavedConnection> targets = Selecting && _selection.IsChecked(item.Node)
@@ -612,8 +647,11 @@ public sealed partial class HomeView : UserControl
                     async () => await SetLocalOnlyAsync(targets, !kept).ConfigureAwait(true));
             }
 
-            menu.Items.Add(new MenuFlyoutSeparator());
-            AddItem(menu, "MenuDelete", Symbol.Delete, async () => await DeleteConnectionsAsync(targets).ConfigureAwait(true));
+            if (!mixed)
+            {
+                menu.Items.Add(new MenuFlyoutSeparator());
+                AddItem(menu, "MenuDelete", Symbol.Delete, async () => await DeleteConnectionsAsync(targets).ConfigureAwait(true));
+            }
         }
         else if (item.Node.Kind == LibraryNodeKind.TeamLibrary && _workbench.TeamLibrary.Conflicts.Count > 0)
         {
@@ -622,11 +660,34 @@ public sealed partial class HomeView : UserControl
         }
         else if (item.Node.TeamConnection is { } row)
         {
-            AddItem(menu, "MenuConnect", Symbol.Play, () => _shell.Connect(row));
-            if (row.CanWrite)
+            IReadOnlyList<TeamConnectionRow> targets = Selecting && _selection.IsChecked(item.Node)
+                ? SelectedTeamRows()
+                : [row];
+            AddItem(menu, "MenuConnect", Symbol.Play, () =>
+            {
+                foreach (var target in targets)
+                {
+                    _shell.Connect(target);
+                }
+            });
+            if (targets.Count == 1 && row.CanWrite)
             {
                 AddItem(menu, "MenuEdit", Symbol.Edit, () => _shell.EditTeamConnection(row));
             }
+
+            if (!mixed && TeamConnections.CanDelete(targets))
+            {
+                menu.Items.Add(new MenuFlyoutSeparator());
+                AddItem(menu, "MenuDelete", Symbol.Delete, async () => await DeleteTeamRowsAsync(targets).ConfigureAwait(true));
+            }
+        }
+        else if (item.Node.TeamNotice is { } notice
+            && TeamEncryptionText.NoticeAction(TeamLibraryNotices.ActionOf(notice.Notice)) is { } act)
+        {
+            var run = new MenuFlyoutItem { Text = act };
+            AutomationProperties.SetAutomationId(run, "MenuTeamNotice");
+            run.Click += async (_, _) => await RunNoticeAsync(notice.Notice).ConfigureAwait(true);
+            menu.Items.Add(run);
         }
         else if (item.Node.Group is { } group)
         {
@@ -671,7 +732,52 @@ public sealed partial class HomeView : UserControl
     private bool TeamRowsShown()
     {
         IReadOnlyList<TeamConnectionRow> now = _workbench.TeamLibraryAvailable ? _workbench.TeamLibrary.Connections : [];
-        return now.Select(Shown).SequenceEqual(_shownTeamRows.Select(Shown)) && TeamSectionDetail() == _shownTeamDetail;
+        return now.Select(Shown).SequenceEqual(_shownTeamRows.Select(Shown)) && TeamSectionDetail() == _shownTeamDetail
+            && TeamNotices().SequenceEqual(_shownTeamNotices);
+    }
+
+    // Why a team lists no connections here, or why its changes wait.
+    private IReadOnlyList<TeamNoticeRow> TeamNotices() => _workbench.TeamLibraryAvailable
+        ?
+        [
+            .. _workbench.TeamLibrary.Teams
+                .Select(team => (Team: team, Notice: TeamLibraryNotices.Of(team)))
+                .Where(each => each.Notice is { } notice && TeamLibraryNotices.ShowsOnConnections(notice))
+                .Select(each => new TeamNoticeRow(
+                    each.Team.TeamId,
+                    each.Team.Name,
+                    each.Notice!.Value,
+                    each.Team.WaitingItems)),
+        ]
+        : [];
+
+    private async Task RunNoticeAsync(TeamLibraryNotice notice)
+    {
+        switch (TeamLibraryNotices.ActionOf(notice))
+        {
+            case TeamLibraryNoticeAction.ShowWords:
+                await TeamDialogs.OwnWordsAsync(this, _workbench).ConfigureAwait(true);
+                break;
+            case TeamLibraryNoticeAction.OpenAccountKeys:
+                _shell.ShowAccountKeys();
+                break;
+            case TeamLibraryNoticeAction.OpenTeamKeys:
+                _shell.ShowTeamKeys();
+                break;
+            case TeamLibraryNoticeAction.SignIn:
+                try
+                {
+                    await _workbench.SignInAsync().ConfigureAwait(true);
+                }
+                catch (TableProException exception)
+                {
+                    ShowMessage(Strings.Error(exception.Error), InfoBarSeverity.Error);
+                }
+
+                break;
+            default:
+                break;
+        }
     }
 
     // What waits in Team Library, as the macOS section header counts it: conflicts first, then edits not uploaded.
@@ -729,15 +835,45 @@ public sealed partial class HomeView : UserControl
             return;
         }
 
-        await ShowTeamOutcomeAsync(
-            await _workbench.TeamLibrary.PublishConnectionsAsync(destination, Ids(targets)).ConfigureAwait(true))
-            .ConfigureAwait(true);
+        var outcome = await TeamEncryptionDialogs.PublishAsync(
+            this,
+            _workbench,
+            destination,
+            () => _workbench.TeamLibrary.PublishConnectionsAsync(destination, Ids(targets))).ConfigureAwait(true);
+        await ShowTeamOutcomeAsync(outcome).ConfigureAwait(true);
+    }
+
+    private async Task DeleteTeamRowsAsync(IReadOnlyList<TeamConnectionRow> rows)
+    {
+        if (_workbench.TeamLibrary.IsPublishing)
+        {
+            return;
+        }
+
+        var outcomes = await TeamConnectionDialogs.DeleteAsync(this, _workbench, rows).ConfigureAwait(true);
+        var messages = outcomes.Select(TeamText.Deletion).OfType<(string Message, bool IsFailure)>().Distinct().ToList();
+        if (messages.Count > 0)
+        {
+            ShowMessage(
+                Strings.Sentences([.. messages.Select(each => each.Message)]),
+                messages.Any(each => each.IsFailure) ? InfoBarSeverity.Error : InfoBarSeverity.Warning);
+        }
+
+        if (outcomes.Any(outcome => outcome is TeamPublishOutcome.Conflicts))
+        {
+            await TeamDialogs.ResolveConflictsAsync(this, _workbench).ConfigureAwait(true);
+        }
     }
 
     // What a publish or an edit of a team's copy did; what both sides changed is settled next.
     internal async Task ShowTeamOutcomeAsync(TeamPublishOutcome outcome)
     {
         ArgumentNullException.ThrowIfNull(outcome);
+        if (outcome is TeamPublishOutcome.Cancelled)
+        {
+            return;
+        }
+
         if (outcome is TeamPublishOutcome.Failed failed)
         {
             CrashLog.Note("team publish", failed.Code);
@@ -746,7 +882,8 @@ public sealed partial class HomeView : UserControl
         ShowMessage(TeamText.Outcome(outcome), outcome switch
         {
             TeamPublishOutcome.Published or TeamPublishOutcome.Unchanged => InfoBarSeverity.Success,
-            TeamPublishOutcome.Queued or TeamPublishOutcome.PublishedWithoutPasswords => InfoBarSeverity.Warning,
+            TeamPublishOutcome.Queued or TeamPublishOutcome.PublishedWithoutPasswords or TeamPublishOutcome.Waiting
+                or TeamPublishOutcome.NeedsEncryption => InfoBarSeverity.Warning,
             TeamPublishOutcome.Conflicts => InfoBarSeverity.Informational,
             _ => InfoBarSeverity.Error,
         });
@@ -1345,7 +1482,7 @@ public sealed partial class HomeView : UserControl
 
         foreach (var node in Nodes(ConnectionTree.RootNodes))
         {
-            if (node.Content is LibraryItem { Node.Kind: LibraryNodeKind.Connection } item)
+            if (node.Content is LibraryItem { Node.Kind: LibraryNodeKind.Connection or LibraryNodeKind.TeamConnection } item)
             {
                 Check(node, _selection.IsChecked(item.Node));
             }
@@ -1384,13 +1521,36 @@ public sealed partial class HomeView : UserControl
     private void UpdateSelectionCommands()
     {
         var any = Selecting && SelectedConnections().Count > 0;
-        foreach (var command in new Control[] { SelectionConnectButton, SelectionFavoriteButton, SelectionMoveButton, SelectionDeleteButton })
+        foreach (var command in new Control[] { SelectionConnectButton, SelectionFavoriteButton, SelectionMoveButton })
         {
             command.IsEnabled = any;
         }
+
+        SelectionDeleteButton.IsEnabled = Selecting && !_selection.IsMixed
+            && (any || TeamConnections.CanDelete(SelectedTeamRows()));
     }
 
     private List<SavedConnection> SelectedConnections() => [.. _selection.Connections(_snapshot)];
+
+    private IReadOnlyList<TeamConnectionRow> SelectedTeamRows() => _selection.TeamRows(_shownTeamRows);
+
+    private async Task DeleteSelectedAsync()
+    {
+        if (_selection.IsMixed)
+        {
+            return;
+        }
+
+        var rows = SelectedTeamRows();
+        if (rows.Count == 0)
+        {
+            await DeleteConnectionsAsync(SelectedConnections()).ConfigureAwait(true);
+        }
+        else if (TeamConnections.CanDelete(rows))
+        {
+            await DeleteTeamRowsAsync(rows).ConfigureAwait(true);
+        }
+    }
 
     private void OnConnectSelected(object sender, RoutedEventArgs e) => Connect(SelectedConnections());
 
@@ -1401,7 +1561,7 @@ public sealed partial class HomeView : UserControl
         FillMoveMenu(SelectionMoveMenu.Items, SelectedConnections());
 
     private async void OnDeleteSelected(object sender, RoutedEventArgs e) =>
-        await DeleteConnectionsAsync(SelectedConnections()).ConfigureAwait(true);
+        await DeleteSelectedAsync().ConfigureAwait(true);
 
     private void OnDragItemsStarting(TreeView sender, TreeViewDragItemsStartingEventArgs args)
     {
@@ -1574,6 +1734,13 @@ public sealed partial class HomeView : UserControl
             if (_workbench.Engine(parsed.EngineId) is not { } engine)
             {
                 return Strings.Get("Error_url_unknown_scheme");
+            }
+
+            // The core parses a lone surrogate as U+FFFD, so a path the URL names, a file engine's database or a
+            // server's TLS file, would come back as another file. The URL is not shown, as it can hold a password.
+            if (!Utf8Text.CanEncode(text))
+            {
+                return Strings.Get("UrlNotText");
             }
 
             _shell.NewConnection(ConnectionDraft.FromUrl(parsed, engine));

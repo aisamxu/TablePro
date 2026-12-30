@@ -311,7 +311,7 @@ fn a_published_copy_carries_no_key_agent_tls_file_driver_file_or_profile() {
     assert_eq!(team_bundle(&saved, None, DriverNames::Mac), full_without_device_paths());
 }
 
-// `DatabaseConnection(importing:)`: a blank host is localhost, a mode no build names checks as Required, a legacy
+// `DatabaseConnection(importing:)`: a blank host is localhost, a mode no build names checks the certificate, a legacy
 // timeout in the fields moves to its member, and one out of range is dropped.
 #[test]
 fn a_bundle_reads_as_the_mac_imports_one() {
@@ -329,7 +329,7 @@ fn a_bundle_reads_as_the_mac_imports_one() {
     assert_eq!(saved.tls.mode, tablepro_core::TlsMode::VerifyFull);
     assert_eq!(saved.query_timeout_secs, Some(45));
     assert!(saved.details.additional_fields.is_empty());
-    assert_eq!(read(&unknown_mode).tls.mode, tablepro_core::TlsMode::Require);
+    assert_eq!(read(&unknown_mode).tls.mode, tablepro_core::TlsMode::VerifyFull);
 }
 
 // A driver field this build does not know as one a file may carry neither goes out nor comes in: it may be a secret
@@ -394,6 +394,43 @@ fn a_team_copy_opens_the_mac_s_duckdb_file_and_goes_back_out_unchanged() {
     let saved = team_connection(id(), &bundle, DriverNames::Core);
 
     assert_eq!(saved.database, "/srv/sales.duckdb");
+    assert_eq!(team_bundle(&saved, None, DriverNames::Core), bundle);
+}
+
+#[test]
+fn a_team_copy_opens_the_mac_s_libsql_url_and_goes_back_out_unchanged() {
+    let bundle = json!({"name": "Shop", "host": "localhost", "port": 0, "database": "", "username": "",
+        "type": "Turso", "additionalFields": {"databaseUrl": "libsql://shop-ada.turso.io"}});
+
+    let saved = team_connection(id(), &bundle, DriverNames::Core);
+
+    assert_eq!(
+        (saved.driver_id.as_str(), saved.host.as_str()),
+        ("libsql", "shop-ada.turso.io")
+    );
+    assert_eq!(saved.tls.mode, tablepro_core::TlsMode::VerifyFull);
+    assert_eq!(team_bundle(&saved, None, DriverNames::Core), bundle);
+}
+
+// The tunnel comes with the copy, and the server behind it speaks no TLS.
+#[test]
+fn a_team_copy_of_a_plain_libsql_server_behind_a_tunnel_opens_plain_and_goes_back_out_unchanged() {
+    let mut bundle = json!({"name": "Shop", "host": "db.example.com", "port": 8080, "database": "", "username": "",
+        "type": "libSQL"});
+    bundle["tunnelCommand"] = publishing(tunnel(TunnelCommandMethod::Kubectl))["tunnelCommand"].take();
+
+    let mut saved = team_connection(id(), &bundle, DriverNames::Core);
+    assert_eq!(
+        (
+            saved.driver_id.as_str(),
+            saved.host.as_str(),
+            saved.port,
+            saved.tls.mode
+        ),
+        ("libsql", "db.example.com", 8080, tablepro_core::TlsMode::Disable)
+    );
+    saved.settle_libsql_server();
+
     assert_eq!(team_bundle(&saved, None, DriverNames::Core), bundle);
 }
 

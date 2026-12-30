@@ -9,13 +9,14 @@ using Windows.System;
 
 namespace TablePro.App.Views;
 
-// The pane's Team Library section (docs/decisions/0031-team-library-and-team-keys.md): each team's queries, read only,
+// The pane's Team Library section (docs/decisions/0031-team-library-and-team-keys.md): each team's queries,
 // opened in a new query tab, and the publish of every saved query on this computer to a team the account writes to.
 // Team connections are not read here yet, so a team's queries open in this connection's tab.
 public sealed partial class SavedQueriesPane
 {
     private TeamPublishOutcome? _outcome;
     private string? _teamFailure;
+    private (string Message, bool IsFailure)? _deletion;
 
     // Which teams the person folded, kept across each read.
     private readonly HashSet<string> _foldedTeams = new(StringComparer.Ordinal);
@@ -34,7 +35,14 @@ public sealed partial class SavedQueriesPane
             ShowTeams();
             workbench.RefreshTeamLibrary();
         };
-        Unloaded += (_, _) => workbench.TeamLibraryChanged -= OnTeamLibraryChanged;
+        // Showing the pane again, or moving its tab to another window, can raise this after Loaded.
+        Unloaded += (_, _) =>
+        {
+            if (!IsLoaded)
+            {
+                workbench.TeamLibraryChanged -= OnTeamLibraryChanged;
+            }
+        };
         // A publish's outcome stays until closed; the bar below it then shows what still waits.
         TeamBar.Closed += (_, args) =>
         {
@@ -42,6 +50,7 @@ public sealed partial class SavedQueriesPane
             {
                 _outcome = null;
                 _teamFailure = null;
+                _deletion = null;
                 ShowTeams();
             }
         };
@@ -83,7 +92,11 @@ public sealed partial class SavedQueriesPane
         {
             bar = (failure, InfoBarSeverity.Error, null);
         }
-        else if (_outcome is { } outcome)
+        else if (_deletion is { } deletion)
+        {
+            bar = (deletion.Message, deletion.IsFailure ? InfoBarSeverity.Error : InfoBarSeverity.Warning, null);
+        }
+        else if (_outcome is { } outcome and not TeamPublishOutcome.Cancelled)
         {
             bar = (TeamText.Outcome(outcome), Severity(outcome), outcome is TeamPublishOutcome.Conflicts ? ResolveButton() : null);
         }
@@ -101,6 +114,7 @@ public sealed partial class SavedQueriesPane
         {
             bar = (Strings.Sentences(
                     Strings.Plural("TeamUnsentNotice", library.Unsent.Count, library.Unsent.Count),
+                    library.UnsentProblem is { } problem ? TeamText.Problem(problem) : null,
                     Strings.List(library.Unsent.Select(TeamText.Unsent))),
                 InfoBarSeverity.Informational,
                 TeamButton("TeamDiscardUnsent", "TeamDiscardEllipsis", DiscardAsync));
@@ -118,7 +132,7 @@ public sealed partial class SavedQueriesPane
         }
 
         TeamBar.Visibility = Visibility.Visible;
-        TeamBar.IsClosable = !library.IsPublishing && (_teamFailure is not null || _outcome is not null);
+        TeamBar.IsClosable = !library.IsPublishing && (_teamFailure is not null || _deletion is not null || _outcome is not null);
         TeamBar.Severity = shown.Severity;
         TeamBar.ActionButton = shown.Action;
         if (TeamBar.IsOpen && TeamBar.Message == shown.Message)
@@ -135,7 +149,8 @@ public sealed partial class SavedQueriesPane
     private static InfoBarSeverity Severity(TeamPublishOutcome outcome) => outcome switch
     {
         TeamPublishOutcome.Published or TeamPublishOutcome.Unchanged => InfoBarSeverity.Success,
-        TeamPublishOutcome.Conflicts or TeamPublishOutcome.Queued => InfoBarSeverity.Warning,
+        TeamPublishOutcome.Conflicts or TeamPublishOutcome.Queued or TeamPublishOutcome.Waiting
+            or TeamPublishOutcome.NeedsEncryption => InfoBarSeverity.Warning,
         _ => InfoBarSeverity.Error,
     };
 
@@ -168,33 +183,50 @@ public sealed partial class SavedQueriesPane
                 OpenRequested?.Invoke(this, query.Sql);
             }
         };
-        list.KeyDown += (_, e) =>
+        list.KeyDown += async (_, e) =>
         {
-            if (e.Key == VirtualKey.Enter && list.SelectedItem is ListViewItem { Tag: TeamQuery query })
+            if (list.SelectedItem is not ListViewItem { Tag: TeamQuery query })
+            {
+                return;
+            }
+
+            if (e.Key == VirtualKey.Enter)
             {
                 e.Handled = true;
                 OpenRequested?.Invoke(this, query.Sql);
             }
+            else if (e.Key == VirtualKey.Delete && team.CanWrite)
+            {
+                e.Handled = true;
+                await DeleteTeamQueryAsync(query).ConfigureAwait(true);
+            }
         };
         var content = new StackPanel();
-        if (team.Queries.Count == 0)
+        var notice = TeamLibraryNotices.Of(team);
+        if (notice is { } why)
+        {
+            content.Children.Add(NoticeRow(why, team.WaitingItems));
+        }
+
+        if (team.Queries.Count == 0 && notice is null)
         {
             content.Children.Add(new TextBlock
             {
                 Text = Strings.Get("TeamNoQueries"),
                 Margin = new Thickness(12, 4, 12, 4),
                 TextWrapping = TextWrapping.Wrap,
-                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+                Style = (Style)Application.Current.Resources["SecondaryTextBlockStyle"],
             });
         }
-        else
+        else if (team.Queries.Count > 0)
         {
             content.Children.Add(list);
         }
 
+        var encryption = TeamEncryptionText.Short(team);
         var expander = new Expander
         {
-            Header = name,
+            Header = encryption.Length == 0 ? name : TeamHeader(name, encryption),
             Content = content,
             IsExpanded = !_foldedTeams.Contains(team.TeamId),
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -202,10 +234,86 @@ public sealed partial class SavedQueriesPane
             Margin = new Thickness(8, 0, 8, 0),
         };
         AutomationProperties.SetAutomationId(expander, "TeamLibraryTeam");
+        AutomationProperties.SetName(expander, encryption.Length == 0 ? name : Strings.List([name, encryption]));
         var id = team.TeamId;
         expander.Expanding += (_, _) => _foldedTeams.Remove(id);
         expander.Collapsed += (_, _) => _foldedTeams.Add(id);
         return expander;
+    }
+
+    private static StackPanel TeamHeader(string name, string encryption)
+    {
+        var header = new StackPanel { Padding = new Thickness(0, 8, 0, 8) };
+        header.Children.Add(new TextBlock
+        {
+            Text = name,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+        });
+        header.Children.Add(new TextBlock
+        {
+            Text = encryption,
+            Style = (Style)Application.Current.Resources["SecondaryCaptionTextBlockStyle"],
+            TextWrapping = TextWrapping.Wrap,
+        });
+        return header;
+    }
+
+    // In place of a team's queries, or above them while its changes wait.
+    private StackPanel NoticeRow(TeamLibraryNotice notice, int waitingItems)
+    {
+        var row = new StackPanel { Margin = new Thickness(12, 4, 12, 8), Spacing = 8 };
+        AutomationProperties.SetAutomationId(row, "TeamLibraryNotice");
+        row.Children.Add(new TextBlock
+        {
+            Text = TeamEncryptionText.Notice(notice, waitingItems),
+            TextWrapping = TextWrapping.Wrap,
+            Style = (Style)Application.Current.Resources["SecondaryTextBlockStyle"],
+        });
+        // The others name the page in Settings that settles them.
+        Func<Task>? run = TeamLibraryNotices.ActionOf(notice) switch
+        {
+            TeamLibraryNoticeAction.ShowWords => ShowWordsAsync,
+            TeamLibraryNoticeAction.SignIn => SignInAsync,
+            _ => null,
+        };
+        if (run is not null)
+        {
+            row.Children.Add(TeamButton(
+                "TeamLibraryNoticeAction",
+                "TeamLibraryNoticeAction_" + TeamLibraryNotices.ActionOf(notice),
+                run));
+        }
+
+        return row;
+    }
+
+    private async Task ShowWordsAsync()
+    {
+        if (_workbench is { } workbench)
+        {
+            await TeamDialogs.OwnWordsAsync(this, workbench).ConfigureAwait(true);
+        }
+    }
+
+    private async Task SignInAsync()
+    {
+        if (_workbench is not { } workbench)
+        {
+            return;
+        }
+
+        try
+        {
+            await workbench.SignInAsync().ConfigureAwait(true);
+            _teamFailure = null;
+        }
+        catch (TableProException exception)
+        {
+            _teamFailure = Strings.Error(exception.Error);
+        }
+
+        ShowTeams();
     }
 
     private ListViewItem QueryRow(TeamView team, TeamQuery query)
@@ -226,8 +334,7 @@ public sealed partial class SavedQueriesPane
             row.Children.Add(new TextBlock
             {
                 Text = detail,
-                Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"],
-                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+                Style = (Style)Application.Current.Resources["SecondaryCaptionTextBlockStyle"],
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap,
             });
@@ -238,7 +345,7 @@ public sealed partial class SavedQueriesPane
         item.ContextRequested += (sender, args) =>
         {
             args.Handled = true;
-            var menu = TeamQueryMenu(query);
+            var menu = TeamQueryMenu(team, query, (FrameworkElement)sender);
             if (args.TryGetPosition(sender, out var point))
             {
                 menu.ShowAt(sender, new FlyoutShowOptions { Position = point });
@@ -251,17 +358,49 @@ public sealed partial class SavedQueriesPane
         return item;
     }
 
-    // Read only: a team query is opened or copied here, and changed by publishing again.
-    private MenuFlyout TeamQueryMenu(TeamQuery query)
+    // A team query is changed by publishing again.
+    private MenuFlyout TeamQueryMenu(TeamView team, TeamQuery query, FrameworkElement row)
     {
         var open = MenuItem("SavedQueryMenuOpen", Symbol.Add);
         open.Click += (_, _) => OpenRequested?.Invoke(this, query.Sql);
         var copy = MenuItem("SavedQueryMenuCopy", Symbol.Copy);
-        copy.Click += (_, _) => WorkspaceView.CopyText(query.Sql);
+        copy.Click += (_, _) => AppClipboard.Copy(query.Sql, row);
         var menu = new MenuFlyout();
         menu.Items.Add(open);
         menu.Items.Add(copy);
+        if (team.CanWrite)
+        {
+            var delete = MenuItem("MenuDelete", Symbol.Delete);
+            delete.Click += async (_, _) => await DeleteTeamQueryAsync(query).ConfigureAwait(true);
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(delete);
+        }
+
         return menu;
+    }
+
+    private async Task DeleteTeamQueryAsync(TeamQuery query)
+    {
+        if (_workbench is not { } workbench || workbench.TeamLibrary.IsPublishing)
+        {
+            return;
+        }
+
+        _teamFailure = null;
+        _deletion = null;
+        _outcome = null;
+        var outcomes = await TeamConnectionDialogs.DeleteAsync(
+            this,
+            workbench,
+            Strings.Get("DeleteSavedQueryTitle"),
+            Strings.Format("TeamDeleteQueryMessage", query.Name, TeamText.Team(workbench.TeamLibrary.TeamName(query.Team))),
+            [(query.Team, new TeamItemRef(TeamItemKind.Query, query.Id))]).ConfigureAwait(true);
+        _deletion = outcomes.Select(TeamText.Deletion).FirstOrDefault();
+        ShowTeams();
+        if (outcomes.Any(outcome => outcome is TeamPublishOutcome.Conflicts))
+        {
+            await ResolveAsync().ConfigureAwait(true);
+        }
     }
 
     private async void OnPublishToTeam(object sender, RoutedEventArgs e) => await PublishAsync().ConfigureAwait(true);
@@ -275,6 +414,7 @@ public sealed partial class SavedQueriesPane
         }
 
         _teamFailure = null;
+        _deletion = null;
         _outcome = null;
         SavedQueryContents contents;
         try
@@ -296,7 +436,11 @@ public sealed partial class SavedQueriesPane
         }
 
         var (folders, queries) = TeamItems.Edits(contents);
-        _outcome = await workbench.TeamLibrary.PublishSavedQueriesAsync(destination, folders, queries).ConfigureAwait(true);
+        _outcome = await TeamEncryptionDialogs.PublishAsync(
+            this,
+            workbench,
+            destination,
+            () => workbench.TeamLibrary.PublishSavedQueriesAsync(destination, folders, queries)).ConfigureAwait(true);
         if (_outcome is TeamPublishOutcome.Failed failed)
         {
             CrashLog.Note("team publish", failed.Code);
@@ -316,6 +460,7 @@ public sealed partial class SavedQueriesPane
             return;
         }
 
+        _deletion = null;
         _outcome = null;
         await TeamDialogs.ResolveConflictsAsync(this, workbench).ConfigureAwait(true);
         ShowTeams();
@@ -328,6 +473,7 @@ public sealed partial class SavedQueriesPane
             return;
         }
 
+        _deletion = null;
         _outcome = null;
         _teamFailure = await TeamDialogs.DiscardUnsentAsync(this, workbench).ConfigureAwait(true) is { } failure
             ? Strings.Error(failure)

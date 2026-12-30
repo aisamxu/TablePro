@@ -28,7 +28,7 @@ internal struct SetupGuideCardBackground: ViewModifier {
     func body(content: Content) -> some View {
         let shape = size.shape
         content
-            .background { fill(in: shape) }
+            .background { shape.fill(fillColor) }
             .overlay {
                 shape
                     .strokeBorder(.tint, lineWidth: 2)
@@ -44,19 +44,9 @@ internal struct SetupGuideCardBackground: ViewModifier {
             .contentShape(.focusEffect, shape)
     }
 
-    @ViewBuilder
-    private func fill(in shape: RoundedRectangle) -> some View {
-        if #available(macOS 14.0, *) {
-            if isPressed {
-                shape.fill(.fill.secondary)
-            } else if isHovered {
-                shape.fill(.fill.tertiary)
-            } else {
-                shape.fill(.fill.quaternary)
-            }
-        } else {
-            shape.fill(Color.primary.opacity(isPressed ? 0.12 : isHovered ? 0.08 : 0.05))
-        }
+    private var fillColor: Color {
+        if isPressed { return Color(nsColor: .secondaryFill) }
+        return Color(nsColor: isHovered ? .tertiaryFill : .quaternaryFill)
     }
 }
 
@@ -84,7 +74,7 @@ internal struct SetupGuideCardIndicator: View {
     var body: some View {
         Image(systemName: symbol)
             .font(size == .row ? .title3 : .body)
-            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary))
+            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             .modifier(SymbolReplaceTransition(isActive: !reduceMotion))
             .motionAnimation(.easeInOut(duration: 0.12), value: isOn)
             .accessibilityHidden(true)
@@ -183,35 +173,5 @@ internal struct SetupGuideSettingsCard<Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(SetupGuideCardBackground())
-    }
-}
-
-// macOS 13 has no key press handler, so there Tab is the only way between cards.
-internal struct SetupGuideArrowKeys: ViewModifier {
-    enum Direction {
-        case up
-        case down
-        case left
-        case right
-    }
-
-    let move: @MainActor (Direction) -> Bool
-
-    func body(content: Content) -> some View {
-        if #available(macOS 14.0, *) {
-            content.onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
-                let direction: Direction? = switch press.key {
-                case .upArrow: .up
-                case .downArrow: .down
-                case .leftArrow: .left
-                case .rightArrow: .right
-                default: nil
-                }
-                guard let direction, move(direction) else { return .ignored }
-                return .handled
-            }
-        } else {
-            content
-        }
     }
 }

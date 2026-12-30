@@ -8,7 +8,6 @@ use tablepro_core::dump::{
     self, DumpError, DumpObjectKind, DumpOutput, DumpOutputClosed, DumpReport, DumpRequest, DumpScope, DumpSkipReason,
     GzipChunks, write_dump,
 };
-use tablepro_core::meta::TableRef;
 use tablepro_session::OperationKind;
 use tablepro_session::runtime::Tasks;
 
@@ -73,6 +72,7 @@ pub enum DumpObjectKindTag {
     Sequence,
     Function,
     Procedure,
+    Package,
     Table,
     Index,
     Constraint,
@@ -97,6 +97,7 @@ impl From<DumpObjectKind> for DumpObjectKindTag {
             DumpObjectKind::Sequence => Self::Sequence,
             DumpObjectKind::Function => Self::Function,
             DumpObjectKind::Procedure => Self::Procedure,
+            DumpObjectKind::Package => Self::Package,
             DumpObjectKind::Table => Self::Table,
             DumpObjectKind::Index => Self::Index,
             DumpObjectKind::Constraint => Self::Constraint,
@@ -128,6 +129,7 @@ pub enum DumpSkipReasonTag {
     NotReadable,
     ExpressionNotCarried,
     VersioningNotCarried,
+    PartitioningNotCarried,
 }
 
 impl From<DumpSkipReason> for DumpSkipReasonTag {
@@ -144,6 +146,7 @@ impl From<DumpSkipReason> for DumpSkipReasonTag {
             DumpSkipReason::NotReadable => Self::NotReadable,
             DumpSkipReason::ExpressionNotCarried => Self::ExpressionNotCarried,
             DumpSkipReason::VersioningNotCarried => Self::VersioningNotCarried,
+            DumpSkipReason::PartitioningNotCarried => Self::PartitioningNotCarried,
             _ => Self::NotSupported,
         }
     }
@@ -159,7 +162,7 @@ impl From<DumpReport> for DumpReportRecord {
                 .omitted
                 .into_iter()
                 .map(|omitted| DumpOmittedRecord {
-                    table: table_name(omitted.table),
+                    table: TableName::from(omitted.table),
                     column: omitted.column,
                     count: omitted.count,
                 })
@@ -174,15 +177,8 @@ impl From<DumpReport> for DumpReportRecord {
                     reason: skipped.reason.into(),
                 })
                 .collect(),
-            unordered: report.unordered.into_iter().map(table_name).collect(),
+            unordered: report.unordered.into_iter().map(TableName::from).collect(),
         }
-    }
-}
-
-fn table_name(table: TableRef) -> TableName {
-    TableName {
-        schema: table.schema,
-        name: table.name,
     }
 }
 
@@ -413,6 +409,8 @@ impl DumpOutput for FileDumpOutput {
 
 #[cfg(test)]
 mod tests {
+    use tablepro_core::meta::TableRef;
+
     use tablepro_core::DriverError;
     use tablepro_core::browse::BrowseSqlError;
     use tablepro_core::dump::{DumpSkip, OmittedValues};
@@ -444,6 +442,10 @@ mod tests {
         assert_eq!(record.omitted[0].table.name, "shapes");
         assert_eq!(record.omitted[0].count, 3);
         assert_eq!(record.skipped[0].kind, DumpObjectKindTag::Function);
+        assert_eq!(
+            DumpObjectKindTag::from(DumpObjectKind::Package),
+            DumpObjectKindTag::Package
+        );
         assert_eq!(record.skipped[0].reason, DumpSkipReasonTag::Encrypted);
         assert_eq!(record.unordered.len(), 2);
     }

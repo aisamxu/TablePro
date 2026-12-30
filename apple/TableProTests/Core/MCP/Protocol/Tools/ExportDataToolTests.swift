@@ -276,6 +276,16 @@ struct ExportDataToolStatementTests {
         #expect(statements.last?.sql == "SELECT * FROM \"orders\" LIMIT 101")
     }
 
+    @Test("A table export names its columns where `*` would leave some out")
+    func tableExportNamesItsColumns() throws {
+        let statement = try ExportDataTool.tableStatement(
+            "shop.orders", columns: ["my_row_id", "total"], maxRows: 100, databaseType: .mysql
+        )
+        #expect(statement.label == "shop.orders")
+        #expect(statement.sql == "SELECT `my_row_id`, `total` FROM `shop`.`orders` LIMIT 101")
+        #expect(statement.unlimitedSelect == "SELECT `my_row_id`, `total` FROM `shop`.`orders`")
+    }
+
     @Test("Exporting whole tables on an engine with no SQL dialect is reported as unsupported")
     func tableExportsNeedADialect() async throws {
         for databaseType in [DatabaseType.redis, .mongodb, .etcd] {
@@ -590,6 +600,48 @@ struct ExportDataToolDriverRowLimitTests {
 
         #expect(driver.windows.isEmpty)
         #expect(driver.sent.map { $0.query } == ["SELECT ENAME FROM EMP"])
+    }
+}
+
+@MainActor
+struct ExportDataToolUnreadableTextTests {
+    @Test("A SQL Server export writes U+FFFD as read and warns with the count per table", arguments: [DatabaseType.mssql, .postgresql])
+    func unreadableTextIsWarned(databaseType: DatabaseType) async throws {
+        let connection = TestFixtures.makeConnection(database: "shop", type: databaseType)
+        let driver = ScriptAnsweringDriver(
+            connection: connection,
+            sendsBatchesWhole: false,
+            statementAnswer: { _ in
+                ScriptAnsweringDriver.resultSet(
+                    columns: ["id", "note"],
+                    rows: [["1", "a\u{FFFD}b"], ["2", "plain"], ["3", "\u{FFFD}"], ["4", "past the limit \u{FFFD}"]]
+                )
+            }
+        )
+        var session = ConnectionSession(connection: connection)
+        session.driver = driver
+        DatabaseManager.shared.injectSession(session, for: connection.id)
+        defer { DatabaseManager.shared.removeSession(for: connection.id) }
+
+        let result = try await ExportDataTool().perform(
+            arguments: .object([
+                "connection_id": .string(connection.id.uuidString),
+                "format": .string("csv"),
+                "tables": .array([.string("orders")]),
+                "max_rows": .int(3)
+            ]),
+            context: MCPToolTestHarness.context(),
+            services: MCPToolTestHarness.services(
+                authPolicy: MCPToolTestHarness.authPolicy(executionGate: AlwaysAllowGate()),
+                settings: MCPSettings(defaultRowLimit: 500, maxRowLimit: 10_000)
+            )
+        )
+
+        let payload = try #require(result.structuredContent)
+        let data = try #require(payload["exports"]?.arrayValue?.first?["data"]?.stringValue)
+        #expect(data.contains("a\u{FFFD}b"))
+        let warnings = payload["warnings"]?.arrayValue?.compactMap(\.stringValue)
+        #expect(warnings == (databaseType == .mssql ? [UnreadableTextTally.warning(count: 2, table: "orders")] : nil))
     }
 }
 

@@ -56,9 +56,9 @@ struct VaultAccessDraftTests {
         #expect(draft.isComplete)
     }
 
-    @Test("Only a Vault role answers for the username")
+    @Test("A Vault role and a JumpServer file answer for the username")
     func suppliesUsername() {
-        #expect(PasswordSourceKind.allCases.filter(\.suppliesUsername) == [.vaultDatabaseRole])
+        #expect(PasswordSourceKind.allCases.filter(\.suppliesUsername) == [.jumpserver, .vaultDatabaseRole])
     }
 
     @Test("An unchanged role read back from a profiles file something else wrote is refused a test")

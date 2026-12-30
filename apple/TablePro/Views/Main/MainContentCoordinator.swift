@@ -28,6 +28,7 @@ enum DiscardAction {
     case columnVisibility
     case run
     case containerChange
+    case restore
 
     var consequence: String {
         switch self {
@@ -37,13 +38,14 @@ enum DiscardAction {
         case .filter: String(localized: "Filtering reloads the rows.")
         case .resultSwitch: String(localized: "Another result replaces this one.")
         case .resultClose: String(localized: "Closing this result removes its rows.")
-        case .clearResults: String(localized: "Clearing removes the results.")
+        case .clearResults: String(localized: "Closing all results removes their rows.")
         // Back and Forward both reach this guard, so it names neither.
         case .navigation: String(localized: "Moving through this tab's history replaces what it shows.")
         case .displayOrder: String(localized: "Changing which rows show replaces them.")
         case .columnVisibility: String(localized: "Showing or hiding columns reloads the rows.")
         case .run: String(localized: "Running the query replaces this result.")
         case .containerChange: String(localized: "Moving this tab to another database or schema reloads it.")
+        case .restore: String(localized: "Restoring previous values reloads the rows.")
         }
     }
 }
@@ -79,8 +81,6 @@ enum ActiveSheet: Identifiable {
     case exportQueryResults
     // Carries its rows: Table Health exports the findings it lists, not a result set.
     case exportDataSource(DataSourceExportRequest)
-    // Carries the right-clicked tables: the object browser may point elsewhere by the time the sheet appears.
-    case transferTables(TableTransferLaunch)
     // Carries the right-clicked databases, not the object browser's current one. Empty means the browse database.
     case backupDatabase(databases: Set<String>)
     case restoreDatabase(fileURL: URL)
@@ -89,7 +89,8 @@ enum ActiveSheet: Identifiable {
         operation: PluginMaintenanceOperation,
         tableName: String,
         database: String?,
-        schema: String?
+        schema: String?,
+        isTemporary: Bool = false
     )
     case createDatabase
     // The right-clicked database, not wherever the object browser points by the time Create is pressed.
@@ -98,6 +99,7 @@ enum ActiveSheet: Identifiable {
     // Carries the object's scope so the comment lands on the right-clicked object, not a same-named one the browser points at.
     case setSequenceNextValue(DatabaseObjectTarget)
     case editSequence(DatabaseObjectTarget)
+    case runRoutine(RoutineRunTarget)
     // Carries the source database, schema and objects: the object browser may point elsewhere by the time the sheet appears.
     case copyObjects(ObjectCopyLaunchRequest)
     case rewind
@@ -122,13 +124,10 @@ enum ActiveSheet: Identifiable {
         case .rowImportBatch: "rowImportBatch"
         case .exportQueryResults: "exportQueryResults"
         case .exportDataSource: "exportDataSource"
-        case .transferTables(let launch):
-            "transferTables-\(launch.sourceDatabase ?? "")-\(launch.schema ?? "")-"
-                + "\(launch.tables.sorted().joined(separator: ","))-\(launch.destination?.connectionId.uuidString ?? "")"
         case .backupDatabase: "backupDatabase"
         case .restoreDatabase(let fileURL): "restoreDatabase-\(fileURL.path)"
-        case .maintenance(let operation, let tableName, let database, let schema):
-            "maintenance-\(operation.name)-\(database ?? "")-\(schema ?? "")-\(tableName)"
+        case .maintenance(let operation, let tableName, let database, let schema, let isTemporary):
+            "maintenance-\(operation.name)-\(database ?? "")-\(schema ?? "")-\(tableName)\(isTemporary ? "-temporary" : "")"
         case .createDatabase: "createDatabase"
         case .createSchema(let database): "createSchema-\(database ?? "")"
         case .editSchema(let container): "editSchema-\(container.id)"
@@ -136,6 +135,7 @@ enum ActiveSheet: Identifiable {
             "setSequenceNextValue-\(target.scope.database)-\(target.scope.schema ?? "")-\(target.name)"
         case .editSequence(let target):
             "editSequence-\(target.scope.database)-\(target.scope.schema ?? "")-\(target.name)"
+        case .runRoutine(let target): "runRoutine-\(target.id.uuidString)"
         case .copyObjects(let launch): "copyObjects-\(launch.id)"
         case .rewind: "rewind"
         case .tableRebuildReview: "tableRebuildReview"
@@ -378,6 +378,9 @@ final class MainContentCoordinator: ObservableObject {
     // Published on purpose: busy state is derived from membership here, and every claim, settle and invalidate is a write.
     @Published internal var tabExecution = TabExecutionRegistry()
 
+    // Counts the times the filter bar was asked for, so one already on screen takes the keyboard again.
+    @Published internal var filterFocusRequests = 0
+
     // Keyed by tab: the window hosts several tabs on one connection, and a shared handle made every start a Stop for its holder.
     internal var queryTasks = TabQueryTasks()
     internal var rowCountTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
@@ -392,6 +395,10 @@ final class MainContentCoordinator: ObservableObject {
     // Not on `QueryTab`: that is the persisted shape, and staying out of its `Equatable` keeps a push from re-publishing tabs.
     internal var navigationHistories: [UUID: TabNavigationHistory] = [:]
     internal var redisDatabaseSwitchTask: Task<Void, Never>?
+    // Where that switch is heading and the tab it reads for; nil once it lands.
+    internal var redisDatabaseSwitchTarget: (databaseIndex: Int, tabId: UUID?)?
+    // Tabs showing that the server refused their database, so opening one again asks it again.
+    internal var redisRefusedTabIds: Set<UUID> = []
     var draftSaveTask: Task<Void, Never>?
     var draftSaveTabIds: Set<UUID> = []
     var draftSaveClock: any Clock<Duration> = ContinuousClock()
@@ -625,17 +632,17 @@ final class MainContentCoordinator: ObservableObject {
         }
     }
 
-    func pendingStatementJump(for tabId: UUID) -> StatementAnchor? {
+    func pendingStatementJump(for tabId: UUID) -> StatementJump? {
         guard let index = tabManager.tabs.firstIndex(where: { $0.id == tabId }),
               tabManager.tabs[index].tabType == .query else { return nil }
         return tabManager.tabs[index].pendingStatementJump
     }
 
     // Stored, not applied: the editor may not be mounted yet. Cleared on consume, so selecting the same result asks again.
-    func requestStatementJump(_ anchor: StatementAnchor, in tabId: UUID) {
+    func requestStatementJump(_ jump: StatementJump, in tabId: UUID) {
         guard let index = tabManager.tabs.firstIndex(where: { $0.id == tabId }),
               tabManager.tabs[index].tabType == .query else { return }
-        tabManager.mutate(at: index) { $0.pendingStatementJump = anchor }
+        tabManager.mutate(at: index) { $0.pendingStatementJump = jump }
     }
 
     func clearPendingStatementJump(for tabId: UUID) {
@@ -951,7 +958,6 @@ final class MainContentCoordinator: ObservableObject {
         tableLoadTasks.removeAll()
         cancelAllRowCountTasks()
         cancelAllPhase2Work()
-        cancelCatalogPageReloads()
         // Only the activated owner set the hook; a throwaway instance sharing the manager must not take it away.
         if isActivated { tabManager.onPersistedStateChange = nil }
         draftSaveTask?.cancel()
@@ -963,19 +969,8 @@ final class MainContentCoordinator: ObservableObject {
         databaseSearchSession?.stop()
         databaseSearchSession = nil
 
-        releaseAllGridModels()
-
+        releaseStateOfAllTabs()
         tabSessionRegistry.removeAll()
-        // The session delegate holds view closures that capture this coordinator, so the wiring is released explicitly.
-        for session in structureSessions.values { session.releaseViewWiring() }
-        structureSessions.removeAll()
-        createTableDrafts.removeAll()
-        userTypeEditors.removeAll()
-        erDiagramModels.removeAll()
-        discardTableHealthModels(Array(tableHealthModels.keys))
-        displayFormatsCache.removeAll()
-        tableMetadataCache.removeAll()
-        tableMetadataFailures.removeAll()
         schemaColumns.removeAll()
         columnScopeRequeryTask?.cancel()
         definitionReloadTask?.cancel()
@@ -1137,13 +1132,16 @@ final class MainContentCoordinator: ObservableObject {
         tabVersions.record(tab, connectionId: connectionId, reason: .run)
 
         var parameters: [QueryParameter]?
-        if services.appSettings.editor.queryParametersEnabled, bindsNamedParameters {
+        // A tab showing the panel, as Run Routine opens one, binds its values whatever the setting says.
+        let showsPanel = tab.content.isParameterPanelVisible && !tab.content.queryParameters.isEmpty
+        if services.appSettings.editor.queryParametersEnabled || showsPanel, bindsNamedParameters {
             let combinedSQL = SQLParameterExtractor.parameterSource(of: statements)
             let detectedNames = SQLParameterExtractor.extractParameters(from: combinedSQL, grammar: lexicalGrammar)
 
             if !detectedNames.isEmpty {
                 let reconciled = detectAndReconcileParameters(sql: combinedSQL, existing: tab.content.queryParameters)
-                tabManager.mutate(tabId: tabId) { $0.content.queryParameters = reconciled }
+                let shown = parametersShown(afterRunning: reconciled, in: tab)
+                tabManager.mutate(tabId: tabId) { $0.content.queryParameters = shown }
 
                 // Open the panel only when a value is still missing. A restored tab whose panel was closed
                 // but whose parameters already carry values runs on the first press, not the second.
@@ -1236,9 +1234,20 @@ final class MainContentCoordinator: ObservableObject {
                     sql, onTab: tabId, isAutoLoad: true, trigger: trigger, viewport: viewport, source: .sameSource,
                     keyedPage: keyedPage
                 )
-            case .denied(let reason, _):
+            case .denied(let reason, let cause):
                 traceNavigationAbandoned(tabId: tabId, outcome: .safeModeDenied)
-                queryExecutionCoordinator.presentTabFailure(reason, announcing: reason, onTab: tabId)
+                // Cancel is the user's own answer: a table that has shown nothing yet says so and offers to load.
+                if cause == .cancelledByUser, asked.execution.lastExecutedAt == nil {
+                    tabManager.mutate(tabId: tabId) {
+                        $0.execution.errorMessage = nil
+                        $0.execution.isLoadDeclined = true
+                        $0.pagination.isLoading = false
+                    }
+                    return
+                }
+                queryExecutionCoordinator.presentTabFailure(reason, announcing: reason, onTab: tabId) {
+                    $0.execution.errorOrigin = .tableLoad
+                }
             }
         }
     }

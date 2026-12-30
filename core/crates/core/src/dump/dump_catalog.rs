@@ -35,6 +35,8 @@ pub enum DumpObjectKind {
     Sequence,
     Function,
     Procedure,
+    /// An Oracle package or its body.
+    Package,
     Table,
     Index,
     Constraint,
@@ -58,6 +60,7 @@ impl DumpObjectKind {
             Self::Sequence => "Sequence",
             Self::Function => "Function",
             Self::Procedure => "Procedure",
+            Self::Package => "Package",
             Self::Table => "Table",
             Self::Index => "Index",
             Self::Constraint => "Constraint",
@@ -178,6 +181,16 @@ impl DumpTable {
     }
 }
 
+// One table on its own, for a file that writes its rows in between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableScript {
+    pub create: Vec<DumpStatement>,
+    // Its keys, indexes and comments, each in the state it is in.
+    pub after_rows: Vec<DumpStatement>,
+    // For when every table they point at is there.
+    pub foreign_keys: Vec<DumpStatement>,
+}
+
 /// An object the dump leaves out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DumpSkip {
@@ -225,6 +238,8 @@ pub enum DumpSkipReason {
     /// ordinary table with its period columns' values. Its history table
     /// is an ordinary table too.
     VersioningNotCarried,
+    /// A partitioned table, written as an ordinary one with all its rows.
+    PartitioningNotCarried,
 }
 
 /// What a dump of one scope writes, read from the catalog in one go.

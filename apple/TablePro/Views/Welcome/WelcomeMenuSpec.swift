@@ -13,6 +13,7 @@ internal enum WelcomeMenuCommand: Equatable {
     case edit(UUID)
     // A Team Library row, edited in the connection form and published back to its team.
     case editTeamConnection(UUID)
+    case deleteTeamConnections([UUID])
     case rename(LibraryRowID)
     case duplicate(UUID)
     case resetSampleDatabase
@@ -51,7 +52,7 @@ extension WelcomeMenuCommand: SidebarMenuShortcutProviding {
         switch self {
         case .newConnection:
             return .newConnection
-        case .deleteConnections:
+        case .deleteConnections, .deleteTeamConnections:
             return .delete
         default:
             return nil
@@ -129,6 +130,11 @@ internal enum WelcomeMenuSpec {
             return singleConnectionSections(connection, section: section(of: id, in: context.rows), context: context)
         }
         return multipleConnectionSections(context)
+    }
+
+    // The toolbar's Actions menu. Clear Recent belongs to the Recent header, which refuses selection.
+    internal static func actionSections(for context: WelcomeMenuContext, showsRecent: Bool) -> [WelcomeMenuSection] {
+        sections(for: context) + (showsRecent ? [WelcomeMenuSection([.command(Titles.clearRecent, .clearRecent)])] : [])
     }
 
     // MARK: - Background
@@ -263,6 +269,9 @@ internal enum WelcomeMenuSpec {
         if inTeamLibrary, context.hasTeamLibraryConflicts {
             sections.append(WelcomeMenuSection([.command(Titles.resolveTeamLibraryConflicts, .resolveTeamLibraryConflicts)]))
         }
+        if WelcomeDeleteIntent.team(ids, editable: context.editableTeamConnectionIds) != nil {
+            sections.append(WelcomeMenuSection([.command(Titles.delete(count: ids.count), .deleteTeamConnections(ids))]))
+        }
         return sections
     }
 
@@ -284,13 +293,11 @@ internal enum WelcomeMenuSpec {
         guard ids.count == 1, let id = ids.first else {
             return .submenu(title: Titles.share, sections: [WelcomeMenuSection(publish)])
         }
-        return .submenu(title: Titles.share, sections: [
-            WelcomeMenuSection([
-                .command(Titles.copyConnectionString, .copyConnectionString(id)),
-                .command(Titles.copyTableProLink, .copyTableProLink(id)),
-            ]),
-            WelcomeMenuSection(publish),
-        ])
+        var copy: [WelcomeMenuItem] = [.command(Titles.copyTableProLink, .copyTableProLink(id))]
+        if let connection = context.connections[id], ConnectionURLFormatter.canFormat(connection) {
+            copy.insert(.command(Titles.copyConnectionString, .copyConnectionString(id)), at: 0)
+        }
+        return .submenu(title: Titles.share, sections: [WelcomeMenuSection(copy), WelcomeMenuSection(publish)])
     }
 
     private static func moveToGroupSubmenu(_ ids: [UUID], currentGroupId: UUID?, groups: [ConnectionGroup]) -> WelcomeMenuItem {

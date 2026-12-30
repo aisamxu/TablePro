@@ -2,6 +2,7 @@ import Foundation
 import os
 import TableProConnectionLibrary
 import TableProDatabase
+import TableProDuckDBCore
 import TableProModels
 import TableProPluginKit
 import TableProQuery
@@ -189,12 +190,14 @@ nonisolated final class IOSDriverFactory: DriverFactory {
             )
         case .sqlite:
             return SQLiteBackedDriver(
-                source: try sqliteSource(for: connection), busyTimeoutSeconds: connection.queryTimeoutSeconds
+                source: try sqliteSource(for: connection),
+                busyTimeoutSeconds: connection.queryTimeoutSeconds,
+                encryptionKey: password ?? ""
             )
         case .duckdb:
             // Before the file is resolved: the driver here opens any file in Local mode, whatever mode the record names.
-            if let mode = FileBoundGrant.duckDBFileAccess.unknownMode(in: connection.additionalFields) {
-                throw LocalDatabaseFileError.unknownConnectionMode(mode)
+            if let refusal = Self.duckDBModeRefusal(for: connection) {
+                throw refusal
             }
             return DuckDBBackedDriver(
                 source: try duckDBSource(for: connection),
@@ -252,7 +255,7 @@ nonisolated final class IOSDriverFactory: DriverFactory {
             // The stored mode as it is: this device keeps no certificate file for Oracle, and the form shows none.
             let ssl = DriverSSLConfiguration(sslEnabled: connection.sslEnabled, configuration: connection.sslConfiguration)
             return OracleBackedDriver(
-                oracle: OraclePluginDriver(config: pluginConfig(
+                oracle: OracleEngineDriver(config: pluginConfig(
                     for: connection, password: password, ssl: ssl, preTunnelHost: preTunnelHost
                 )),
                 dialedHosts: [connection.host],
@@ -343,12 +346,29 @@ nonisolated final class IOSDriverFactory: DriverFactory {
         }
         guard connection.macSocketPath == nil else { return .localSocketNotSupported }
         guard !KerberosAuthFields.isSelected(in: connection.additionalFields) else { return .kerberosNotSupported }
+        if let refusal = duckDBModeRefusal(for: connection) { return refusal }
+        guard !connection.forwardNeedsInstancePort else { return .instancePortUnknownOverSSH }
         let sslMode = storedSSLMode(of: connection)
         // A file engine dials nothing, and an API engine always reaches its API over HTTPS: neither reads the SSL mode.
         guard !connection.type.dialsServer || supportedSSLModes(for: connection.type).contains(sslMode) else {
             return .sslModeNotSupported(mode: displayName(of: sslMode), typeName: connection.type.mobileDisplayName)
         }
         return nil
+    }
+
+    // Only Local opens here. Remote and MotherDuck reach a server the Mac dials, and a mode a newer build wrote names
+    // nothing this one can open; any of them would otherwise open the file the record still holds.
+    static func duckDBModeRefusal(for connection: DatabaseConnection) -> ConnectionError? {
+        guard connection.type == .duckdb else { return nil }
+        let stored = connection.additionalFields[DuckDBConnectionMode.fieldId]
+        guard DuckDBConnectionMode(fieldValue: stored) != .local else { return nil }
+        let options = DuckDBPlugin.additionalConnectionFields.first { $0.id == DuckDBConnectionMode.fieldId }
+            .flatMap { field -> [ConnectionField.DropdownOption]? in
+                guard case .dropdown(let options) = field.fieldType else { return nil }
+                return options
+            } ?? []
+        let shown = options.first { $0.value == stored }?.label ?? stored ?? ""
+        return .connectionTypeNotSupported(shown)
     }
 
     private static func storedSSLMode(of connection: DatabaseConnection) -> SSLModeChoice {
@@ -359,7 +379,7 @@ nonisolated final class IOSDriverFactory: DriverFactory {
         switch mode {
         case .disable: String(localized: "Disabled")
         case .preferred: String(localized: "Preferred")
-        case .require: String(localized: "Required")
+        case .require: String(localized: "sslMode.required", defaultValue: "Required", comment: "An SSL or encryption mode")
         case .verifyCa: String(localized: "Verify CA")
         case .verifyFull: String(localized: "Verify Identity")
         }

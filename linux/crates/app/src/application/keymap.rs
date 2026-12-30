@@ -390,7 +390,8 @@ pub(crate) fn linux_actions(action: KeymapAction) -> &'static [&'static str] {
     match action {
         KeymapAction::ExecuteQuery => &["editor.run-statement"],
         KeymapAction::ExecuteAllStatements => &["editor.run"],
-        KeymapAction::ExplainQuery | KeymapAction::DiscardChanges => &[],
+        KeymapAction::ExplainQuery => &["editor.explain"],
+        KeymapAction::DiscardChanges => &[],
         KeymapAction::FormatQuery => &["editor.format"],
         KeymapAction::NewTab => &["win.new-editor-tab"],
         KeymapAction::CloseTab => &["win.close-current"],
@@ -400,7 +401,12 @@ pub(crate) fn linux_actions(action: KeymapAction) -> &'static [&'static str] {
         KeymapAction::NewConnection => &["win.new-connection"],
         KeymapAction::QuickSwitcher => &["win.quick-open"],
         KeymapAction::ToggleTableBrowser => &["win.show-sidebar"],
-        KeymapAction::SaveChanges => &["table.save", "results.save", "structure.save"],
+        KeymapAction::SaveChanges => &[
+            "table.save",
+            "results.save",
+            "structure.save",
+            "win.save-pending-changes",
+        ],
         KeymapAction::AddRow => &["grid.insert-row"],
         KeymapAction::Delete => &["grid.delete-rows"],
         KeymapAction::DuplicateRow => &["grid.duplicate-rows"],
@@ -867,7 +873,7 @@ mod tests {
 
     #[gtk4::test]
     fn each_preset_moves_these_keys_and_displaces_these_commands() {
-        let goldens: [(&str, Changed, &[&str]); 6] = [
+        let goldens: [(&str, Changed, &[&str]); 7] = [
             (
                 "tableplus",
                 golden(&[
@@ -889,6 +895,7 @@ mod tests {
                     ("app.new-window", &[]),
                     ("win.new-connection", &["<Primary><Shift>n"]),
                     ("win.quick-open", &["<Primary><Shift>d"]),
+                    ("win.export-results", &[]),
                     ("win.new-editor-tab", &["<Primary>bracketright"]),
                     ("browse.filter", &["<Primary><Shift><Alt>t"]),
                     ("grid.insert-row", &["<Alt>Insert"]),
@@ -896,8 +903,9 @@ mod tests {
                     ("grid.delete-rows", &["Delete", "<Alt>Delete"]),
                     ("editor.run", &["<Primary><Shift>Return"]),
                     ("editor.run-statement", &["<Primary>Return"]),
+                    ("editor.explain", &["<Primary><Shift>e"]),
                 ]),
-                &["app.new-window"],
+                &["app.new-window", "win.export-results"],
             ),
             (
                 "datagrip",
@@ -916,13 +924,14 @@ mod tests {
                     ("grid.delete-rows", &["Delete", "<Primary>y"]),
                     ("editor.run", &["<Primary><Shift>Return"]),
                     ("editor.run-statement", &["<Primary>Return"]),
+                    ("editor.explain", &[]),
                     ("editor.cancel", &["Escape", "<Primary>F2"]),
                     ("editor.commit", &["<Primary><Shift><Alt>Return"]),
                     ("editor.format", &["<Primary><Alt>l"]),
                     ("editor.find-replace", &["<Primary>r"]),
                     ("diagram.refresh", &["<Primary>F5"]),
                 ]),
-                &[],
+                &["editor.explain"],
             ),
             (
                 "beekeeperstudio",
@@ -951,10 +960,23 @@ mod tests {
                     ("win.new-connection", &["<Primary><Alt>c"]),
                     ("win.quick-open", &["<Primary>p"]),
                     ("win.show-sidebar", &["<Primary>b"]),
+                    ("win.switch-recent-tab", &[]),
                     ("grid.duplicate-rows", &["<Primary>d"]),
                     ("editor.run", &["<Primary><Shift>Return"]),
                     ("editor.run-statement", &["<Primary>Return"]),
+                    ("editor.explain", &["<Primary>e"]),
                     ("editor.find-replace", &["<Primary>r"]),
+                ]),
+                &["win.switch-recent-tab"],
+            ),
+            (
+                "mysqlworkbench",
+                golden(&[
+                    ("win.new-connection", &["<Primary>u"]),
+                    ("editor.run", &["<Primary><Shift>Return"]),
+                    ("editor.run-statement", &["<Primary>Return"]),
+                    ("editor.explain", &["<Primary><Alt>x"]),
+                    ("editor.format", &["<Primary>b"]),
                 ]),
                 &[],
             ),

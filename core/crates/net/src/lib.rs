@@ -1,6 +1,8 @@
 mod client_relay;
 mod dial;
 mod direct_tcp;
+pub mod http;
+mod local_network;
 #[cfg(unix)]
 mod local_socket;
 mod loopback_listener;

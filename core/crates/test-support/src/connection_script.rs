@@ -3,10 +3,10 @@ use std::sync::Arc;
 use tablepro_core::ddl::{CharacterSet, DatabaseChoices, InboundForeignKey, OutboundForeignKey, TableDefinition};
 use tablepro_core::dialect::SqlDialect;
 use tablepro_core::keyspace::{KeyListing, KeyPage};
-use tablepro_core::meta::{ObjectDefinition, ObjectInfo, RowIdentity, SchemaInfo, TableEstimate};
+use tablepro_core::meta::{ObjectDefinition, ObjectInfo, RowIdentity, SchemaInfo, TableEstimate, TableStorage};
 use tablepro_core::{
-    ColumnInfo, CommitResolution, EditorSession, ForeignKeyInfo, IndexInfo, QueryResult, ResultEvent, ServerInfo,
-    WriteReport,
+    ColumnInfo, CommitResolution, ConnectionWarning, EditorSession, ForeignKeyInfo, IndexInfo, QueryResult,
+    ResultEvent, ServerInfo, WriteReport,
 };
 
 use crate::{CloseBehaviour, FakeDialect, FakeReply, Replies, StreamEnd};
@@ -24,6 +24,7 @@ pub struct ConnectionScript {
     pub read_only: bool,
     // What `default_database` answers, as a driver that picks one the request left out.
     pub default_database: Option<String>,
+    pub warnings: Vec<ConnectionWarning>,
     pub close: CloseBehaviour,
     pub probe: Replies<FakeReply<()>>,
     pub list_schemas: Replies<FakeReply<Vec<SchemaInfo>>>,
@@ -41,6 +42,7 @@ pub struct ConnectionScript {
     pub fetch_object_definition: Replies<FakeReply<Option<ObjectDefinition>>>,
     pub row_identity: Replies<FakeReply<RowIdentity>>,
     pub table_estimate: Replies<FakeReply<TableEstimate>>,
+    pub table_storage: Replies<FakeReply<TableStorage>>,
     /// The read `stream_bound` sends, and so what `query_bound` returns.
     pub query_bound: Replies<FakeReply<QueryResult>>,
     pub count_rows: Replies<FakeReply<u64>>,
@@ -48,6 +50,7 @@ pub struct ConnectionScript {
     pub stream_read: Replies<FakeReply<Vec<ResultEvent>>>,
     /// How each read ends once its events are sent.
     pub stream_end: StreamEnd,
+    pub backup_to_file: Replies<FakeReply<()>>,
     pub write_batch: Replies<FakeReply<WriteReport>>,
     pub resolve_commit: Replies<FakeReply<CommitResolution>>,
     pub open_editor_session: Replies<FakeReply<Arc<dyn EditorSession>>>,
@@ -64,6 +67,7 @@ impl Default for ConnectionScript {
             dialect: Arc::new(FakeDialect),
             read_only: false,
             default_database: None,
+            warnings: Vec::new(),
             close: CloseBehaviour::Immediate,
             probe: Replies::default(),
             list_schemas: Replies::default(),
@@ -80,10 +84,12 @@ impl Default for ConnectionScript {
             fetch_object_definition: Replies::default(),
             row_identity: Replies::default(),
             table_estimate: Replies::default(),
+            table_storage: Replies::default(),
             query_bound: Replies::default(),
             count_rows: Replies::default(),
             stream_read: Replies::default(),
             stream_end: StreamEnd::default(),
+            backup_to_file: Replies::default(),
             write_batch: Replies::default(),
             resolve_commit: Replies::default(),
             open_editor_session: Replies::default(),

@@ -15,6 +15,7 @@ use tablepro_storage::{DraftId, DraftScope};
 use uuid::Uuid;
 
 use crate::ui::browse_tab::{BrowseTabInput, GridInput, PagingInput, SaveInput, TableFilter};
+use crate::ui::discard_alert::{RefreshChoice, confirm_refresh};
 use crate::ui::editor::SqlEditor;
 use crate::ui::structure_tab::StructureMode;
 use crate::workspace::{
@@ -347,6 +348,7 @@ impl WorkspaceModel {
             }
             WorkspaceTab::Diagram(slot) => slot.diagram.shutdown(),
             WorkspaceTab::Key(slot) => slot.tab.shutdown(),
+            WorkspaceTab::Processes(slot) => slot.tab.shutdown(),
             WorkspaceTab::Terminal(slot) => {
                 slot.closed.store(true, std::sync::atomic::Ordering::Release);
                 slot.tab.shutdown();
@@ -490,6 +492,7 @@ impl WorkspaceModel {
             Some(RefreshTarget::Table(tab)) => tab.send(PagingInput::RequestRefresh),
             Some(RefreshTarget::Diagram(tab)) => tab.refresh(),
             Some(RefreshTarget::Key(tab)) => tab.refresh(),
+            Some(RefreshTarget::Processes(tab)) => tab.refresh(),
             None => {}
         }
     }
@@ -538,23 +541,14 @@ impl WorkspaceModel {
             )
         } else {
             crate::i18n::gettext(
-                "Refreshing reloads the table from the database and drops every unsaved edit on this tab.",
+                "Refreshing reads the table from the database again. Changes you do not save are lost, and Undo cannot bring them back.",
             )
         };
-        let dialog = adw::AlertDialog::new(Some(&crate::i18n::gettext("Discard Pending Changes?")), Some(&body));
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("discard", &crate::i18n::gettext("Discard and Refresh"));
-        dialog.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        dialog.set_close_response("cancel");
         let workspace_tabs = self.workspace_tabs.clone();
         let trackers = self.change_trackers.clone();
         let handle = self.workspace_handle.clone();
         let input = self.input.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response != "discard" {
-                return;
-            }
+        confirm_refresh(self.window().as_ref(), &body, unknown, move |choice| {
             let state = trackers
                 .get(id)
                 .map_or(PendingState::Clean, |tracker| tracker.pending_state());
@@ -570,11 +564,16 @@ impl WorkspaceModel {
                 .get(&id)
                 .and_then(|tab| tab.browse_tab())
                 .cloned();
-            if let Some(browse) = browse {
-                browse.send(SaveInput::DiscardAndRefresh);
+            let Some(browse) = browse else {
+                return;
+            };
+            match choice {
+                RefreshChoice::Discard => browse.send(SaveInput::DiscardAndRefresh),
+                // A save that settled while the prompt was open left nothing to write.
+                RefreshChoice::Save if state == PendingState::Clean => browse.send(PagingInput::Refresh),
+                RefreshChoice::Save => browse.send(SaveInput::SaveAndRefresh),
             }
         });
-        dialog.present(self.window().as_ref());
     }
 
     /// Write the tab list a moment after the last change.
@@ -672,6 +671,7 @@ impl WorkspaceModel {
                 }
                 WorkspaceTab::Diagram(slot) => slot.diagram.shutdown(),
                 WorkspaceTab::Key(slot) => slot.tab.shutdown(),
+                WorkspaceTab::Processes(slot) => slot.tab.shutdown(),
                 WorkspaceTab::Terminal(slot) => {
                     slot.closed.store(true, std::sync::atomic::Ordering::Release);
                     slot.tab.shutdown();
@@ -880,7 +880,13 @@ impl WorkspaceModel {
             }
             Some(WorkspaceTab::Editor(slot)) => slot.editor.export_shown_result(),
             Some(WorkspaceTab::Key(slot)) => slot.tab.export_shown(),
-            Some(WorkspaceTab::Structure(_) | WorkspaceTab::Diagram(_) | WorkspaceTab::Terminal(_)) | None => false,
+            Some(
+                WorkspaceTab::Structure(_)
+                | WorkspaceTab::Diagram(_)
+                | WorkspaceTab::Processes(_)
+                | WorkspaceTab::Terminal(_),
+            )
+            | None => false,
         }
     }
 }
@@ -1032,7 +1038,7 @@ fn describe_closed_tab(slot: &WorkspaceTab) -> Option<ClosedTabDescriptor> {
         WorkspaceTab::Key(s) => Some(ClosedTabDescriptor::Key {
             key: s.tab.key().to_owned(),
         }),
-        WorkspaceTab::Terminal(_) => None,
+        WorkspaceTab::Processes(_) | WorkspaceTab::Terminal(_) => None,
     }
 }
 
@@ -1121,6 +1127,7 @@ enum RefreshTarget {
     Table(crate::ui::browse_tab::BrowseTab),
     Diagram(crate::ui::diagram::DiagramTab),
     Key(crate::ui::key_tab::KeyTab),
+    Processes(crate::ui::processes_tab::ProcessesTab),
 }
 
 fn refresh_target(tab: &WorkspaceTab) -> Option<RefreshTarget> {
@@ -1128,6 +1135,7 @@ fn refresh_target(tab: &WorkspaceTab) -> Option<RefreshTarget> {
         WorkspaceTab::Table(slot) => Some(RefreshTarget::Table(slot.browse.clone())),
         WorkspaceTab::Diagram(slot) => Some(RefreshTarget::Diagram(slot.diagram.clone())),
         WorkspaceTab::Key(slot) => Some(RefreshTarget::Key(slot.tab.clone())),
+        WorkspaceTab::Processes(slot) => Some(RefreshTarget::Processes(slot.tab.clone())),
         WorkspaceTab::Editor(_) | WorkspaceTab::Structure(_) | WorkspaceTab::Terminal(_) => None,
     }
 }

@@ -30,6 +30,8 @@ internal struct ObjectCopyTableDraft {
     let targetColumns: [String]
     // Keyed by target column. The INSERT binds a MySQL BIT as a number, not as text whose bytes it would store.
     let targetColumnTypeNames: [String: String]
+    // The columns whose values each carry a type on both sides, by position, with the source's name for that type.
+    let typedColumns: [(index: Int, sourceTypeName: String)]
     let writesStructure: Bool
     let dropsFirst: Bool
     let emptiesFirst: Bool
@@ -51,6 +53,9 @@ internal struct ObjectCopyTableDraft {
     // Set only where the copy adds rows to a table the target already has, the one case whose columns can be paired
     // by hand.
     let columnChoices: ObjectCopyColumnChoices?
+    // The written auto-increment columns, whose identity moves past the keys once the rows are in. A created table's
+    // carry the kind it was read with, so a driver that restates it gives back an ALWAYS the creation eased.
+    let identityRestartColumns: [PluginColumnDefinition]
 
     init(
         selection: ObjectCopySelection,
@@ -87,7 +92,6 @@ internal struct ObjectCopyTableDraft {
             to: request.target.databaseType,
             targetServerVersion: targetServerVersion
         )
-        self.targetStructure = translation.snapshot
         self.isCrossEngine = translation.translated
         self.rollsBack = !DataSyncTransactionality.cannotRollBack(
             storageEngine: writesStructure ? translation.snapshot.engine : targetSnapshot?.engine,
@@ -109,7 +113,7 @@ internal struct ObjectCopyTableDraft {
             guard request.content.includesData, keepsTargetStructure, let targetSnapshot else { return nil }
             let sources = Self.writableColumnPairs(columns: read.columns, snapshot: snapshot, targetSnapshot: nil)
                 .map(\.source)
-            let targets = targetSnapshot.columns.filter { $0.generationExpression == nil }.map(\.name)
+            let targets = targetSnapshot.columns.filter { !$0.isComputed }.map(\.name)
             return ObjectCopyColumnChoices(
                 sourceColumns: sources,
                 targetColumns: targets,
@@ -124,8 +128,26 @@ internal struct ObjectCopyTableDraft {
         self.targetColumnTypeNames = Self.typeNames(
             of: pairs.map(\.target), in: writesStructure ? translation.snapshot : targetSnapshot
         )
+        self.typedColumns = Self.typedColumns(
+            pairs: pairs,
+            sourceTypeNames: Self.typeNames(of: pairs.map(\.source), in: snapshot),
+            targetTypeNames: targetColumnTypeNames,
+            request: request
+        )
         let copiesData = request.content.includesData && !pairs.isEmpty && (writesStructure || existsInTarget)
         self.copiesData = copiesData
+
+        let written = Set(pairs.map(\.target))
+        let easesAlways = writesStructure && copiesData
+            && ExplicitIdentityInsert.style(for: request.target.databaseType) == nil
+        let created = easesAlways
+            ? Self.generatingByDefault(written, in: translation.snapshot)
+            : translation.snapshot
+        self.targetStructure = created
+        let restartSource = writesStructure ? translation.snapshot.columns : targetSnapshot?.columns ?? []
+        self.identityRestartColumns = copiesData
+            ? restartSource.filter { $0.autoIncrement && written.contains($0.name) }.map { $0.toPlugin() }
+            : []
 
         // Emptied only where rows go back in: a step with no writable column would delete rows and write none.
         self.emptiesFirst = copiesData
@@ -136,7 +158,7 @@ internal struct ObjectCopyTableDraft {
 
         let alwaysGenerated = writesStructure
             ? ExplicitIdentityInsert.alwaysGenerated(
-                creating: translation.snapshot.columns, on: request.target.databaseType
+                creating: created.columns, on: request.target.databaseType, serverVersion: targetServerVersion
             )
             : ExplicitIdentityInsert.alwaysGenerated(in: targetColumns)
         let writesIdentity = copiesData && pairs.contains { alwaysGenerated.contains($0.target) }
@@ -159,22 +181,56 @@ internal struct ObjectCopyTableDraft {
         } else if request.content.includesData, pairs.isEmpty {
             self.note = String(localized: "The source and the target share no writable column.")
         } else {
-            self.note = nil
+            self.note = copiesData
+                ? Self.recomputedNote(
+                    for: writesStructure ? created : targetSnapshot, databaseType: request.target.databaseType
+                )
+                : nil
         }
     }
 
-    // Source order, without generated columns. Without a structure write, only columns both sides have, matched case-insensitively.
+    // Other engines refuse a stored expression that gives a different answer later. ClickHouse takes `now()`, and has
+    // no copied value to keep, since a MATERIALIZED column refuses one.
+    private static func recomputedNote(for table: TableStructureSnapshot?, databaseType: DatabaseType) -> String? {
+        guard SQLTypeFamily.of(databaseType) == .clickhouse else { return nil }
+        let names = (table?.columns ?? []).filter { $0.generationKind == .stored }.map(\.name)
+        guard !names.isEmpty else { return nil }
+        return String(
+            format: String(localized: "The server computes %@ again for every copied row, so a value such as now() changes."),
+            names.joined(separator: ", ")
+        )
+    }
+
+    // An ALWAYS identity refuses the source's keys where the target has no form that overrides it.
+    static func generatingByDefault(
+        _ columns: Set<String>,
+        in snapshot: TableStructureSnapshot
+    ) -> TableStructureSnapshot {
+        TableStructureSnapshot(
+            name: snapshot.name,
+            schema: snapshot.schema,
+            columns: snapshot.columns.map { columns.contains($0.name) ? $0.generatedByDefault() : $0 },
+            indexes: snapshot.indexes,
+            foreignKeys: snapshot.foreignKeys,
+            engine: snapshot.engine,
+            charset: snapshot.charset,
+            collation: snapshot.collation
+        )
+    }
+
+    // Source order, without generated columns and ones a SELECT cannot name. Without a structure write, only columns both sides have, matched case-insensitively.
     static func writableColumnPairs(
         columns: [PluginColumnInfo],
         snapshot: TableStructureSnapshot,
         targetSnapshot: TableStructureSnapshot?,
         includesGenerated: Bool = false
     ) -> [(source: String, target: String)] {
+        // By bytes: a table can hold two columns whose names differ only in case or in Unicode form.
         let generated = includesGenerated
-            ? Set<String>()
-            : Set(columns.filter(\.isGenerated).map { $0.name.lowercased() })
+            ? Set<[UInt8]>()
+            : Set(columns.filter(\.isGenerated).map { Array($0.name.utf8) })
         let sourceColumns = snapshot.columns
-            .filter { $0.generationExpression == nil && !generated.contains($0.name.lowercased()) }
+            .filter { !$0.isComputed && $0.isReadable && !generated.contains(Array($0.name.utf8)) }
             .map(\.name)
         guard let targetSnapshot else { return sourceColumns.map { ($0, $0) } }
 
@@ -182,7 +238,7 @@ internal struct ObjectCopyTableDraft {
         // folding case unconditionally resolved either to whichever row came back first.
         var exact: [String: String] = [:]
         var folded: [String: [String]] = [:]
-        for column in targetSnapshot.columns where column.generationExpression == nil {
+        for column in targetSnapshot.columns where !column.isComputed {
             exact[column.name] = column.name
             folded[column.name.lowercased(), default: []].append(column.name)
         }
@@ -204,6 +260,25 @@ internal struct ObjectCopyTableDraft {
             names[column] = declared[column]
         }
         return names
+    }
+
+    // Another engine has no type for what a value's own type says.
+    static func typedColumns(
+        pairs: [(source: String, target: String)],
+        sourceTypeNames: [String: String],
+        targetTypeNames: [String: String],
+        request: ObjectCopyRequest
+    ) -> [(index: Int, sourceTypeName: String)] {
+        let (source, target) = (request.source.databaseType, request.target.databaseType)
+        guard VerbatimTransferScopes.isSameEngine(source: source, target: target) else { return [] }
+        let registry = PluginMetadataRegistry.shared
+        return pairs.enumerated().compactMap { index, pair in
+            guard let typeName = sourceTypeNames[pair.source],
+                  registry.holdsTypedValues(typeName: typeName, databaseType: source),
+                  registry.holdsTypedValues(typeName: targetTypeNames[pair.target], databaseType: target)
+            else { return nil }
+            return (index, typeName)
+        }
     }
 
     // Nil when nothing written needs reshaping, so such a copy runs the plain loop.
@@ -295,11 +370,17 @@ internal struct ObjectCopyColumnChoices: Sendable, Equatable {
 internal struct ObjectCopyDDLInput: Sendable {
     let id: String
     let snapshot: TableStructureSnapshot
+    let targetTable: String
     let targetSchema: String?
     let writesStructure: Bool
     let dropsFirst: Bool
     let emptiesFirst: Bool
     let clearsWithDelete: Bool
+    let identityRestartColumns: [PluginColumnDefinition]
+
+    var needsTargetDriver: Bool {
+        writesStructure || dropsFirst || emptiesFirst || !identityRestartColumns.isEmpty
+    }
 }
 
 internal struct ObjectCopyTableDDL: Sendable {
@@ -307,6 +388,24 @@ internal struct ObjectCopyTableDDL: Sendable {
     var create: [SyncStatement] = []
     var truncate: [SyncStatement] = []
     var keyChecks: [ObjectCopyKeyCheck]?
+    var identityRestart: [SyncStatement] = []
+
+    // The rows keep their source keys, which the identity never handed out, so its next key would collide with one.
+    static func identityRestart(
+        table: String,
+        schema: String?,
+        columns: [PluginColumnDefinition],
+        driver: any PluginDatabaseDriver
+    ) -> [SyncStatement] {
+        guard !columns.isEmpty, let restart = driver as? any PluginIdentityRestart else { return [] }
+        return restart.identityRestartStatements(table: table, schema: schema, columns: columns).map {
+            SyncStatement(
+                sql: $0,
+                objectName: table,
+                summary: String(format: String(localized: "Move the next key of %@ past the copied keys"), table)
+            )
+        }
+    }
 }
 
 internal enum ObjectCopyError: LocalizedError {
@@ -324,6 +423,7 @@ internal enum ObjectCopyError: LocalizedError {
 internal enum ObjectCopySelectQuery {
     internal static func build(
         columns: [String],
+        addedItems: [String] = [],
         table: String,
         schema: String?,
         driver: any PluginDatabaseDriver,
@@ -332,7 +432,7 @@ internal enum ObjectCopySelectQuery {
     ) -> String {
         let list = columns.isEmpty
             ? "*"
-            : columns.map { driver.quoteIdentifier($0) }.joined(separator: ", ")
+            : (columns.map { driver.quoteIdentifier($0) } + addedItems).joined(separator: ", ")
         let source = SchemaQualifiedName.render(
             name: table, schema: schema, databaseType: databaseType, quote: driver.quoteIdentifier
         )
@@ -345,6 +445,7 @@ internal enum ObjectCopySelectQuery {
             driver: driver,
             databaseType: databaseType,
             windowedColumns: SQLRowLimitClause.distinctlyNamedList(columns, quote: driver.quoteIdentifier)
+                .map { ([$0] + addedItems).joined(separator: ", ") }
         )
     }
 }

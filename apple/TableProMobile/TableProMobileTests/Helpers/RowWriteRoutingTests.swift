@@ -36,15 +36,15 @@ struct RowWriteRoutingTests {
     @Test("Every-column identity locates a row only when every cell holds its full value")
     func everyColumnNeedsExactCells() {
         let exact = RowLocator.locate(
-            cells: [.text("1"), .null], columns: columns, columnDetails: columns, identity: .everyColumn
+            cells: [.text("1"), .null], columns: columns, columnDetails: columns, identity: .everyColumn, databaseType: .clickhouse
         )
         let cut = RowLocator.locate(
             cells: [.text("1"), .truncatedText(prefix: "a", totalBytes: 9_000, ref: nil)],
-            columns: columns, columnDetails: columns, identity: .everyColumn
+            columns: columns, columnDetails: columns, identity: .everyColumn, databaseType: .clickhouse
         )
         let binary = RowLocator.locate(
             cells: [.text("1"), .binary(byteCount: 4, ref: nil)],
-            columns: columns, columnDetails: columns, identity: .everyColumn
+            columns: columns, columnDetails: columns, identity: .everyColumn, databaseType: .clickhouse
         )
 
         #expect(exact?.row == ["1", nil])
@@ -60,22 +60,42 @@ struct RowWriteRoutingTests {
         let read = columns + [total]
         let located = RowLocator.locate(
             cells: [.text("1"), .text("signup"), .truncatedText(prefix: "9", totalBytes: 9_000, ref: nil)],
-            columns: read, columnDetails: read, identity: .everyColumn
+            columns: read, columnDetails: read, identity: .everyColumn, databaseType: .clickhouse
         )
 
         #expect(located?.row == ["1", "signup"])
         #expect(located?.columnNames(of: read) == ["id", "name"])
-        #expect(!RowLocator.canLocate(identity: .everyColumn, columns: [total], columnDetails: read))
+        #expect(!RowLocator.canLocate(
+            identity: .everyColumn, columns: [total], columnDetails: read, databaseType: .clickhouse
+        ))
     }
 
     @Test("Key-column identity still needs a plain-text key, as before")
     func keyColumnsNeedTextKeys() {
         let located = RowLocator.locate(
             cells: [.text("1"), .truncatedText(prefix: "a", totalBytes: 9_000, ref: nil)],
-            columns: columns, columnDetails: columns, identity: .keyColumns
+            columns: columns, columnDetails: columns, identity: .keyColumns, databaseType: .mssql
         )
 
         #expect(located?.keyValues?.map { $0.value } == ["1"])
+    }
+
+    @Test("A SQL Server sql_variant key does not locate a row, since its text does not say which value it holds")
+    func variantKeyDoesNotLocate() {
+        let variantKey = [
+            ColumnInfo(name: "id", typeName: "sql_variant", isPrimaryKey: true, isNullable: false, ordinalPosition: 0),
+            ColumnInfo(name: "name", typeName: "nvarchar", ordinalPosition: 1)
+        ]
+        func located(_ type: DatabaseType) -> RowLocator? {
+            RowLocator.locate(
+                cells: [.text("1"), .text("a")], columns: variantKey, columnDetails: variantKey, identity: .keyColumns,
+                databaseType: type
+            )
+        }
+
+        #expect(located(.mssql) == nil)
+        #expect(!RowLocator.canLocate(identity: .keyColumns, columns: variantKey, columnDetails: variantKey, databaseType: .mssql))
+        #expect(located(.sqlite)?.keyValues?.map { $0.value } == ["1"])
     }
 
     @Test("A row edit on an engine that writes its own rows goes to its writer with the row as read")
@@ -147,7 +167,7 @@ struct RowWriteRoutingTests {
     func rowDetailSavesCarryTheRowLocator() async throws {
         let plugin = StubPluginDriver()
         let browser = await loadedBrowser(plugin, rowLocators: ["L0"])
-        plugin.rowCounts = [1, 1, 1, 1]
+        plugin.rowCounts = [1, 1]
         let vm = RowDetailViewModel(
             columns: columns,
             rows: browser.window.rows,
@@ -173,26 +193,14 @@ struct RowWriteRoutingTests {
         #expect(plugin.writeContexts.allSatisfy { $0.rowLocators == [0: "L0"] })
     }
 
-    @Test("A row matched on every value is looked up with the writer's own predicates before it changes")
-    func identityIsLookedUpFirst() async throws {
-        let plugin = StubPluginDriver()
-        let vm = await loadedBrowser(plugin)
-
-        _ = await vm.deleteRow(RowLocator(row: ["1", nil], keyValues: nil))
-
-        let first = try #require(plugin.rowLookups.first)
-        #expect(first.query == #"SELECT 1 FROM "events" WHERE "id" = ? AND "name" IS NULL LIMIT 2"#)
-        #expect(first.parameters == ["1"])
-    }
-
     @Test("A change runs on the rows its writer's lookup found, bound after its own values, then is checked")
     func changeIsPinnedToTheRowItFound() async throws {
         let plugin = StubPluginDriver()
         plugin.rowCounts = [1]
         let driver = PluginRowWritingDriver(plugin: plugin, dialedHosts: [], rowIdentity: .everyColumn, readsOnly: { _ in true })
         let writes = try driver.updateWrites(
-            table: "events", schema: nil, columns: ["id", "name"], originalRow: ["1", "signup"], documentLocator: nil,
-            changes: [(column: "name", value: "purchase")]
+            table: "events", schema: nil, columns: ["id", "name"], columnTypes: [:], originalRow: ["1", "signup"],
+            documentLocator: nil, changes: [(column: "name", value: "purchase")]
         )
 
         _ = try await driver.run(writes)
@@ -204,33 +212,10 @@ struct RowWriteRoutingTests {
         #expect(plugin.checks.map { $0.parameters } == [["1", "signup", "purchase"]])
     }
 
-    @Test("A save whose row gained an identical twin after the first check is refused and writes nothing")
-    func identicalTwinBeforeTheWriteIsRefused() async {
-        let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 2]
-        let vm = RowDetailViewModel(
-            columns: columns,
-            rows: [Row(cells: [.text("1"), .text("signup")])],
-            initialIndex: 0,
-            table: TableInfo(name: "events"),
-            session: session(plugin),
-            columnDetails: columns
-        )
-        vm.startEditing()
-        vm.setEditedValue("purchase", at: 1)
-
-        let saved = await vm.saveChanges()
-
-        #expect(!saved)
-        #expect(vm.operationError?.title == String(localized: "Identical Rows"))
-        #expect(plugin.parameterizedQueries.isEmpty)
-    }
-
     // A merge between the lookup and the write moves the row to a new part, so the pinned write changes nothing.
     @Test("A save the server did not apply says the row is gone and keeps the typed value")
     func unappliedSaveSaysTheRowIsGone() async {
         let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 1]
         plugin.checkRows = [1]
         let vm = RowDetailViewModel(
             columns: columns,
@@ -254,7 +239,6 @@ struct RowWriteRoutingTests {
     @Test("A save whose check finds no row left as it was counts as saved")
     func sameValueSaveCountsAsSaved() async {
         let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 1]
         plugin.checkRows = [0]
         let vm = RowDetailViewModel(
             columns: columns,
@@ -276,7 +260,7 @@ struct RowWriteRoutingTests {
     @Test("A delete whose row another client removed first sends no write and counts as done")
     func deleteOfARemovedRowSucceeds() async {
         let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 0]
+        plugin.rowCounts = [0]
         let vm = await loadedBrowser(plugin)
 
         let deleted = await vm.deleteRow(RowLocator(row: ["1", "signup"], keyValues: nil))
@@ -311,7 +295,7 @@ struct RowWriteRoutingTests {
     @Test("A save confirmed after its row changed elsewhere says the row is gone and writes nothing")
     func confirmedSaveRechecksTheRow() async {
         let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 0]
+        plugin.rowCounts = [0]
         let vm = RowDetailViewModel(
             columns: columns,
             rows: [Row(cells: [.text("1"), .text("signup")])],
@@ -344,7 +328,23 @@ struct RowWriteRoutingTests {
 
         #expect(!deleted)
         #expect(vm.operationError?.title == String(localized: "Identical Rows"))
-        #expect(plugin.generatedChanges.isEmpty)
+        #expect(plugin.parameterizedQueries.isEmpty)
+    }
+
+    @Test("Rows deleted together reach the writer in one call with their column types, and stop at the first refusal")
+    func selectedRowsReachTheWriterTogether() async {
+        let plugin = StubPluginDriver()
+        plugin.rowCounts = [1, 2]
+        let vm = await loadedBrowser(plugin)
+        let rows = ["1", "2", "3"].map { RowLocator(row: [$0, "signup"], keyValues: nil) }
+
+        let deleted = await vm.deleteRows(rows)
+
+        #expect(deleted == 1)
+        #expect(vm.operationError?.title == String(localized: "Identical Rows"))
+        #expect(plugin.generatedChanges.map { $0.rowIndex } == [0, 1, 2])
+        #expect(plugin.writeContexts.map { $0.columnTypeNames } == [["id": "UInt64", "name": "String"]])
+        #expect(plugin.parameterizedQueries.count == 1)
     }
 
     @Test("An edit of a row another client changed or deleted says the row is gone and keeps the typed value")
@@ -373,20 +373,7 @@ struct RowWriteRoutingTests {
     @Test("A delete whose check still finds its row says so")
     func deleteCheckedStillThereFails() async {
         let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 1]
         plugin.checkRows = [1]
-        let vm = await loadedBrowser(plugin)
-
-        let deleted = await vm.deleteRow(RowLocator(row: ["1", "signup"], keyValues: nil))
-
-        #expect(!deleted)
-        #expect(vm.operationError?.title == String(localized: "Row Not Deleted"))
-    }
-
-    @Test("A delete whose row is still there afterwards says so")
-    func deleteThatLeftItsRowFails() async {
-        let plugin = StubPluginDriver()
-        plugin.rowCounts = [1, 1, 1]
         let vm = await loadedBrowser(plugin)
 
         let deleted = await vm.deleteRow(RowLocator(row: ["1", "signup"], keyValues: nil))

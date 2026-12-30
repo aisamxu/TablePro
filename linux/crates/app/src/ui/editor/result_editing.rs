@@ -7,7 +7,7 @@ use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use tablepro_core::browse::PageLayout;
-use tablepro_core::column::{ColumnDefault, ColumnInfo, ResultColumn};
+use tablepro_core::column::{ColumnDefault, ColumnInfo, ReadForm, ResultColumn};
 use tablepro_core::edit::{ResultSource, result_source, result_target, value_for_column};
 use tablepro_core::meta::{RowIdentity, TableRef};
 use tablepro_core::{TransactionState, Value};
@@ -51,7 +51,6 @@ pub(super) struct EditTarget {
 #[derive(Debug)]
 struct ResultActions {
     save: gio::SimpleAction,
-    save_changes: gio::SimpleAction,
     undo: gio::SimpleAction,
     redo: gio::SimpleAction,
 }
@@ -76,14 +75,6 @@ pub struct ResultEditing {
 }
 
 impl SqlEditor {
-    pub(crate) fn save_changes_action(&self) -> Option<gio::SimpleAction> {
-        self.imp()
-            .editing
-            .actions
-            .get()
-            .map(|actions| actions.save_changes.clone())
-    }
-
     pub(crate) fn attach_row_tracker(&self, tracker: TabTrackerHandle) {
         if self.imp().editing.tracker.set(tracker).is_err() {
             return;
@@ -104,7 +95,6 @@ impl SqlEditor {
         };
         let actions = ResultActions {
             save: action("save", SqlEditor::save_rows),
-            save_changes: action("save-changes", SqlEditor::save_rows),
             undo: action("undo", |editor| {
                 if let Some(grid) = editor.owner_grid() {
                     grid.undo();
@@ -431,13 +421,6 @@ impl SqlEditor {
             && tracker
                 .as_ref()
                 .is_some_and(|tracker| tracker.pending_state() != PendingState::Saving);
-        actions.save_changes.set_enabled(
-            !self.imp().editing.saving.get()
-                && tracker.as_ref().is_some_and(|tracker| {
-                    matches!(tracker.pending_state(), PendingState::Clean | PendingState::Unsaved)
-                        && (tracker.pending_count() > 0 || grid.as_ref().is_some_and(DataGrid::is_editing))
-                }),
-        );
         actions
             .undo
             .set_enabled(idle && tracker.as_ref().is_some_and(TabTrackerHandle::can_undo));
@@ -677,10 +660,13 @@ fn unwritable(index: usize, column: &ResultColumn) -> ColumnInfo {
     }
 }
 
-// PostgreSQL's editor reads text; keys and copied values have to be the columns' own types.
+// PostgreSQL's editor reads text; keys and copied values have to be the columns' own types. MySQL's rounds a FLOAT.
 fn typed_rows(target: &EditTarget, read: &[ResultColumn], rows: Vec<Arc<[Value]>>) -> Vec<Arc<[Value]>> {
     let retyped = |value: &Value| matches!(value, Value::Text(_) | Value::Timestamp(_));
-    if !rows.iter().flat_map(|row| row.iter()).any(retyped) {
+    let rounded = read
+        .iter()
+        .any(|column| column.column_type.read_form == ReadForm::Rounded);
+    if !rounded && !rows.iter().flat_map(|row| row.iter()).any(retyped) {
         return rows;
     }
     rows.into_iter()
@@ -706,7 +692,7 @@ fn editable_rows(target: &EditTarget, view: &ResultSetView) -> Vec<RowData> {
         visible: 0..width,
         identity: width..width,
     };
-    let keys = RowKeyBuilder::for_page(&target.identity, &target.save_columns, &layout);
+    let keys = RowKeyBuilder::for_page(&target.identity, &target.save_columns, &layout, &view.columns);
     let key_columns: Vec<usize> = (0..width)
         .filter(|index| target.traced[*index] && target.save_columns[*index].primary_key)
         .collect();

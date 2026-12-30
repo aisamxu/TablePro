@@ -1,3 +1,4 @@
+use crate::meta::TableStorage;
 use crate::sql_syntax::SqlGrammar;
 
 // Kept apart from `keywords`: highlighting and alias detection read that list, and a type is not a clause word.
@@ -201,6 +202,34 @@ const CQL: &[&str] = &[
 // PostgreSQL's serial types make a sequence, so they name a new column's type and never a changed one's.
 const POSTGRESQL_NEW_COLUMN_ONLY: &[&str] = &["BIGSERIAL", "SERIAL", "SMALLSERIAL"];
 
+const ORACLE: &[&str] = &[
+    "BFILE",
+    "BINARY_DOUBLE",
+    "BINARY_FLOAT",
+    "BLOB",
+    "BOOLEAN",
+    "CHAR",
+    "CLOB",
+    "DATE",
+    "FLOAT",
+    "INTEGER",
+    "INTERVAL",
+    "JSON",
+    "LONG",
+    "NCHAR",
+    "NCLOB",
+    "NUMBER",
+    "NVARCHAR2",
+    "RAW",
+    "ROWID",
+    "SDO_GEOMETRY",
+    "TIMESTAMP",
+    "UROWID",
+    "VARCHAR2",
+    "VECTOR",
+    "XMLTYPE",
+];
+
 const SQLITE_STRICT: &[&str] = &["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
 
 // Where a column's type goes, and what the statement around it lets the type be.
@@ -225,6 +254,15 @@ impl ColumnSlot {
         ..Self::NEW
     };
 
+    // A column of a table the catalog says is stored this way, which its statement alone may not say.
+    pub fn stored_as(self, storage: TableStorage) -> Self {
+        Self {
+            strict: self.strict || storage.strict,
+            row_store: self.row_store || storage.row_store,
+            ..self
+        }
+    }
+
     // Of `types`, the grammar's or the dialect's own, those this column can take.
     pub fn types(self, grammar: SqlGrammar, types: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
         let types = if self.strict { SQLITE_STRICT } else { types };
@@ -246,6 +284,7 @@ impl SqlGrammar {
             Self::ClickHouse => CLICKHOUSE,
             Self::DuckDb => DUCKDB,
             Self::Cql => CQL,
+            Self::Oracle => ORACLE,
             Self::Redis | Self::Mongo => &[],
         }
     }

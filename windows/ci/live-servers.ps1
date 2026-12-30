@@ -29,9 +29,15 @@ function Wait-Listening([int]$Port, [int]$Minutes, [scriptblock]$Log) {
     }
 }
 
+# Tries again when the connection drops, which Invoke-WebRequest does not.
+function Save-Url([string]$Url, [string]$File) {
+    curl.exe --fail --location --silent --show-error --retry 4 --retry-all-errors --output $File $Url
+    if ($LASTEXITCODE -ne 0) { throw "could not download $Url" }
+}
+
 function Get-Pinned([string]$Url, [string]$Sha256) {
     $file = Join-Path $env:RUNNER_TEMP ([uri]$Url).Segments[-1]
-    Invoke-WebRequest $Url -OutFile $file
+    Save-Url $Url $file
     $actual = (Get-FileHash $file -Algorithm SHA256).Hash
     if ($actual -ne $Sha256) { throw "$Url has SHA-256 $actual" }
     $file
@@ -91,7 +97,7 @@ switch ($Server) {
         # template0 with UTF8: the cluster's own encoding on this image is not UTF8, and the value corpus is.
         # lc_monetary C: the image's locale prints a negative money value in accounting parentheses, the corpus with a sign.
         & $psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 `
-            -c "CREATE ROLE tablepro LOGIN PASSWORD '$password'" `
+            -c "CREATE ROLE tablepro LOGIN CREATEDB PASSWORD '$password'" `
             -c 'CREATE DATABASE tablepro OWNER tablepro TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C'' LC_CTYPE ''C''' `
             -c "ALTER DATABASE tablepro SET timezone TO 'UTC'" `
             -c "ALTER DATABASE tablepro SET lc_monetary TO 'C'"

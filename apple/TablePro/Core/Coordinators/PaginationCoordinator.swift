@@ -24,7 +24,7 @@ final class PaginationCoordinator: ObservableObject {
 
     func goToNextPage() {
         guard canSeek, let (tab, _) = parent.tabManager.selectedTabAndIndex, tab.tabType == .table else { return }
-        let loadedRowCount = parent.tabSessionRegistry.tableRows(for: tab.id).rows.count
+        let loadedRowCount = parent.tabSessionRegistry.tableRows(for: tab.id).fetchedRowCount
         guard tab.pagination.canGoToNextPage(loadedRowCount: loadedRowCount) else { return }
         paginateAfterConfirmation(tabId: tab.id, move: .next) { $0.goToNextPage(loadedRowCount: loadedRowCount) }
     }
@@ -313,9 +313,9 @@ final class PaginationCoordinator: ObservableObject {
         // No number: only a query tab fetches all, and nothing counts a query's own rows.
         confirmLargeFetch(
             messageText: String(localized: "Fetch All Rows"),
-            informativeText: String(
-                localized: "This will fetch all remaining rows. Large result sets use significant memory. Continue?"
-            ),
+            informativeText: parent.repeatingMayChangeData(resultOf: tab)
+                ? String(localized: "This runs the statement again to read every row, and it may change data. Continue?")
+                : String(localized: "This will fetch all remaining rows. Large result sets use significant memory. Continue?"),
             confirmTitle: String(localized: "Fetch All")
         ) { [weak self] in
             guard let self else { return }
@@ -408,6 +408,7 @@ final class PaginationCoordinator: ObservableObject {
                     exportDocuments: result.exportDocuments,
                     absentCells: result.absentCells,
                     unloadedCells: result.unloadedCells,
+                    valueTypes: result.valueTypes,
                     shape: parent.tabSessionRegistry.tableRows(for: tabId).rowShape
                 )
 
@@ -432,13 +433,15 @@ final class PaginationCoordinator: ObservableObject {
                     guard let idx = parent.tabManager.tabs.firstIndex(where: { $0.id == tabId }) else { return }
 
                     parent.mutateActiveTableRows(for: tabId) { rows in
+                        defer { rows.unreadableColumn = result.unreadableColumn }
                         if let installed = rows.install(prepared) { return installed }
                         return rows.replace(
                             rows: result.rows,
                             rowLocators: isTableTab ? result.rowLocators : nil,
                             exportDocuments: result.exportDocuments,
                             absentCells: result.absentCells,
-                            unloadedCells: result.unloadedCells
+                            unloadedCells: result.unloadedCells,
+                            valueTypes: result.valueTypes
                         )
                     }
                     parent.tabManager.mutate(at: idx) { tab in

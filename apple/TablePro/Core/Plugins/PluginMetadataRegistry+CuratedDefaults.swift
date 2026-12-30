@@ -251,6 +251,7 @@ extension PluginMetadataRegistry {
                     browsingRequiresSelectedDatabase: true,
                     seeksKeyedPages: true,
                     largeValueFunctions: .mySQL,
+                    leavesColumnsOutOfStar: true,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .sessionDefault
                 ),
@@ -325,6 +326,7 @@ extension PluginMetadataRegistry {
                     browsingRequiresSelectedDatabase: true,
                     seeksKeyedPages: true,
                     largeValueFunctions: .mySQL,
+                    leavesColumnsOutOfStar: true,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .sessionDefault
                 ),
@@ -694,6 +696,7 @@ extension PluginMetadataRegistry {
                     newDatabaseFileExtensions: Self.sqliteFileExtensions,
                     supportsRemoteDatabaseFile: true,
                     supportsRemoteDatabaseSession: true,
+                    takesFileEncryptionKey: true,
                     largeValueFunctions: .sqlite,
                     readsCheckListsFromDDL: false,
                     readOnlyEnforcement: .engineEnforced

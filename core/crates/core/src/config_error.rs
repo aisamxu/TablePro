@@ -72,6 +72,13 @@ pub enum ConfigError {
     #[error("a DNS seed list names the servers, so it takes no other hosts")]
     HostListWithSeedList,
 
+    #[error("the instance name is empty or is not one SQL Server Browser can be asked for")]
+    InvalidInstanceName,
+
+    /// SQL Server Browser answers over UDP, which a forward does not carry.
+    #[error("a named instance cannot be looked up through an SSH tunnel")]
+    NamedInstanceOverSsh,
+
     #[error("this driver does not connect through a local socket")]
     LocalSocketUnsupported,
 
@@ -88,6 +95,9 @@ pub enum ConfigError {
     // Only the macOS app opens DuckDB on a server or in MotherDuck.
     #[error("a DuckDB connection to a server or to MotherDuck cannot be opened from this app")]
     DuckDbNotAFile,
+
+    #[error("this connection requires Oracle network encryption, and the server offers none")]
+    OracleNetworkEncryption,
 }
 
 impl ConfigError {
@@ -114,11 +124,14 @@ impl ConfigError {
             Self::NetworkOptionUnsupported => "config.network_option_unsupported",
             Self::HostListOverSsh => "config.host_list_over_ssh",
             Self::HostListWithSeedList => "config.host_list_with_seed_list",
+            Self::InvalidInstanceName => "config.invalid_instance_name",
+            Self::NamedInstanceOverSsh => "config.named_instance_over_ssh",
             Self::LocalSocketUnsupported => "config.local_socket_unsupported",
             Self::LocalSocketOverSsh => "config.local_socket_over_ssh",
             Self::TlsOverLocalSocket => "config.tls_over_local_socket",
             Self::RemoteFileOverSsh => "config.remote_file_over_ssh",
             Self::DuckDbNotAFile => "config.duckdb_not_a_file",
+            Self::OracleNetworkEncryption => "config.oracle_network_encryption",
         }
     }
 }

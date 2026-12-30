@@ -2,13 +2,16 @@ use std::collections::BTreeMap;
 
 use secrecy::SecretString;
 
-// Set in `additional_fields` when the app saved TLS settings the importer cannot read, so the review
-// says so and leaves the connection unchecked instead of importing it with TLS off.
+// Set in `additional_fields` when the app saved TLS settings the importer cannot read. The review then
+// imports the connection with its certificate checked, says so and leaves it unchecked.
 pub const TLS_SETTINGS_UNREAD: &str = "tlsSettingsUnread";
 
 // Set in `additional_fields` when the app's own SSL setting reads off but it or its driver encrypts
 // anyway, so the review says where the imported TLS came from.
 pub const TLS_FROM_DRIVER_DEFAULT: &str = "tlsFromDriverDefault";
+
+// Set in `additional_fields` to the path of an SSH config file the tunnel used, which no TablePro tunnel reads.
+pub const SSH_CONFIG_FILE: &str = "sshConfigFile";
 
 // The fields follow the macOS app's exported connection, so every platform maps the same record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +65,8 @@ pub struct ForeignSsl {
     pub client_key_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Weakest first, so two modes compare by how much they check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ForeignSslMode {
     Disabled,
     Preferred,

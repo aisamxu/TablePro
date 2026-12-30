@@ -39,6 +39,14 @@ impl FixtureImage {
         name: "postgres",
         tag: "18-alpine",
     };
+    pub const COCKROACH: Self = Self {
+        name: "cockroachdb/cockroach",
+        tag: "latest-v26.4",
+    };
+    pub const COCKROACH_25_4: Self = Self {
+        name: "cockroachdb/cockroach",
+        tag: "latest-v25.4",
+    };
     pub const MYSQL: Self = Self {
         name: "mysql",
         tag: "8.4",
@@ -79,6 +87,22 @@ impl FixtureImage {
         name: "mcr.microsoft.com/mssql/server",
         tag: "2025-CU9-GDR1-ubuntu-22.04",
     };
+    pub const ORACLE: Self = Self {
+        name: "gvenzl/oracle-free",
+        tag: "23-slim-faststart",
+    };
+    pub const ORACLE_21: Self = Self {
+        name: "gvenzl/oracle-xe",
+        tag: "21-slim-faststart",
+    };
+    pub const ORACLE_18: Self = Self {
+        name: "gvenzl/oracle-xe",
+        tag: "18-slim-faststart",
+    };
+    pub const ORACLE_11: Self = Self {
+        name: "gvenzl/oracle-xe",
+        tag: "11-slim-faststart",
+    };
     pub const CLICKHOUSE: Self = Self {
         name: "clickhouse/clickhouse-server",
         tag: "26.8",
@@ -118,6 +142,10 @@ impl FixtureImage {
     pub const MONGO_7_0: Self = Self {
         name: "mongo",
         tag: "7.0",
+    };
+    pub const LIBSQL: Self = Self {
+        name: "ghcr.io/tursodatabase/libsql-server",
+        tag: "v0.24.33",
     };
     pub const PGBOUNCER: Self = Self {
         name: "edoburu/pgbouncer",

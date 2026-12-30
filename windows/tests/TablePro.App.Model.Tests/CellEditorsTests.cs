@@ -38,24 +38,24 @@ public sealed class CellEditorsTests
     }
 
     [Theory]
-    [InlineData("", "true")]
-    [InlineData("1", "0")]
-    [InlineData("0", "1")]
-    [InlineData("00", "1")]
-    [InlineData("2", "0")]
-    [InlineData("-1", "0")]
-    [InlineData("+0", "1")]
-    [InlineData("true", "false")]
-    [InlineData("TRUE", "false")]
-    [InlineData(" t ", "false")]
-    [InlineData("Yes", "false")]
-    [InlineData("on", "false")]
-    [InlineData("f", "true")]
-    [InlineData("no", "true")]
-    [InlineData("OFF", "true")]
-    [InlineData("maybe", "true")]
-    public void ABooleanTogglesInTheSpellingItWasStoredIn(string stored, string toggled) =>
-        Assert.Equal(toggled, CellEditors.Toggled(stored));
+    [InlineData("", true)]
+    [InlineData("1", false)]
+    [InlineData("0", true)]
+    [InlineData("00", true)]
+    [InlineData("2", false)]
+    [InlineData("-1", false)]
+    [InlineData("+0", true)]
+    [InlineData("true", false)]
+    [InlineData("TRUE", false)]
+    [InlineData(" t ", false)]
+    [InlineData("Yes", false)]
+    [InlineData("on", false)]
+    [InlineData("f", true)]
+    [InlineData("no", true)]
+    [InlineData("OFF", true)]
+    [InlineData("maybe", true)]
+    public void ABooleanTogglesFromWhatItWasStoredAs(string stored, bool toggled) =>
+        Assert.Equal(new CellEdit.Toggle(toggled), CellEditors.Toggled(stored));
 
     [Theory]
     [InlineData("y", true)]
@@ -69,17 +69,27 @@ public sealed class CellEditorsTests
         Assert.Equal(value, CellEditors.ReadBool(text));
 
     [Fact]
-    public void ASetTogglesOneLabelAndWritesTheTypesOrder()
+    public void ASetWritesTheLabelsChosenInTheTypesOrder()
     {
         Assert.True(CellEditors.Members("large,small", Sizes).SetEquals(["small", "large"]));
-        Assert.Equal("small,medium,large", CellEditors.ToggledMember("large,small", Sizes, "medium"));
-        Assert.Equal("medium", CellEditors.ToggledMember("small,medium", Sizes, "small"));
-        Assert.Equal("large", CellEditors.ToggledMember(string.Empty, Sizes, "large"));
-        Assert.Equal(string.Empty, CellEditors.ToggledMember("large", Sizes, "large"));
-        Assert.Equal("small,medium", CellEditors.ToggledMember("small, huge", Sizes, "medium"));
-        Assert.Throws<ArgumentException>(() => CellEditors.ToggledMember("small", Sizes, "huge"));
-        Assert.Equal(" a,b", CellEditors.ToggledMember(" a", ["a", " a", "b"], "b"));
+        Assert.Equal("small,medium,large", With("large,small", Sizes, "medium", "small", "large"));
+        Assert.Equal("medium", With("small,medium", Sizes, "medium"));
+        Assert.Equal("small,medium,large", With(string.Empty, Sizes, "large", "medium", "small"));
+        Assert.Equal(string.Empty, With("large", Sizes));
+        Assert.Equal("small,medium", With("small, huge", Sizes, "small", "medium"));
+        Assert.Equal(" a,b", With(" a", ["a", " a", "b"], " a", "b"));
     }
+
+    [Fact]
+    public void ASetWithNothingChangedWritesNothing()
+    {
+        Assert.Null(With(string.Empty, Sizes));
+        Assert.Null(With("large,small", Sizes, "small", "large"));
+        Assert.Null(With("small, huge", Sizes, "small"));
+    }
+
+    private static string? With(string text, IReadOnlyList<string> labels, params string[] chosen) =>
+        CellEditors.WithMembers(text, labels, chosen.ToHashSet(StringComparer.Ordinal));
 
     [Theory]
     [InlineData("2024-03-15", 2024, 3, 15)]

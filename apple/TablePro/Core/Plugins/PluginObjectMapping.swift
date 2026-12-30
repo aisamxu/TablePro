@@ -32,7 +32,8 @@ extension ColumnInfo {
             ddlCollation: column.ddlCollation,
             classificationTypeName: column.classificationTypeName,
             columnCheck: column.columnCheck,
-            identity: column.identity
+            identity: column.identity,
+            isInvisible: column.isInvisible ?? false
         )
     }
 }
@@ -51,7 +52,10 @@ extension IndexInfo {
             includedColumns: index.includedColumns,
             ddlMethodAndKeys: index.ddlMethodAndKeys,
             ddlWhereClause: index.ddlWhereClause,
-            isValid: index.isValid ?? true
+            isValid: index.isValid ?? true,
+            descendingColumns: index.descendingColumns,
+            isConstraint: index.isConstraint ?? false,
+            schema: index.schema
         )
     }
 }

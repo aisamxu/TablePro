@@ -1,5 +1,6 @@
 mod builtin_snippet;
 mod catalog_change;
+pub(crate) mod catalog_text;
 pub mod completion;
 mod created_object;
 mod credential_rules;
@@ -14,6 +15,7 @@ pub mod keyword_snippet;
 mod keywords;
 mod literal_token;
 pub mod mongo;
+mod oracle_type;
 mod order_by;
 mod outside_reach;
 mod parse_expression;
@@ -23,11 +25,13 @@ pub mod redis;
 mod reserved_words;
 mod runs_while_planned;
 pub mod script;
+mod session_state;
 mod sort_reference;
 mod source_table;
 mod state_changing_functions;
 mod statement_access;
 mod statement_tokens;
+mod unanswered;
 
 pub use builtin_snippet::{BuiltinSnippet, builtin_snippets};
 pub use catalog_change::{changes_catalog, may_change_database, used_database};
@@ -45,8 +49,10 @@ pub use parse_expression::{MAX_EXPRESSION_LEN, ValidatedExpression, parse_expres
 pub use parse_type::{MAX_TYPE_LEN, TypeShape, ValidatedType, parse_type};
 pub use read_write_mode::turns_read_write;
 pub use runs_while_planned::runs_while_planned;
+pub use session_state::{SessionStateKind, clickhouse_session_holds, session_state_after};
 pub use sort_reference::{SortReference, sort_reference};
 pub use source_table::{
     SourceItem, SourceName, SourceRefusal, SourceTable, same_name, source_columns_for_result, source_table,
 };
 pub use statement_access::{StatementAccess, sqlite_pragma_reports, statement_access};
+pub use unanswered::may_last_unanswered;

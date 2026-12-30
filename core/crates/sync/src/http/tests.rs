@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::api::ids::{ChangeTag, EpochId, IdempotencyKey, KindName};
-use crate::api::scopes::Role;
+use crate::api::scopes::{LibraryState, Role};
 use crate::api::transport::{AppliedStamp, Change, ChangeOp, ChangeOutcome, DeletedReason, RejectedCode};
 
 const TOKEN: &str = "access-1";
@@ -106,14 +106,14 @@ fn server(
     (base, log)
 }
 
-struct Account {
+pub(super) struct Account {
     now: Mutex<SignedIn>,
-    rejected: AtomicUsize,
-    removed: Mutex<Vec<String>>,
+    pub(super) rejected: AtomicUsize,
+    pub(super) removed: Mutex<Vec<String>>,
 }
 
 impl Account {
-    fn at(api: &str) -> Arc<Self> {
+    pub(super) fn at(api: &str) -> Arc<Self> {
         Arc::new(Self {
             now: Mutex::new(SignedIn {
                 token: SecretString::from(TOKEN),
@@ -205,6 +205,8 @@ async fn a_pull_keeps_each_record_s_field_text_as_the_server_sent_it() {
     assert_eq!(sent.target, "/v2/sync/scopes/personal/changes?cursor=c1&limit=100");
     assert_eq!(sent.header("authorization"), Some("Bearer access-1"));
     assert_eq!(sent.header("tablepro-sealed-records"), Some("1"));
+    assert_eq!(sent.header("tablepro-sealed-library"), Some("1"));
+    assert_eq!(sent.header("tablepro-key-suites"), Some("tp1"));
     assert_eq!(claims["htm"], "GET");
     assert_eq!(claims["htu"], format!("{api}/sync/scopes/personal/changes"));
     assert_eq!(claims["ath"], b64::encode(&Sha256::digest(TOKEN.as_bytes())));
@@ -240,6 +242,8 @@ async fn an_empty_page_is_caught_up_and_a_team_read_carries_no_proof() {
     assert_eq!(sent.target, format!("/v2/sync/scopes/{TEAM}/changes"));
     assert_eq!(sent.header("dpop"), None);
     assert_eq!(sent.header("tablepro-sealed-records"), Some("1"));
+    assert_eq!(sent.header("tablepro-sealed-library"), Some("1"));
+    assert_eq!(sent.header("tablepro-key-suites"), Some("tp1"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -288,6 +292,8 @@ async fn a_push_names_its_epoch_key_and_bases_and_reads_each_outcome_in_order() 
     let body: Value = serde_json::from_str(&sent.body).unwrap();
     assert_eq!(sent.method, "POST");
     assert_eq!(sent.header("tablepro-sealed-records"), Some("1"));
+    assert_eq!(sent.header("tablepro-sealed-library"), Some("1"));
+    assert_eq!(sent.header("tablepro-key-suites"), Some("tp1"));
     assert_eq!(
         sent.header("idempotency-key"),
         Some("6F1C2A9E-0B4D-4C8E-9A51-3D7E2B1F0C44")
@@ -296,6 +302,7 @@ async fn a_push_names_its_epoch_key_and_bases_and_reads_each_outcome_in_order() 
     assert_eq!(body["changes"][0].get("base_tag"), None);
     assert_eq!(body["changes"][1]["base_tag"], "t1");
     assert_eq!(body["changes"][1]["patch"]["name"], "db");
+    assert_eq!(body["changes"][1].get("convert"), None);
     assert_eq!(body["changes"][2]["op"], "delete");
     assert_eq!(body["changes"][2].get("patch"), None);
     assert_eq!(
@@ -320,6 +327,92 @@ async fn a_push_names_its_epoch_key_and_bases_and_reads_each_outcome_in_order() 
             code: RejectedCode::TooLarge
         }
     );
+}
+
+// 0152, Turning it on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_s_encryption_reads_starts_and_converts_as_the_server_words_it() {
+    let team = TeamId(Uuid::from_u128(7));
+    let path = format!("/v2/sync/scopes/{}/library", ScopeName::Team(team).wire());
+    let (api, log) = server(move |index, _| match index {
+        0 => ok(format!(
+            r#"{{"state":"off","unsealed":2,"blockers":["rotation_due","later"],"people":[{{"account":"{ACCOUNT_TYPEID}",
+                "reasons":["old_app"],"devices":[{{"device":"{DEVICE}","name":"Mac","platform":"macos","app_version":"0.88.0",
+                "last_seen_at":"1970-01-01T00:00:02Z"}}]}}]}}"#
+        )),
+        1 => ok(r#"{"state":"sealing","sealed_from":1234}"#.to_owned()),
+        2 => ok(r#"{"state":"sealing","sealed_from":1234,"unsealed":2,"blockers":[],"people":[]}"#.to_owned()),
+        3 => ok(r#"{"state":"sealed"}"#.to_owned()),
+        4 => (
+            409,
+            String::new(),
+            r#"{"type":"about:blank","title":"Not ready","status":409,"code":"library_not_ready"}"#.to_owned(),
+        ),
+        5 => ok(r#"{"state":"sealing","sealed_from":-1}"#.to_owned()),
+        _ => ok(
+            r#"{"outcomes":[{"kind":"library_query","record_id":"A","status":"applied","change_tag":"t"}]}"#.to_owned(),
+        ),
+    });
+    let (transport, _) = transport(&api).await;
+    let marker: Value = serde_json::from_str(r#"{"suite": "tp1", "kv": 3, "nonce": "n", "ct": "c"}"#).unwrap();
+
+    let off = transport.library(team, key()).await.unwrap();
+    let person = off.people[0].account;
+    let started = transport.seal_library(team, marker.clone(), vec![person], key()).await;
+    let sealing = transport.library(team, key()).await.unwrap();
+    let sealed = transport.seal_library(team, marker.clone(), Vec::new(), key()).await;
+    let refused = transport.seal_library(team, marker.clone(), Vec::new(), key()).await;
+    let below = transport.library(team, key()).await;
+    let convert = Change {
+        kind: KindName::parse("library_query").unwrap(),
+        record_id: "A".to_owned(),
+        base: Some(ChangeTag::Service("t0".to_owned())),
+        op: ChangeOp::Convert { fields: marker.clone() },
+    };
+    transport
+        .push(PushBatch {
+            scope: ScopeName::Team(team),
+            epoch: Some(epoch().0),
+            idempotency_key: Some(IdempotencyKey::parse("6F1C2A9E-0B4D-4C8E-9A51-3D7E2B1F0C44").unwrap()),
+            changes: vec![convert],
+            proof: Proof::Dpop(key()),
+        })
+        .await
+        .unwrap();
+
+    let seal = |state, sealed_from| crate::api::transport::LibrarySeal { state, sealed_from };
+    assert_eq!((off.seal, off.unsealed), (seal(LibraryState::Off, None), 2));
+    assert_eq!(off.blockers, ["rotation_due", "later"]);
+    assert_eq!(off.people[0].reasons, ["old_app"]);
+    assert_eq!(off.people[0].devices[0].app_version.as_deref(), Some("0.88.0"));
+    assert_eq!(off.people[0].devices[0].last_seen_ms, Some(2_000));
+    assert_eq!(started, Ok(seal(LibraryState::Sealing, Some(1234))));
+    assert_eq!(sealing.seal, seal(LibraryState::Sealing, Some(1234)));
+    assert_eq!(sealed, Ok(seal(LibraryState::Sealed, None)));
+    assert!(
+        matches!(&refused, Err(TransportError::Server { status: 409, code, .. }) if code == "library_not_ready"),
+        "{refused:?}"
+    );
+    assert!(below.is_err(), "{below:?}");
+
+    let log = log.lock().unwrap();
+    assert_eq!((log[0].method.as_str(), &log[0].target), ("GET", &path));
+    assert_eq!(
+        (log[1].method.as_str(), &log[1].target),
+        ("POST", &format!("{path}/seal"))
+    );
+    for sent in log.iter() {
+        assert!(sent.header("dpop").is_some());
+        assert_eq!(sent.header("tablepro-sealed-library"), Some("1"));
+        assert_eq!(sent.header("tablepro-key-suites"), Some("tp1"));
+    }
+    let start: Value = serde_json::from_str(&log[1].body).unwrap();
+    assert_eq!(start["marker"], marker);
+    assert_eq!(start["acknowledged"], serde_json::json!([ACCOUNT_TYPEID]));
+    let push: Value = serde_json::from_str(&log[6].body).unwrap();
+    assert_eq!(push["changes"][0]["convert"], true);
+    assert_eq!(push["changes"][0]["op"], "patch");
+    assert_eq!(push["changes"][0]["patch"], marker);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -614,6 +707,124 @@ async fn the_scopes_body_reads_with_its_etag_and_an_unchanged_one_answers_304() 
     assert_eq!(body.poll_interval_secs, 60);
     assert_eq!(second, ScopesAnswer::NotModified);
     assert_eq!(log.lock().unwrap()[1].header("if-none-match"), Some("\"e1\""));
+}
+
+// 0152, States: a team with no member is one the server does not say it of, and a state from a newer server never reads as
+// one that takes unsealed items.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_team_s_library_state_reads_and_one_this_build_does_not_know_reads_as_sealing() {
+    use crate::api::scopes::{LibraryInfo, LibraryState};
+    let (_, epoch_text) = epoch();
+    let members = [
+        "",
+        r#""library":{"state":"off","required_after":"2027-03-01T00:00:00Z"},"#,
+        r#""library":{"state":"sealing"},"#,
+        r#""library":{"state":"sealed"},"#,
+        r#""library":{"state":"archived"},"#,
+    ];
+    let scopes: Vec<String> = members
+        .iter()
+        .enumerate()
+        .map(|(index, library)| {
+            let id = crate::api::ids::typeid("team_", Uuid::from_u128(index as u128 + 1));
+            format!(
+                r#"{{"id":"{id}","type":"team","team":"{id}","role":"admin",{library}"horizon":9,"epochs":[],"writable":true,"policies":{{}},"quota":null,"rotation_due":false,"members":[],"stopped":[]}}"#
+            )
+        })
+        .collect();
+    let body = format!(
+        r#"{{"epoch":"{epoch_text}","scopes":[{}],"limits":{{"record_bytes":1048576,"body_bytes":4194304,"push_changes":500,"change_set_changes":10000,"page_records":500,"page_bytes":4194304,"json_depth":32,"team_key_holders":5000}},
+        "server_version":"0.3.0","capabilities":["sealed_library"],"idempotency_retention":86400,"poll_interval":60}}"#,
+        scopes.join(",")
+    );
+    let (api, _) = server(move |_, _| (200, "etag: \"e1\"\r\n".to_owned(), body.clone()));
+    let (transport, _) = transport(&api).await;
+
+    let ScopesAnswer::Body { body, .. } = transport.scopes(None, Proof::Dpop(key())).await.expect("a body") else {
+        panic!("no body");
+    };
+
+    assert!(body.lists("sealed_library"));
+    let state = |state, required_after: Option<&str>| {
+        Some(LibraryInfo {
+            state,
+            required_after: required_after.map(str::to_owned),
+        })
+    };
+    let read: Vec<_> = body.scopes.into_iter().map(|scope| scope.library).collect();
+    assert_eq!(
+        read,
+        [
+            None,
+            state(LibraryState::Off, Some("2027-03-01T00:00:00Z")),
+            state(LibraryState::Sealing, None),
+            state(LibraryState::Sealed, None),
+            state(LibraryState::Sealing, None),
+        ]
+    );
+}
+
+// 0152, Several scopes of one team: an odd value reads as a missing one and never costs the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scope_s_owning_team_and_name_read_and_an_odd_one_reads_as_missing() {
+    let (_, epoch_text) = epoch();
+    let owner = TeamId(Uuid::from_u128(1));
+    let owner_id = ScopeName::Team(owner).wire();
+    let long = "a".repeat(201);
+    let cases = [
+        (String::new(), None, None),
+        (r#""team":"{id}","#.to_owned(), None, None),
+        (
+            r#""team":"{id}","name":"Team Library","#.to_owned(),
+            None,
+            Some("Team Library"),
+        ),
+        (
+            format!(r#""team":"{owner_id}","name":" Finance ","#),
+            Some(owner),
+            Some("Finance"),
+        ),
+        (format!(r#""team":"{owner_id}","#), Some(owner), None),
+        (r#""team":7,"name":7,"#.to_owned(), None, None),
+        (r#""team":null,"name":null,"#.to_owned(), None, None),
+        (r#""team":{"id":"x"},"name":["x"],"#.to_owned(), None, None),
+        (r#""team":"","name":"","#.to_owned(), None, None),
+        (r#""team":"personal","name":"  ","#.to_owned(), None, None),
+        (r#""team":"team_zzz","name":"a\nb","#.to_owned(), None, None),
+        (format!(r#""name":"{long}","#), None, None),
+    ];
+    let scopes: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (members, ..))| {
+            let id = crate::api::ids::typeid("team_", Uuid::from_u128(index as u128 + 2));
+            let members = members.replace("{id}", &id);
+            format!(
+                r#"{{"id":"{id}","type":"team",{members}"role":"admin","horizon":9,"epochs":[],"writable":true,"policies":{{}},"quota":null}}"#
+            )
+        })
+        .collect();
+    let body = format!(
+        r#"{{"epoch":"{epoch_text}","scopes":[{{"id":"personal","type":"personal","team":"{owner_id}","name":"Mine","role":"owner","horizon":3,"epochs":[],"writable":true,"policies":{{}},"quota":null}},{}],"limits":{{"record_bytes":1048576,"body_bytes":4194304,"push_changes":500,"change_set_changes":10000,"page_records":500,"page_bytes":4194304,"json_depth":32,"team_key_holders":5000}},
+        "server_version":"0.3.0","capabilities":[],"idempotency_retention":86400,"poll_interval":60}}"#,
+        scopes.join(",")
+    );
+    let (api, _) = server(move |_, _| (200, "etag: \"e1\"\r\n".to_owned(), body.clone()));
+    let (transport, _) = transport(&api).await;
+
+    let ScopesAnswer::Body { body, .. } = transport.scopes(None, Proof::Dpop(key())).await.expect("a body") else {
+        panic!("no body");
+    };
+
+    let read: Vec<_> = body
+        .scopes
+        .iter()
+        .map(|scope| (scope.team, scope.name.as_deref()))
+        .collect();
+    let expected: Vec<_> = std::iter::once((None, None))
+        .chain(cases.iter().map(|(_, team, name)| (*team, *name)))
+        .collect();
+    assert_eq!(read, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

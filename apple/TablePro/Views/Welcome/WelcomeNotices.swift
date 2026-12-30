@@ -11,6 +11,8 @@ internal struct WelcomeNotice: Equatable {
     internal enum Kind: Equatable {
         case license
         case sync
+        case teamLibrarySync
+        case teamLibraryWait
         case syncKeys
         case conflicts
         case approvals
@@ -52,6 +54,7 @@ internal struct WelcomeNoticeArea: View {
     @ObservedObject private var syncCoordinator = SyncProviderCoordinator.shared
     @ObservedObject private var moves = ProviderMoves.shared
     @ObservedObject private var approvals = SyncApprovalsModel.shared
+    @ObservedObject private var teamLibrary = TeamLibrary.shared
     @ObservedObject private var conflicts = TeamLibrary.shared.conflicts
     @ObservedObject private var damagedStores = DamagedStoreNotice.shared
     @ObservedObject private var teamLibraryPublish = TeamLibraryPublishNotice.shared
@@ -69,6 +72,8 @@ internal struct WelcomeNoticeArea: View {
                     message: notice.message,
                     detail: notice.detail,
                     actions: actions(for: notice),
+                    messageLineLimit: 2,
+                    detailLineLimit: 4,
                     onDismiss: dismissal(for: notice)
                 )
                 .accessibilityIdentifier("welcome-notice")
@@ -82,8 +87,31 @@ internal struct WelcomeNoticeArea: View {
 
     private var current: WelcomeNotice? {
         WelcomeNotices.first(of: [
-            damagedStore, license, sync, syncKeys, conflictsNotice, approvalsNotice, teamLibraryPublishNotice, whatsNew,
+            damagedStore, license, sync, teamLibrarySync, syncKeys, waitYields ? nil : teamLibraryWait, conflictsNotice,
+            approvalsNotice, teamLibraryPublishNotice, whatsNew, waitYields ? teamLibraryWait : nil,
         ])
+    }
+
+    private var teamLibrarySync: WelcomeNotice? {
+        guard case .failed(let failure) = teamLibrary.status else { return nil }
+        return WelcomeNotice(
+            kind: .teamLibrarySync,
+            severity: .warning,
+            message: String(localized: "Couldn't Sync the Team Library"),
+            detail: TeamLibrarySyncDescription.failure(failure)
+        )
+    }
+
+    private var teamLibraryWait: WelcomeNotice? {
+        waitNotice.map { WelcomeNotice(kind: .teamLibraryWait, severity: $0.severity, message: $0.title, detail: $0.detail) }
+    }
+
+    private var waitYields: Bool {
+        teamLibrary.waits.first?.reason.yieldsToOthers ?? false
+    }
+
+    private var waitNotice: TeamLibraryWaitPresentation? {
+        teamLibrary.waits.first.map { TeamLibraryWaitPresentation($0) }
     }
 
     private var teamLibraryPublishNotice: WelcomeNotice? {
@@ -180,6 +208,13 @@ internal struct WelcomeNoticeArea: View {
             return [PaneAction(String(localized: "Open Sync Settings"), identifier: "welcome-notice-sync") {
                 WindowOpener.shared.openSettings(tab: .sync)
             }]
+        case .teamLibrarySync:
+            return [PaneAction(String(localized: "Try Again"), identifier: "welcome-notice-team-library-sync") {
+                Task { await TeamLibrary.shared.sync() }
+            }]
+        case .teamLibraryWait:
+            guard let action = waitNotice?.action else { return [] }
+            return [PaneAction(action.title, identifier: "welcome-notice-team-library-wait") { action.perform() }]
         case .conflicts:
             return [PaneAction(String(localized: "Resolve…"), identifier: "welcome-notice-conflicts", perform: resolveConflicts)]
         case .approvals:

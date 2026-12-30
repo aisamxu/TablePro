@@ -24,14 +24,18 @@ type ActionInput = fn() -> WorkspaceInput;
 /// they are not left greyed out with no reason.
 const HISTORY_ACTIONS: [&str; 2] = ["show-history", "show-saved-queries"];
 
-const ENTRIES: [(&str, ActionInput); 10] = [
+const ENTRIES: [(&str, ActionInput); 13] = [
     ("new-editor-tab", || WorkspaceInput::NewEditorTab),
     (EXPORT_DATABASE, || {
         WorkspaceInput::Transfer(TransferInput::ExportDatabase)
     }),
+    (BACKUP_DATABASE, || {
+        WorkspaceInput::Transfer(TransferInput::BackupDatabase)
+    }),
     (IMPORT_SQL_FILE, || {
         WorkspaceInput::Transfer(TransferInput::ImportSqlFile)
     }),
+    (SERVER_PROCESSES, || WorkspaceInput::ShowProcesses),
     ("refresh-tables", || WorkspaceInput::RefreshCatalog),
     ("save-query", || WorkspaceInput::ActiveTab(ActiveTabCommand::SaveQuery)),
     ("export-results", || {
@@ -43,15 +47,24 @@ const ENTRIES: [(&str, ActionInput); 10] = [
     }),
     ("quick-open", || WorkspaceInput::Search(super::SearchInput::QuickOpen)),
     (super::health_banner::REVIEW_HOST_KEY, || WorkspaceInput::ReviewHostKey),
+    (SAVE_PENDING, || {
+        WorkspaceInput::Catalog(super::catalog_ops::CatalogInput::SavePending)
+    }),
 ];
 
+/// Save the drops and truncates the session in front has waiting. It has
+/// no button of its own: the bar that lists them has Save, and this takes
+/// Ctrl+S where the tab in front has nothing to save.
+pub(super) const SAVE_PENDING: &str = "save-pending-changes";
+
 const EXPORT_DATABASE: &str = "export-database";
+const BACKUP_DATABASE: &str = "backup-database";
 const IMPORT_SQL_FILE: &str = "import-sql-file";
+const SERVER_PROCESSES: &str = "server-processes";
 const REOPEN_CLOSED_TAB: &str = "reopen-closed-tab";
 const CLOSE_ALL_TABS: &str = "close-all-tabs";
 const SWITCH_RECENT_TAB: &str = "switch-recent-tab";
 const SHOW_TABS: &str = "show-tabs";
-const SAVE_CHANGES: &str = "save-changes";
 
 /// Add the actions to the window's own action map, which GTK exports as
 /// `win`. Each sends its input to the session in front when activated;
@@ -97,6 +110,8 @@ pub(super) fn install(window: &adw::ApplicationWindow, shell: &WorkspaceShell) {
         .build()]);
     // Off until the tab in front can take a name, so F2 goes on to whatever else wants it.
     set_enabled(window, RENAME_TAB, false);
+    // Off until a session whose engine lists server processes comes forward.
+    set_enabled(window, SERVER_PROCESSES, false);
     let reopening = shell.downgrade();
     window.add_action_entries([gio::ActionEntry::<adw::ApplicationWindow>::builder(REOPEN_CLOSED_TAB)
         .activate(move |_, _, _| {
@@ -113,17 +128,6 @@ pub(super) fn install(window: &adw::ApplicationWindow, shell: &WorkspaceShell) {
             }
         })
         .build()]);
-    let saving = shell.downgrade();
-    window.add_action_entries([gio::ActionEntry::<adw::ApplicationWindow>::builder(SAVE_CHANGES)
-        .activate(move |_, _, _| {
-            if let Some(shell) = saving.upgrade() {
-                shell.save_changes();
-            }
-        })
-        .build()]);
-    if let Some(action) = window.lookup_action(SAVE_CHANGES).and_downcast::<gio::SimpleAction>() {
-        action.set_enabled(false);
-    }
     let switching = shell.downgrade();
     window.add_action_entries([gio::ActionEntry::<adw::ApplicationWindow>::builder(SWITCH_RECENT_TAB)
         .activate(move |_, _, _| {
@@ -156,6 +160,7 @@ pub(super) fn install(window: &adw::ApplicationWindow, shell: &WorkspaceShell) {
     for name in HISTORY_ACTIONS {
         set_enabled(window, name, false);
     }
+    set_enabled(window, BACKUP_DATABASE, false);
 }
 
 /// Take the actions off the window as its shell goes.
@@ -167,13 +172,14 @@ pub(super) fn remove(window: &adw::ApplicationWindow) {
     window.remove_action(CLOSE_ALL_TABS);
     window.remove_action(SWITCH_RECENT_TAB);
     window.remove_action(SHOW_TABS);
-    window.remove_action(SAVE_CHANGES);
     window.remove_action("refresh-page");
     window.remove_action(RENAME_TAB);
 }
 
 /// Offer Export Database and Import SQL File where the session in front
-/// has a SQL dump, and Import only where it may write.
+/// has a SQL dump, Back Up Database where the driver supports a file
+/// backup, Import only where it may write, and Server Processes where the
+/// engine has a process list.
 pub(crate) fn show_transfer_actions(window: &adw::ApplicationWindow, front: Option<&tablepro_session::Session>) {
     set_enabled(
         window,
@@ -182,8 +188,18 @@ pub(crate) fn show_transfer_actions(window: &adw::ApplicationWindow, front: Opti
     );
     set_enabled(
         window,
+        BACKUP_DATABASE,
+        front.is_some_and(super::database_transfer::backs_up_to_file),
+    );
+    set_enabled(
+        window,
         IMPORT_SQL_FILE,
         front.is_some_and(super::database_transfer::imports_sql),
+    );
+    set_enabled(
+        window,
+        SERVER_PROCESSES,
+        front.is_some_and(super::processes::lists_processes),
     );
 }
 

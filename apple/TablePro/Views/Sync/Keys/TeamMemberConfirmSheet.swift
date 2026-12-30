@@ -12,6 +12,8 @@ import TableProFFI
 internal struct TeamMemberConfirmSheet: View {
     @ObservedObject var model: TeamKeysModel
     let member: TeamMemberKeys
+    // The team key opens the team's library, not only its passwords.
+    let opensLibrary: Bool
 
     // Comparing words is a check by eye, so Return never confirms it (HIG Alerts: no default where people should read).
     internal static let confirmKeys = DialogFooterKeys(primaryTakesReturn: false)
@@ -39,6 +41,11 @@ internal struct TeamMemberConfirmSheet: View {
                 ))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+                if opensLibrary {
+                    NoticeLabel(String(localized: "Once confirmed, they can open this team's whole library, passwords included."))
+                        .accessibilityIdentifier("team-member-confirm-library")
+                }
 
                 GroupBox {
                     TeamFingerprintLoadView(load: words)
@@ -80,10 +87,14 @@ internal struct TeamMemberConfirmSheet: View {
             .disabled(!canConfirm)
         }
         .task { await loadWords() }
-        .alert(String(format: String(localized: "Don't Confirm %@"), member.displayName), isPresented: $showsMismatch) {
-            Button(String(localized: "Close")) { dismiss() }
-        } message: {
-            Text("The keys this Mac has for them aren't the keys they hold, so someone may be standing in for them. Tell the person who runs your TablePro server.")
+        .messageAlert(isPresented: $showsMismatch) {
+            let content = AlertContent(
+                title: String(format: String(localized: "Don't Confirm “%@”"), member.displayName),
+                // swiftlint:disable:next line_length
+                message: String(localized: "The keys this Mac has for them aren't the keys they hold, so someone may be standing in for them. Tell the person who runs your TablePro server."),
+                kind: .acknowledge(String(localized: "Close"))
+            )
+            return .answered(content) { _ in dismiss() }
         }
     }
 

@@ -1,3 +1,7 @@
+// Links the SQLite sqlx calls (core ADR 0150).
+#[cfg(not(target_vendor = "apple"))]
+use sqlcipher_sys as _;
+
 mod connection_color;
 mod connection_group;
 mod connection_group_name;
@@ -49,18 +53,18 @@ pub use connections::{
     ConnectionListState, ConnectionOrigin, ConnectionStore, CredentialPassword, CredentialProfile, CredentialReference,
     DeviceOnly, FILE_ACCESS_PATH_FIELD, FileEdit, HandedProfile, ImportChange, ImportEntry, ImportPreview,
     ImportReport, ImportedConnection, KnownOrigin, LibraryChange, LibraryRead, LibraryWrite, LocalPasswordSource,
-    ProfileHandoverPlan, ProjectMembership, PulledProfileDeletion, Rebuilt, RemoteFileAccess, RemoveOutcome,
-    SavedConnection, SavedSshAuth, SavedSshConfig, SecretOwner, SecretOwnerKind, SocksProxy, SshJumpAuth, SshJumpHost,
-    SshProfile, SshRemoteFile, SshRoute, SshRouteHop, SshRouteTarget, SshTotp, SshTotpAlgorithm, SshTotpMode,
-    SyncedLibrary, TunnelCommand, TunnelCommandMethod, VaultAuth, VaultDatabaseRole, connect_timeout_in,
-    offers_file_access, set_connect_timeout_in,
+    NamedServer, ProfileHandoverPlan, ProjectMembership, PulledProfileDeletion, Rebuilt, RecordedServer,
+    RemoteFileAccess, RemoveOutcome, SavedConnection, SavedSshAuth, SavedSshConfig, SecretOwner, SecretOwnerKind,
+    SocksProxy, SshJumpAuth, SshJumpHost, SshProfile, SshRemoteFile, SshRoute, SshRouteHop, SshRouteTarget, SshTotp,
+    SshTotpAlgorithm, SshTotpMode, SyncedLibrary, TunnelCommand, TunnelCommandMethod, VaultAuth, VaultDatabaseRole,
+    connect_timeout_in, offers_file_access, set_connect_timeout_in,
 };
 pub use credentials::{
     CredentialDemand, CredentialError, KeyringCredentials, KeyringError, ResolvedSecret, SecretItemLabeler,
     SecretLabeler, english_item_label, english_secret_label,
 };
 pub use document_problem::{DocumentProblem, DocumentProblemKind};
-pub use drafts::{DraftId, DraftScope, DraftStore};
+pub use drafts::{DraftId, DraftScope, DraftStore, DraftSummary};
 pub use error::StorageError;
 pub use favourites::{
     DatabaseEnvironment, FavouriteContents, FavouriteDatabase, FavouriteDigests, FavouriteTable, FavouriteWrite,
@@ -86,7 +90,8 @@ pub use table_folders::{
 };
 pub use tag_name_error::TagNameError;
 pub use team_library::{
-    TeamLibraryCopy, TeamLibraryEnvelope, TeamLibraryImported, TeamLibraryItem, TeamLibraryKind, TeamLibraryLocal,
-    TeamLibraryOwner, TeamLibraryRef, TeamLibraryStore, TeamLibraryTeam, TeamLibraryWriter,
+    TeamLibraryAgreed, TeamLibraryCopy, TeamLibraryEnvelope, TeamLibraryImported, TeamLibraryItem, TeamLibraryKind,
+    TeamLibraryLedger, TeamLibraryLeft, TeamLibraryLocal, TeamLibraryMove, TeamLibraryOwner, TeamLibraryQuestion,
+    TeamLibraryRef, TeamLibrarySave, TeamLibraryStore, TeamLibraryTeam, TeamLibraryWriter,
     delete_other_owners_blocking as delete_other_team_library_owners_blocking,
 };
