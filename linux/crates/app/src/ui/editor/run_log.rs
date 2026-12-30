@@ -1,8 +1,13 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tablepro_core::column::ResultColumn;
+use tablepro_core::export::value_to_text;
+use tablepro_core::plan::{ExplainVariant, QueryPlan, parse, plan_text};
 use tablepro_core::script_run::{ScriptEntry, ScriptResultStore};
-use tablepro_core::{DriverError, TransactionState, UserSql, Value};
+use tablepro_core::sql_syntax::SessionStateKind;
+use tablepro_core::{DriverError, QueryTimeout, TransactionState, UserSql, Value};
 
 use super::script_runner::sql_preview;
 use crate::ui::result_pane::{ResultSetView, ResultSummary};
@@ -13,10 +18,48 @@ use crate::workspace::WorkOutcome;
 // the GTK results list.
 pub use tablepro_core::script_run::{Verdict, continues};
 
+/// Whose limit ended a statement that ran too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeLimit {
+    /// The connection's Custom Query Timeout.
+    Connection,
+    /// The query timeout in Preferences.
+    Preferences,
+    /// Neither: the server or the statement set its own.
+    Other,
+}
+
+impl TimeLimit {
+    /// The limit behind a timeout after `elapsed_ms`, in a run that
+    /// `setting` gave `limit`. A server can stop a statement before that
+    /// limit, or without one, and then the limit is not ours to name.
+    pub(super) fn behind(setting: QueryTimeout, limit: Option<Duration>, elapsed_ms: u128) -> Self {
+        if limit.is_none_or(|limit| elapsed_ms < limit.as_millis()) {
+            return Self::Other;
+        }
+        match setting {
+            QueryTimeout::After(_) => Self::Connection,
+            QueryTimeout::Preference => Self::Preferences,
+            QueryTimeout::Off => Self::Other,
+        }
+    }
+}
+
+/// What the server answered when asked for a statement's plan.
+#[derive(Debug, Clone)]
+pub struct PlanAnswer {
+    /// `None` when the text could not be read as a plan.
+    pub plan: Option<Arc<QueryPlan>>,
+    pub raw_text: String,
+    /// What the engine calls this way to ask, such as `EXPLAIN`.
+    pub label: &'static str,
+}
+
 /// One line of the results list.
 #[derive(Debug, Clone)]
 pub enum EntryKind {
     ResultSet(ResultSetView),
+    QueryPlan(PlanAnswer),
     /// A statement that returned no rows, with what it changed when the
     /// server reports that.
     Command {
@@ -41,6 +84,7 @@ pub enum EntryKind {
     },
     Cancelled,
     TimedOut {
+        limit: TimeLimit,
         server_cancelled: bool,
     },
     /// Never sent: a statement before it failed, or the run was
@@ -97,6 +141,22 @@ impl ResultViews {
         self.sets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Read the set the loop filled for `set_index` as the plan `variant` asked for.
+    pub(super) fn plan(&self, set_index: usize, variant: &ExplainVariant) -> PlanAnswer {
+        let rows: Vec<Vec<String>> = self.lock().get(set_index).map_or_else(Vec::new, |view| {
+            view.rows
+                .iter()
+                .map(|row| row.iter().map(|cell| value_to_text(cell).unwrap_or_default()).collect())
+                .collect()
+        });
+        let raw_text = plan_text(&rows);
+        PlanAnswer {
+            plan: parse(variant.format.as_str(), &raw_text).map(Arc::new),
+            raw_text,
+            label: variant.label,
+        }
+    }
+
     // The view the loop filled for `set_index`, with the run's summary and the batch's statement.
     fn view(&self, set_index: usize, summary: ResultSummary, statement: &UserSql) -> ResultSetView {
         let mut view = self
@@ -133,7 +193,8 @@ impl ScriptResultStore for ResultViews {
 }
 
 /// Word one of the core's structured log entries into a results-list line.
-pub(super) fn entry_kind(entry: ScriptEntry, views: &ResultViews, statement: &UserSql) -> EntryKind {
+/// `limit` is what a timeout in the entry's batch ran past.
+pub(super) fn entry_kind(entry: ScriptEntry, views: &ResultViews, statement: &UserSql, limit: TimeLimit) -> EntryKind {
     match entry {
         ScriptEntry::ResultSet { set_index, summary } => {
             EntryKind::ResultSet(views.view(set_index, ResultSummary::from_core(summary), statement))
@@ -155,33 +216,71 @@ pub(super) fn entry_kind(entry: ScriptEntry, views: &ResultViews, statement: &Us
             error_char,
             lost,
             in_transaction,
+            session_state,
+            outcome_unknown,
         } => EntryKind::Failed {
             file_access_off: matches!(error.cause(), DriverError::FileAccessOff { .. }),
-            message: failed_message(&error, lost, in_transaction),
+            message: match outcome_unknown {
+                true => unknown_outcome_message(&error, in_transaction, &session_state),
+                false => failed_message(&error, lost, in_transaction, &session_state),
+            },
             error_char,
         },
         ScriptEntry::Cancelled => EntryKind::Cancelled,
-        ScriptEntry::TimedOut { server_cancelled } => EntryKind::TimedOut { server_cancelled },
+        ScriptEntry::TimedOut { server_cancelled } => EntryKind::TimedOut {
+            limit,
+            server_cancelled,
+        },
     }
 }
 
-fn failed_message(error: &DriverError, lost: bool, in_transaction: bool) -> String {
-    let mut message = crate::ui::error_text::driver_message(error);
-    // An editor session is never reopened behind the user's back: its
-    // open transaction and temporary tables went with it. With a
-    // transaction open, the next run is refused rather than reopening.
-    if lost && in_transaction {
-        message = crate::i18n::gettext_f(
-            "{error} This tab's connection was lost, so the server rolled back its open transaction.",
-            &[("error", &message)],
-        );
-    } else if lost {
-        message = crate::i18n::gettext_f(
-            "{error} This tab's connection was lost; the next run opens a new one.",
-            &[("error", &message)],
-        );
+// The server may have done what it was sent, so the message may say neither that it failed nor that it was undone.
+fn unknown_outcome_message(
+    error: &DriverError,
+    in_transaction: bool,
+    session_state: &BTreeSet<SessionStateKind>,
+) -> String {
+    let lost = failed_message(error, true, false, session_state);
+    match in_transaction {
+        true => crate::i18n::gettext_f(
+            "{error} It is not known whether the transaction was committed. Check the data before you run it again.",
+            &[("error", &lost)],
+        ),
+        false => crate::i18n::gettext_f(
+            "{error} The server may have run the statement. Check the data before you run it again.",
+            &[("error", &lost)],
+        ),
     }
-    message
+}
+
+// The next run opens a new session, which has none of what this one held, so the loss is told here.
+fn failed_message(
+    error: &DriverError,
+    lost: bool,
+    in_transaction: bool,
+    session_state: &BTreeSet<SessionStateKind>,
+) -> String {
+    let message = crate::ui::error_text::driver_message(error);
+    let kinds = crate::ui::error_text::session_state_names(session_state);
+    match (lost, in_transaction, session_state.is_empty()) {
+        (false, _, _) => message,
+        (true, true, true) => crate::i18n::gettext_f(
+            "{error} This tab’s connection was lost, so the server rolled back its open transaction.",
+            &[("error", &message)],
+        ),
+        (true, false, true) => crate::i18n::gettext_f(
+            "{error} This tab’s connection was lost; the next run opens a new one.",
+            &[("error", &message)],
+        ),
+        (true, true, false) => crate::i18n::gettext_f(
+            "{error} This tab’s connection was lost, so the server rolled back its open transaction and what the tab had set up is gone: {kinds}.",
+            &[("error", &message), ("kinds", &kinds)],
+        ),
+        (true, false, false) => crate::i18n::gettext_f(
+            "{error} This tab’s connection was lost, so what the tab had set up is gone: {kinds}. The next run opens a new one.",
+            &[("error", &message), ("kinds", &kinds)],
+        ),
+    }
 }
 
 /// The results list of one run, built as the batches report.
@@ -322,10 +421,12 @@ impl RunLog {
             || (kinds().any(|kind| matches!(kind, EntryKind::NotRun)) && !kinds().any(EntryKind::is_failure))
     }
 
-    pub fn timed_out(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::TimedOut { .. }))
+    /// The limit a statement ran past, if one timed out.
+    pub fn timed_out(&self) -> Option<TimeLimit> {
+        self.entries.iter().find_map(|entry| match entry.kind {
+            EntryKind::TimedOut { limit, .. } => Some(limit),
+            _ => None,
+        })
     }
 
     /// How the run went as a whole: one failed or timed out statement
@@ -484,7 +585,10 @@ mod tests {
         assert_eq!(outcome(vec![done(), failed(), done()]), WorkOutcome::Failed);
         assert_eq!(
             outcome(vec![(
-                vec![EntryKind::TimedOut { server_cancelled: true }],
+                vec![EntryKind::TimedOut {
+                    limit: TimeLimit::Preferences,
+                    server_cancelled: true
+                }],
                 Verdict::Stopped
             )]),
             WorkOutcome::Failed
@@ -493,6 +597,28 @@ mod tests {
             outcome(vec![done(), (vec![EntryKind::Cancelled], Verdict::Stopped)]),
             WorkOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn a_timeout_names_the_limit_that_ended_it() {
+        const MINUTE: Option<Duration> = Some(Duration::from_secs(60));
+        let own = QueryTimeout::After(Duration::from_secs(60));
+
+        assert_eq!(TimeLimit::behind(own, MINUTE, 60_000), TimeLimit::Connection);
+        assert_eq!(
+            TimeLimit::behind(QueryTimeout::Preference, MINUTE, 60_004),
+            TimeLimit::Preferences
+        );
+        for setting in [own, QueryTimeout::Preference] {
+            assert_eq!(
+                TimeLimit::behind(setting, MINUTE, 5_000),
+                TimeLimit::Other,
+                "a server that stopped the statement early used its own limit"
+            );
+        }
+        for setting in [QueryTimeout::Off, QueryTimeout::Preference] {
+            assert_eq!(TimeLimit::behind(setting, None, 60_000), TimeLimit::Other);
+        }
     }
 
     #[test]

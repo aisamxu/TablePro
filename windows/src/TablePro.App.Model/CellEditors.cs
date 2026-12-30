@@ -15,7 +15,7 @@ public enum CellEditor
     Timestamp,
 }
 
-// The text each editor writes, in the spellings the core reads back as it reads typed text.
+// What each editor writes: a toggle a boolean, any other the text the core reads back as it reads typed text.
 public static class CellEditors
 {
     // A longer list is easier to type than to scroll through in a menu.
@@ -62,13 +62,8 @@ public static class CellEditors
         return IntegerIsZero(trimmed) is { } zero ? !zero : null;
     }
 
-    // NULL and false become true. A value stored as a number stays one, so an integer column gets 1 or 0.
-    public static string Toggled(string text)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        var next = ReadBool(text) != true;
-        return IntegerIsZero(text.Trim()) is null ? (next ? "true" : "false") : (next ? "1" : "0");
-    }
+    // NULL, false and text that is neither become true. The core writes 1 or 0 where the column stores a number.
+    public static CellEdit.Toggle Toggled(string text) => new(ReadBool(text) != true);
 
     // The labels a set's value names between its commas; text that names no label is left out.
     public static IReadOnlySet<string> Members(string text, IReadOnlyList<string> labels)
@@ -81,25 +76,14 @@ public static class CellEditors
         return labels.Where(named.Contains).ToHashSet(StringComparer.Ordinal);
     }
 
-    // The label added or taken out, the rest kept, in the type's order as the server writes a set.
-    public static string ToggledMember(string text, IReadOnlyList<string> labels, string label)
+    // The labels chosen, in the type's order as the server writes a set. Null when the text names the same ones, so
+    // Done with nothing changed keeps a NULL a NULL.
+    public static string? WithMembers(string text, IReadOnlyList<string> labels, IReadOnlySet<string> chosen)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(labels);
-        ArgumentNullException.ThrowIfNull(label);
-        if (!labels.Contains(label))
-        {
-            throw new ArgumentException("The label is not one of the set's.", nameof(label));
-        }
-
-        var members = Members(text, labels).ToHashSet(StringComparer.Ordinal);
-
-        if (!members.Remove(label))
-        {
-            members.Add(label);
-        }
-
-        return string.Join(',', labels.Where(members.Contains));
+        ArgumentNullException.ThrowIfNull(chosen);
+        return Members(text, labels).SetEquals(chosen) ? null : string.Join(',', labels.Where(chosen.Contains));
     }
 
     public static DateOnly? DateOf(string text)

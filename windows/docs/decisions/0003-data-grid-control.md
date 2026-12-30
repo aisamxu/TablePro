@@ -66,6 +66,9 @@
 
 - Arrows, Page Up and Down, Home and End, Ctrl+Home and Ctrl+End, Shift to extend; Ctrl+A selects every cell; Ctrl+C and Ctrl+Insert copy.
 - A click picks a cell and Shift+click extends; a drag extends; a click on a row number picks the row, and on the corner, everything.
+- Shift and the wheel scroll sideways, as in the SQL editor: down moves right. A notch goes the Windows lines per notch, each as wide as a row is high, and never past one view.
+- The handler is on the root of the ScrollViewer's template, which gets the turn before the ScrollViewer does, over every part of the grid. A grid that starts collapsed has no template when it loads, so the handler is added once the ScrollViewer has a size.
+- A sideways turn glides over 220 ms on the curve measured off a turn downward: a quarter of the way at once, then slower. Turns add up. The grid moves it frame by frame, because `ChangeView` with animation asked for moved in one step (measured). With Windows' animation effects off it glides too, as a turn downward does (measured). A press, a turn downward, new data or any other `ScrollTo` ends it; rows that arrive or grow under it do not.
 - The selection and the focused cell are a Rectangle and a Border in each pane, cut to the realized rows.
 - Ctrl+C builds the TSV on a pool thread, so the UI thread does not wait for a selection of any size, then sets the clipboard. A later copy cancels one still running.
 - A right-click, pen press or touch hold outside the selection selects the cell under it, or the row on the row numbers, as File Explorer and Excel do. It does so before `ContextRequested` reaches the host, so the host's menu acts on that cell. Inside the selection, and from Shift+F10 or the menu key, the selection stays.
@@ -73,6 +76,7 @@
 ### Editing
 
 - Off until the host sets `IsEditable`. F2, Enter or a double-click on a cell opens the editor; typing does not, as on macOS. `CellEditStarting` gives the host the cell, and the host sets the text or cancels. Text with NUL opens nothing, since a TextBox cannot hold it.
+- A host that cancels calls `ShowRefusal` with the reason. A `TeachingTip` shows it at the focused cell until that cell, the view, the data or the focus moves. The cells are drawn, so the tip points at an empty element laid over the cell.
 - F2 and Enter, and Tab in the editor, open the editor once the key is done, so the key's character does not reach the new TextBox.
 - The editor is a stock TextBox in the cell's pane, the frozen one or the scrolling one, so it scrolls with the rows. It takes the cells' font, gets focus and selects its text. A value with a line break opens with AcceptsReturn and grows to four rows.
 - Each edit opens a new TextBox. A TextBox with focus and no Height that wraps or takes returns animates its own Height for 100 ms when its size changes, and sets Height to NaN when that ends (`TextBox::OnSizeChanged`, `TextBox_Partial.cpp`). One reused for the next cell opened at the last cell's height, and a one-line editor lost the grid's Height a moment later (run 44783975649). Focus needs the box in the tree, not loaded (`CUIElement::IsFocusable`), so the new box takes focus as it opens and keys typed right after F2 or Tab reach it.

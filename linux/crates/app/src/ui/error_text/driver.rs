@@ -1,6 +1,6 @@
 use tablepro_core::{
-    BusyReason, ConfigError, DriverError, ErrorCategory, LocalSocketProblem, ReadOnlyRefusal, ServerCode,
-    ServerDiagnostics, TimeoutPhase, TransportError,
+    BusyReason, ConfigError, DriverError, ErrorCategory, InstanceProblem, LocalSocketProblem, NetworkEndpoint,
+    ReadOnlyRefusal, RedirectProblem, ServerCode, ServerDiagnostics, TimeoutPhase, TransportError,
 };
 
 use super::files::{certificate_problem_text, file_io_message};
@@ -60,7 +60,7 @@ fn configuration_message(error: &DriverError) -> String {
 
 pub fn config_message(error: &ConfigError) -> String {
     match error {
-        ConfigError::EmptyHost => crate::i18n::gettext("Enter the server's host name."),
+        ConfigError::EmptyHost => crate::i18n::gettext("Enter the server’s host name."),
         ConfigError::InvalidHost => crate::i18n::gettext("The host name has spaces or control characters in it."),
         ConfigError::InvalidPort => crate::i18n::gettext("The port must be a number from 1 to 65535."),
         ConfigError::RelativePath => crate::i18n::gettext("Use a full path, starting with /."),
@@ -99,25 +99,31 @@ pub fn config_message(error: &ConfigError) -> String {
         }
         ConfigError::DatabaseRequired => crate::i18n::gettext("Enter the name of the database to open."),
         ConfigError::DatabaseNumber => {
-            crate::i18n::gettext("Enter the database's number, such as 0, or leave it empty.")
+            crate::i18n::gettext("Enter the database’s number, such as 0, or leave it empty.")
         }
         ConfigError::SeedListOverSsh => crate::i18n::gettext(
-            "A DNS seed list names servers an SSH tunnel cannot reach. Turn it off and enter one server's host.",
+            "A DNS seed list names servers an SSH tunnel cannot reach. Turn it off and enter one server’s host.",
         ),
         ConfigError::NetworkOptionUnsupported => {
-            crate::i18n::gettext("This database does not take one of this connection's options.")
+            crate::i18n::gettext("This database does not take one of this connection’s options.")
         }
         ConfigError::HostListOverSsh => crate::i18n::gettext(
-            "A replica set's other members cannot be reached through an SSH tunnel. Remove the other hosts and the replica set, or turn the tunnel off.",
+            "A replica set’s other members cannot be reached through an SSH tunnel. Remove the other hosts and the replica set, or turn the tunnel off.",
         ),
         ConfigError::HostListWithSeedList => crate::i18n::gettext(
             "A DNS seed list names the servers itself. Remove the other hosts, or turn the seed list off.",
         ),
+        ConfigError::InvalidInstanceName => crate::i18n::gettext(
+            "The name after the backslash is not a SQL Server instance name. Correct it, enter the instance’s real port, or remove the backslash and the name if it listens on 1433.",
+        ),
+        ConfigError::NamedInstanceOverSsh => crate::i18n::gettext(
+            "An SSH tunnel cannot carry the lookup of a SQL Server instance’s port. Enter the instance’s port, or remove the backslash and the name if it is 1433.",
+        ),
         ConfigError::LocalSocketUnsupported => {
-            crate::i18n::gettext("This database does not connect through a socket. Enter the server's host name.")
+            crate::i18n::gettext("This database does not connect through a socket. Enter the server’s host name.")
         }
         ConfigError::LocalSocketOverSsh => crate::i18n::gettext(
-            "A socket is on this computer, so an SSH tunnel cannot reach it. Turn the tunnel off, or enter the server's host name.",
+            "A socket is on this computer, so an SSH tunnel cannot reach it. Turn the tunnel off, or enter the server’s host name.",
         ),
         ConfigError::TlsOverLocalSocket => crate::i18n::gettext(
             "This connection asks for TLS over a socket on this computer, which takes none. Edit the connection and save it to turn TLS off.",
@@ -127,6 +133,9 @@ pub fn config_message(error: &ConfigError) -> String {
         ),
         ConfigError::DuckDbNotAFile => crate::i18n::gettext(
             "This connection opens DuckDB on a server or in MotherDuck, which only TablePro for macOS can do.",
+        ),
+        ConfigError::OracleNetworkEncryption => crate::i18n::gettext(
+            "This connection requires Oracle network encryption, and the server doesn’t offer it. Turn TLS on, or set Network encryption to Accepted to connect without encryption.",
         ),
     }
 }
@@ -145,7 +154,52 @@ fn network_message(error: &DriverError) -> String {
             &[("host", endpoint.host()), ("port", &endpoint.port().to_string())],
         ),
         DriverError::Transport(TransportError::LocalSocket { path, problem }) => local_socket_message(path, problem),
+        DriverError::Transport(TransportError::NamedInstance {
+            host,
+            instance,
+            problem,
+        }) => named_instance_message(host, instance, *problem),
+        DriverError::Transport(TransportError::Redirect { target, problem }) => {
+            redirect_message(target.as_ref(), *problem)
+        }
         _ => crate::i18n::gettext("The server could not be reached."),
+    }
+}
+
+fn redirect_message(target: Option<&NetworkEndpoint>, problem: RedirectProblem) -> String {
+    let port = target.map(|target| target.port().to_string()).unwrap_or_default();
+    let address = target.map(|target| [("host", target.host()), ("port", port.as_str())]);
+    match (problem, &address) {
+        (RedirectProblem::NotForwarded, Some(address)) => crate::i18n::gettext_f(
+            "The listener sent this connection to {host}:{port}, which its tunnel does not reach. Edit the connection to use that host and port, then connect again.",
+            address,
+        ),
+        (RedirectProblem::NeedsTls, Some(address)) => crate::i18n::gettext_f(
+            "The listener sent this connection to {host}:{port}, which takes only TLS. Edit the connection to turn TLS on, then connect again.",
+            address,
+        ),
+        (RedirectProblem::TooMany, _) => crate::i18n::gettext(
+            "The listener kept sending this connection to another address. Ask the server’s administrator to check its configuration.",
+        ),
+        (RedirectProblem::Unreadable | RedirectProblem::NotForwarded | RedirectProblem::NeedsTls, _) => {
+            crate::i18n::gettext(
+                "The listener sent this connection to an address TablePro could not read. Ask the server’s administrator to check its configuration.",
+            )
+        }
+    }
+}
+
+fn named_instance_message(host: &str, instance: &str, problem: InstanceProblem) -> String {
+    let named = [("host", host), ("instance", instance)];
+    match problem {
+        InstanceProblem::NoAnswer => crate::i18n::gettext_f(
+            "{host} did not say which port {instance} uses. Check the instance name, that the SQL Server Browser service is running, and that the firewall allows UDP port 1434. You can also enter the instance’s real port, or remove the backslash and the name if it listens on 1433.",
+            &named,
+        ),
+        InstanceProblem::TcpDisabled => crate::i18n::gettext_f(
+            "{instance} on {host} does not accept TCP/IP connections. Turn on TCP/IP for it in SQL Server Configuration Manager, then restart the instance.",
+            &named,
+        ),
     }
 }
 
@@ -191,7 +245,7 @@ fn authentication_message(error: &DriverError) -> String {
             &[("detail", &diagnostics.message)],
         ),
         DriverError::IntegratedAuth(detail) => crate::i18n::gettext_f(
-            "Kerberos login failed: {detail}. Check that klist shows a valid ticket, run kinit if it does not, and make sure the server's SPN matches the host you typed.",
+            "Kerberos login failed: {detail}. Check that klist shows a valid ticket, run kinit if it does not, and make sure the server’s SPN matches the host you typed.",
             &[("detail", detail)],
         ),
         _ => crate::i18n::gettext("Username or password is wrong."),
@@ -205,7 +259,7 @@ fn read_only_message(error: &DriverError) -> String {
             &[("message", &diagnostics.message)],
         ),
         _ => crate::i18n::gettext(
-            "Safe Mode is Read-Only on this connection. Choose another level in the main menu to make changes.",
+            "Safe Mode is Read-Only on this connection. Choose another level under Safe Mode in the Session Menu to make changes.",
         ),
     }
 }
@@ -241,10 +295,11 @@ fn server_code_text(code: &ServerCode) -> String {
         ServerCode::Tds { .. } => crate::i18n::gettext_f("SQL Server error {code}", &[("code", &number)]),
         ServerCode::ClickHouse { .. } => crate::i18n::gettext_f("ClickHouse code {code}", &[("code", &number)]),
         ServerCode::Sqlite { .. } => crate::i18n::gettext_f("SQLite error {code}", &[("code", &number)]),
+        ServerCode::LibSql { .. } => crate::i18n::gettext_f("libSQL error {code}", &[("code", &number)]),
         ServerCode::DuckDb { .. } => crate::i18n::gettext_f("DuckDB {code} error", &[("code", &number)]),
         ServerCode::Cql { .. } => crate::i18n::gettext_f("CQL error {code}", &[("code", &number)]),
-        // Redis names its errors by a word, such as WRONGTYPE.
-        ServerCode::Redis { .. } => number,
+        // Redis names its errors by a word, such as WRONGTYPE, and Oracle's codes start with ORA.
+        ServerCode::Redis { .. } | ServerCode::Oracle { .. } => number,
         ServerCode::Mongo { .. } => crate::i18n::gettext_f("MongoDB error {code}", &[("code", &number)]),
     }
 }
@@ -302,7 +357,7 @@ fn write_outcome_message(error: &DriverError) -> String {
             statement_index,
             ..
         } => crate::i18n::gettext_f(
-            "{applied} of the save's statements were applied before statement {n} failed, and this database has no transaction to undo them. Reload to see what the server has.",
+            "{applied} of the save’s statements were applied before statement {n} failed, and this database has no transaction to undo them. Reload to see what the server has.",
             &[
                 ("applied", &applied.to_string()),
                 ("n", &(statement_index + 1).to_string()),
@@ -331,6 +386,14 @@ fn file_message(error: &DriverError) -> String {
             "{path} is not a database file.",
             &[("path", &path.display().to_string())],
         ),
+        DriverError::FileKeyRequired { path } => crate::i18n::gettext_f(
+            "{path} is encrypted or damaged. An encrypted file opens only with its encryption key.",
+            &[("path", &path.display().to_string())],
+        ),
+        DriverError::FileKeyRefused { path } => crate::i18n::gettext_f(
+            "The encryption key does not open {path}.",
+            &[("path", &path.display().to_string())],
+        ),
         DriverError::FileIo { path, kind } => file_io_message(path, *kind),
         DriverError::FileAccessOff { path: Some(path) } => crate::i18n::gettext_f(
             "This connection keeps SQL from files outside its database, so {path} was not opened. Turn on Allow File Access for the connection to let it.",
@@ -356,9 +419,9 @@ fn internal_message(error: &DriverError) -> String {
             "The driver could not read a value in column {column}.",
             &[("column", column)],
         ),
-        DriverError::Protocol(_) => crate::i18n::gettext("The driver could not read the server's reply."),
+        DriverError::Protocol(_) => crate::i18n::gettext("The driver could not read the server’s reply."),
         DriverError::CatalogTooLarge { limit_bytes } => crate::i18n::gettext_f(
-            "The database's structure is larger than TablePro reads at once ({size}).",
+            "The database’s structure is larger than TablePro reads at once ({size}).",
             &[("size", gtk4::glib::format_size(*limit_bytes).as_str())],
         ),
         _ => crate::i18n::gettext("The driver hit an internal error."),

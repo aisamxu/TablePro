@@ -88,7 +88,7 @@ public sealed class QueryHistory : IDisposable
         _store = store;
     }
 
-    // Null when the engine withholds the statement, such as one that sets a password, or the session is offline.
+    // Null when the engine withholds the statement, such as one that sets a password.
     public async Task<long?> RecordAsync(
         DatabaseSession session,
         HistoryRun run,
@@ -198,6 +198,7 @@ public sealed class QueryHistory : IDisposable
     {
         ArgumentNullException.ThrowIfNull(ids);
         ArgumentException.ThrowIfNullOrEmpty(path);
+        Utf8Text.RequirePath(path);
         long[] native = [.. ids];
         var tag = format == HistoryExportFormat.Csv ? Native.HistoryExportFormat.Csv : Native.HistoryExportFormat.Sql;
         return CoreCall.RunAsync(() => _store.Export(native, tag, path));

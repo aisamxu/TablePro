@@ -12,13 +12,13 @@ extension WelcomeViewModel {
 
         let library = TeamLibrary.shared
         let destination = library.destination(teamID)
-        let syncsPasswords = library.writableTeams.first { $0.id == teamID }?.syncsPasswords ?? true
+        let team = library.writableTeams.first { $0.id == teamID }
         Task { @MainActor in
             let outcome = await Self.publishConnections(
                 connectionsToPublish,
                 to: destination,
                 through: library,
-                confirm: { await Self.confirmPublishToTeamLibrary($0, syncsPasswords: syncsPasswords) }
+                confirm: { await Self.confirmPublishToTeamLibrary($0, team: team) }
             )
             await TeamLibraryPublishing.present(outcome) {
                 self.activeSheet = .teamLibraryConflicts
@@ -36,6 +36,19 @@ extension WelcomeViewModel {
             TeamCopyEditStage.shared.stage(TeamCopyTarget(original: original, secrets: secrets, destination: destination))
             WindowOpener.shared.openTeamConnectionForm(teamID: original.teamID, itemID: original.id)
         }
+    }
+
+    var editableTeamConnectionIds: Set<UUID> {
+        guard services.featureAccess.isAvailable(.teamLibrary) else { return [] }
+        return Set(TeamLibrary.shared.content.connections.filter(\.canWrite).map(\.connection.id))
+    }
+
+    func deleteTeamConnections(rowIDs: [UUID]) {
+        let library = TeamLibrary.shared
+        let connections = rowIDs.compactMap { library.content.connection(rowID: $0) }
+        TeamLibraryDeletion.run(.connections(connections, teamName: { library.teamName(of: $0) }), showConflicts: { [weak self] in
+            self?.activeSheet = .teamLibraryConflicts
+        })
     }
 
     func presentTeamLibraryConflicts() {
@@ -59,7 +72,7 @@ extension WelcomeViewModel {
         do throws(TeamLibraryPublishError) {
             return .finished(try await library.publishConnections(connections, to: destination))
         } catch {
-            return .failed(error)
+            return .ended(by: error)
         }
     }
 
@@ -88,10 +101,13 @@ extension WelcomeViewModel {
         )
     }
 
-    private static func confirmPublishToTeamLibrary(_ connections: [DatabaseConnection], syncsPasswords: Bool) async -> Bool {
+    private static func confirmPublishToTeamLibrary(_ connections: [DatabaseConnection], team: TeamLibraryTeam?) async -> Bool {
         await AlertHelper.confirm(
             title: teamLibraryPublishConfirmationTitle(for: connections),
-            message: teamLibraryPublishConfirmationMessage(syncsPasswords: syncsPasswords),
+            message: TeamLibraryPublishing.confirmation(
+                teamLibraryPublishConfirmationMessage(syncsPasswords: team?.syncsPasswords ?? true),
+                createsKeys: team?.createsKeys ?? false
+            ),
             confirmButton: String(localized: "Publish")
         )
     }
@@ -115,8 +131,8 @@ extension WelcomeViewModel {
 
     static func teamLibraryPublishConfirmationTitle(for connections: [DatabaseConnection]) -> String {
         guard connections.count == 1, let connection = connections.first else {
-            return String(format: String(localized: "Publish %d connections to your team?"), connections.count)
+            return String(format: String(localized: "Publish %d Connections to Your Team?"), connections.count)
         }
-        return String(format: String(localized: "Publish “%@” to your team?"), connection.name)
+        return String(format: String(localized: "Publish “%@” to Your Team?"), connection.name)
     }
 }

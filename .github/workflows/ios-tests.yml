@@ -2,17 +2,12 @@ name: iOS and Package Tests
 
 on:
   workflow_call:
-    inputs:
-      oracle:
-        description: Also run the TableProOracle package tests.
-        type: boolean
-        required: true
 
 permissions:
   contents: read
 
 jobs:
-  # TableProCore and TableProOracle run here under swift test, never in an Xcode test plan: a plan
+  # TableProCore runs here under swift test, never in an Xcode test plan: a plan
   # target that depends on the package TableProPluginKit makes the app and plugins compile against
   # its module, not the framework.
   ios:
@@ -56,14 +51,6 @@ jobs:
       - name: Generate the Xcode project
         run: scripts/generate-project.sh ios
 
-      - name: Restore Swift package checkouts
-        id: spm
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.spm-cache-ios
-          key: spm-ios-${{ runner.os }}-${{ hashFiles('apple/TableProMobile/TableProMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-          restore-keys: spm-ios-${{ runner.os }}-
-
       # Built for no device, so the simulator is picked after the build. The prebuilt iOS libraries have arm64
       # simulator slices only, and a generic destination builds every architecture.
       - name: Build for testing
@@ -94,20 +81,7 @@ jobs:
           UDID: ${{ steps.simulator.outputs.udid }}
         run: |
           set -o pipefail
-          xcodebuild test-without-building \
-            -project TableProMobile/TableProMobile.xcodeproj -scheme TableProMobile \
-            -destination "id=$UDID" -only-testing:TableProMobileTests \
-            -parallel-testing-enabled NO -clonedSourcePackagesDirPath ~/.spm-cache-ios \
-            -skipPackagePluginValidation -resultBundlePath iOS.xcresult \
-            | xcbeautify --renderer github-actions
-
-      # Saved by a push or the nightly only: a cache saved on a pull request ref is visible to it alone.
-      - name: Save Swift package checkouts
-        if: (github.event_name == 'push' || github.event_name == 'schedule') && steps.tests.outcome == 'success' && steps.spm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.spm-cache-ios
-          key: ${{ steps.spm.outputs.cache-primary-key }}
+          PYTHONUNBUFFERED=1 python3 scripts/ci/run-ios-tests.py "$UDID" | xcbeautify --renderer github-actions
 
       # Only Xcode adds a new string to the catalog. A command-line build extracts it and moves on.
       # The widget extension has its own catalog.
@@ -119,20 +93,15 @@ jobs:
           python3 scripts/localization.py extracted --target widget
 
       # --parallel is what makes swift test write the XCTest xunit file. Without it only the Swift
-      # Testing one appears, and TableProOracle's cases are all XCTest.
+      # Testing one appears.
       - name: Run the TableProCore package tests
         if: ${{ !cancelled() }}
         run: swift test --package-path Packages/TableProCore --parallel --xunit-output Core.xml
 
-      # Pinned to the tracked Package.resolved, so a manifest bump that forgets the lockfile fails.
-      - name: Run the TableProOracle package tests
-        if: ${{ !cancelled() && inputs.oracle }}
-        run: swift test --package-path Packages/TableProOracle --force-resolved-versions --parallel --xunit-output Oracle.xml
-
       # Fails the job when a bundle or a package ran zero tests, which both tools report as success.
       - name: Summarize the results
         if: ${{ !cancelled() }}
-        run: scripts/ci/summarize-xcresult.sh Build.xcresult iOS.xcresult Core.xml Oracle.xml
+        run: scripts/ci/summarize-xcresult.sh Build.xcresult iOS.xcresult Core.xml
 
       - name: Upload the result bundles
         if: ${{ failure() }}

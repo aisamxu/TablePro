@@ -33,15 +33,16 @@ use crate::ui::ssh_inputs::SshEnvironment;
 use crate::ui::workspace::WorkspaceInput;
 use crate::workspace::CloseDecision;
 
-/// The password the user typed, so editing after a failure does not
-/// make them type it again. It stays in memory.
+/// The password or the file's key the user typed, so editing after a
+/// failure does not make them type it again. It stays in memory.
 fn typed_password(target: &RequestTarget) -> Option<secrecy::SecretString> {
     match target {
         RequestTarget::Network {
             credentials: tablepro_core::Credentials::Password { password, .. },
             ..
         } => Some(password.clone()),
-        _ => None,
+        RequestTarget::Network { .. } => None,
+        RequestTarget::File(file) => crate::services::file_key::given_key(file).cloned(),
     }
 }
 
@@ -122,6 +123,11 @@ impl SessionWindow {
             return;
         }
         let context = &state.context;
+        let filed_in = match (&mode, &prefill) {
+            (ConnectDialogMode::Edit(saved), _) => saved.group_id,
+            (ConnectDialogMode::Create, Some(prefill)) => prefill.connection.group_id,
+            (ConnectDialogMode::Create, None) => None,
+        };
         let dialog = ConnectDialog::new(ConnectDialogInit {
             drivers: context.drivers.clone(),
             connector: context.connector.clone(),
@@ -134,6 +140,7 @@ impl SessionWindow {
                 .active_project()
                 .map(|project| project.id),
             tags: state.services.saved_connections.tags(),
+            groups: state.services.saved_connections.groups_offered(filed_in),
             remembered_driver: state.services.settings.connect_dialog_driver(),
             ai_assistant: state.services.settings.ai_provider().is_some(),
             ssh_environment: ssh,
@@ -360,11 +367,18 @@ impl SessionWindow {
     }
 
     /// Open the connect dialog on the saved connection `id` to change
-    /// it, as the list holds it now.
-    pub(super) fn on_edit_saved_connection(&self, id: Uuid) {
+    /// it, as the list holds it now, with the focus on `focus`.
+    pub(super) fn on_edit_saved_connection(&self, id: Uuid, focus: Option<FormField>) {
         match self.saved_connection(id) {
-            Some(saved) => self.present_connect_dialog(ConnectDialogMode::Edit(Box::new(saved)), None, None),
+            Some(saved) => self.present_connect_dialog(ConnectDialogMode::Edit(Box::new(saved)), None, focus),
             None => self.show_toast(&crate::i18n::gettext("The connection was deleted.")),
+        }
+    }
+
+    pub(super) fn on_edit_assistant_setting(&self, key: SessionKey) {
+        // Only a saved connection has the setting.
+        if let SessionKey::Saved(id) | SessionKey::SavedIn { id, .. } = key {
+            self.on_edit_saved_connection(id, Some(FormField::AiPolicy));
         }
     }
 
@@ -633,7 +647,7 @@ impl SessionWindow {
         };
         let editor = state.services.saved_connection_editor.clone();
         self.change_connection(async move { editor.set_favourite(id, favourite).await }, |reason| {
-            crate::i18n::gettext_f("The favourites could not be saved. {reason}", &[("reason", reason)])
+            crate::i18n::gettext_f("The favorites could not be saved. {reason}", &[("reason", reason)])
         });
     }
 
@@ -644,7 +658,7 @@ impl SessionWindow {
         };
         let editor = state.services.saved_connection_editor.clone();
         self.change_connection(async move { editor.set_color(id, color).await }, |reason| {
-            crate::i18n::gettext_f("The colour could not be saved. {reason}", &[("reason", reason)])
+            crate::i18n::gettext_f("The color could not be saved. {reason}", &[("reason", reason)])
         });
     }
 
@@ -806,8 +820,8 @@ impl SessionWindow {
         );
         dialog.set_heading_use_markup(false);
         dialog.set_body_use_markup(false);
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("allow", &crate::i18n::gettext("Allow and Reconnect"));
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("allow", &crate::i18n::gettext("_Allow and Reconnect"));
         dialog.set_response_appearance("allow", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -850,10 +864,11 @@ impl SessionWindow {
         let Some(saved) = self.stored_connection(id) else {
             return;
         };
-        // A file on the SSH host is one this app never opens, so access to it would be given for nothing.
+        // A file on the SSH host, or a path another system names, such as a synced `C:\data\sales.duckdb`, is one this
+        // app never opens, so access to it would be given for nothing.
         if !offers_file_access(&saved.driver_id)
             || saved.opens_elsewhere()
-            || saved.database.is_empty()
+            || !std::path::Path::new(&saved.database).is_absolute()
             || saved.ssh.as_ref().is_some_and(SavedSshConfig::opens_remote_file)
         {
             self.show_toast(&crate::i18n::gettext(
@@ -1187,7 +1202,7 @@ impl SessionWindow {
     }
 
     /// The keyring refused, so the entry stays and the user is offered
-    /// another go rather than being left with orphaned secrets. Retry
+    /// another go rather than being left with orphaned secrets. Try Again
     /// runs the delete they already confirmed.
     pub(super) fn on_secret_delete_failed(&self, id: Uuid, options: DeletionOptions) {
         let Some(input) = self.input() else {
@@ -1196,7 +1211,7 @@ impl SessionWindow {
         let toast = crate::ui::plain_toast(&crate::i18n::gettext(
             "The stored passwords could not be deleted, so the connection was kept.",
         ));
-        toast.set_button_label(Some(&crate::i18n::gettext("Retry")));
+        toast.set_button_label(Some(&crate::i18n::gettext("_Try Again")));
         toast.connect_button_clicked(move |_| input.deliver(SessionWindowInput::ConfirmDelete(id, options)));
         self.add_toast(toast);
     }
@@ -1208,8 +1223,8 @@ impl SessionWindow {
                 "The unreadable file will be renamed so it can be recovered. Stored passwords stay in the keyring.",
             )),
         );
-        dialog.add_response("cancel", &crate::i18n::gettext("Cancel"));
-        dialog.add_response("reset", &crate::i18n::gettext("Reset"));
+        dialog.add_response("cancel", &crate::i18n::gettext("_Cancel"));
+        dialog.add_response("reset", &crate::i18n::gettext("_Reset"));
         dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
@@ -1560,7 +1575,7 @@ mod tests {
             test.window
                 .toast_titles()
                 .iter()
-                .any(|title| title == "This connection no longer opens that file, so nothing was changed.")
+                .any(|title| title == "This connection no longer opens that file, so nothing was changed")
         })
         .expect("the refusal");
         drain_main_context();
@@ -1568,6 +1583,36 @@ mod tests {
         assert!(
             visible_alert(&test.window).is_none(),
             "asked about a file on the SSH host"
+        );
+        assert!(!held(&test, sales.id).allows_file_access());
+        assert_eq!(test.connector.calls().len(), 1);
+    }
+
+    // Another device moved the connection to a path this system cannot open, so a reconnect would fail on it.
+    #[gtk4::test]
+    fn file_access_is_not_asked_for_a_path_this_system_cannot_open() {
+        let (test, sales) = connected_to_duckdb("AllowFileAccessForeignPath");
+
+        test.window.send(SessionWindowInput::AllowFileAccess);
+        question_about(&test, "/srv/sales.duckdb");
+        store_of(&test)
+            .update_blocking(sales.id, |saved| {
+                saved.set_database_file("C:\\data\\sales.duckdb".to_owned());
+            })
+            .expect("a sync's move");
+        assert!(answer(&test.window, "allow"));
+        wait_until(WAIT, || {
+            test.window
+                .toast_titles()
+                .iter()
+                .any(|title| title == "This connection no longer opens that file, so nothing was changed")
+        })
+        .expect("the refusal");
+        drain_main_context();
+
+        assert!(
+            visible_alert(&test.window).is_none(),
+            "asked about a path it cannot open"
         );
         assert!(!held(&test, sales.id).allows_file_access());
         assert_eq!(test.connector.calls().len(), 1);
@@ -1844,7 +1889,7 @@ mod tests {
                 .toasts
                 .borrow()
                 .iter()
-                .any(|toast| toast.title().as_deref() == Some("Imported 1 connection."))
+                .any(|toast| toast.title().as_deref() == Some("Imported 1 connection"))
         })
         .expect("the import's toast");
         drain_main_context();
@@ -2086,7 +2131,7 @@ mod tests {
                 .toasts
                 .borrow()
                 .iter()
-                .any(|toast| toast.title().as_deref() == Some("The connection was deleted."))
+                .any(|toast| toast.title().as_deref() == Some("The connection was deleted"))
         })
         .expect("the user to be told");
 

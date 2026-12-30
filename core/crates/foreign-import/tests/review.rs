@@ -72,6 +72,8 @@ const fn file(suffix: &'static [&'static str]) -> DriverCapabilities {
             suffixes: suffix,
             mime_types: &[],
             empty_file_is_database: true,
+            opens_encrypted_files: false,
+            backs_up_to_file: false,
         }),
         auth_modes: &[],
         tls: None,
@@ -103,6 +105,11 @@ static REDIS: DriverCapabilities = network(6379, DataModel::KeyValue, Some(FULL_
 static MONGODB: DriverCapabilities = DriverCapabilities {
     network_options: &[NetworkOption::DnsSeedList, NetworkOption::AuthDatabase],
     ..network(27017, DataModel::Document, Some(FULL_TLS))
+};
+static LIBSQL: DriverCapabilities = network(443, DataModel::Relational, Some(FULL_TLS));
+static ORACLE: DriverCapabilities = DriverCapabilities {
+    network_options: &[NetworkOption::OracleLogin],
+    ..network(1521, DataModel::Relational, Some(FULL_TLS))
 };
 static SQLITE: DriverCapabilities = file(&["sqlite"]);
 static DUCKDB: DriverCapabilities = file(&["duckdb"]);
@@ -175,6 +182,8 @@ fn drivers() -> DriverRegistry {
         ("cassandra", &CASSANDRA),
         ("redis", &REDIS),
         ("mongodb", &MONGODB),
+        ("libsql", &LIBSQL),
+        ("oracle", &ORACLE),
         ("sqlite", &SQLITE),
         ("duckdb", &DUCKDB),
     ])
@@ -248,6 +257,7 @@ fn collected(connections: Vec<CollectedConnection>, saved_queries: Vec<Collected
         connections,
         saved_queries,
         passwords: PasswordOutcome::Read,
+        connections_missing: false,
     }
 }
 
@@ -411,6 +421,30 @@ fn another_ssh_server_tls_mode_or_engine_is_not_offered_replace() {
         assert_eq!(row.duplicate.as_ref().map(|duplicate| duplicate.id), Some(local.id));
         assert_eq!(row.resolutions, [Resolution::AddCopy]);
     }
+}
+
+#[test]
+fn an_oracle_connection_matches_the_service_the_mac_keeps_apart_and_not_a_sid_of_its_name() {
+    let oracle = |name: &str| ForeignConnection {
+        name: name.to_owned(),
+        engine: "Oracle".to_owned(),
+        port: 1521,
+        ..settings()
+    };
+    let duplicate = |change: &dyn Fn(&mut SavedConnection)| {
+        let mut local = existing(oracle("Orders"), "Orders").expect("a saved connection");
+        change(&mut local);
+        let imported = collected(vec![connection("c1", oracle("Other"))], Vec::new());
+        review(imported, vec![local]).connections()[0].duplicate.is_some()
+    };
+
+    assert!(duplicate(&|local| local.database = String::new()));
+    assert!(!duplicate(&|local| local.set_oracle_login(
+        tablepro_core::OracleLogin {
+            names_sid: true,
+            ..Default::default()
+        }
+    )));
 }
 
 #[test]
@@ -1281,6 +1315,22 @@ fn a_field_the_core_has_no_home_for_is_noted() {
 }
 
 #[test]
+fn an_ssh_config_file_the_tunnel_used_is_named_by_its_path() {
+    let mut imported = settings();
+    imported.ssh = tunnel("bastion", ForeignSshAuth::Agent, "");
+    imported
+        .additional_fields
+        .insert("sshConfigFile".to_owned(), "/home/me/.ssh/config".to_owned());
+
+    assert_eq!(
+        only_row(imported).notes,
+        [RowNote::SshConfigFileNotKept {
+            path: "/home/me/.ssh/config".to_owned()
+        }]
+    );
+}
+
+#[test]
 fn a_name_loses_what_cannot_be_seen_and_a_blank_one_names_the_host_or_file() {
     assert_eq!(
         mapped(named("Pro\u{200b}d\tA ")).map(|saved| saved.name).as_deref(),
@@ -2071,15 +2121,28 @@ fn a_mongo_seed_list_and_auth_database_become_the_cores_options_and_are_dropped_
 }
 
 #[test]
-fn tls_settings_the_importer_could_not_read_are_noted_and_leave_the_row_unchecked() {
-    let unread = ForeignConnection {
+fn tls_settings_that_could_not_be_read_import_at_the_engines_strictest_check_and_leave_the_row_unchecked() {
+    let unread = |ssl| ForeignConnection {
+        ssl,
         additional_fields: [("tlsSettingsUnread".to_owned(), "true".to_owned())].into(),
         ..settings()
     };
-    let row = only_row(unread);
-    assert_eq!(row.notes, [RowNote::TlsSettingsNotRead]);
-    assert!(!row.selected_by_default);
-    assert!(row.connection.is_some(), "the row can still be checked by hand");
+    let postgres = |capabilities| registry(&[("postgres", capabilities)]);
+    let (full, no_verify, no_tls) = (postgres(&POSTGRES), postgres(&NO_VERIFY), postgres(&NO_TLS));
+    let cases = [
+        (None, &full, TlsMode::VerifyFull),
+        (ssl(ForeignSslMode::Preferred), &full, TlsMode::VerifyFull),
+        (ssl(ForeignSslMode::VerifyCa), &full, TlsMode::VerifyFull),
+        (ssl(ForeignSslMode::VerifyIdentity), &no_verify, TlsMode::Require),
+        (ssl(ForeignSslMode::VerifyIdentity), &no_tls, TlsMode::Disable),
+    ];
+    for (written, drivers, mode) in cases {
+        let row = review_with(unread(written.clone()), drivers).connections()[0].clone();
+        assert_eq!(row.notes, [RowNote::TlsSettingsNotRead { mode }], "{written:?}");
+        assert!(!row.selected_by_default, "{written:?}");
+        let connection = row.connection.expect("the row can still be checked by hand");
+        assert_eq!(connection.tls.mode, mode, "{written:?}");
+    }
 }
 
 #[test]
@@ -2125,4 +2188,72 @@ fn tls_the_other_app_used_with_its_ssl_setting_off_is_noted_and_keeps_the_row_ch
         ..defaulted(ForeignSslMode::Required)
     });
     assert!(without_tls.notes.is_empty(), "{:?}", without_tls.notes);
+}
+
+#[test]
+fn a_libsql_server_is_imported_with_tls_unless_its_url_says_http() {
+    let url = |url: &str| BTreeMap::from([("databaseUrl".to_owned(), url.to_owned())]);
+    for (host, port, fields, server) in [
+        (
+            "localhost",
+            0,
+            url("libsql://shop-ada.turso.io"),
+            ("shop-ada.turso.io", 443, TlsMode::VerifyFull),
+        ),
+        (
+            "localhost",
+            0,
+            url("http://127.0.0.1:8080"),
+            ("127.0.0.1", 8080, TlsMode::Disable),
+        ),
+        (
+            "https://shop-ada.turso.io",
+            0,
+            BTreeMap::new(),
+            ("shop-ada.turso.io", 443, TlsMode::VerifyFull),
+        ),
+        (
+            "db.example.com",
+            8080,
+            BTreeMap::new(),
+            ("db.example.com", 8080, TlsMode::VerifyFull),
+        ),
+    ] {
+        for engine in ["libSQL", "Turso"] {
+            let row = only_row(ForeignConnection {
+                engine: engine.to_owned(),
+                host: host.to_owned(),
+                port,
+                ssl: None,
+                additional_fields: fields.clone(),
+                ..settings()
+            });
+
+            let mapped = row.connection.expect("a libSQL server");
+            assert_eq!(mapped.driver_id, "libsql");
+            assert_eq!((mapped.host.as_str(), mapped.port, mapped.tls.mode), server);
+            assert!(row.notes.is_empty(), "{:?}", row.notes);
+        }
+    }
+}
+
+#[test]
+fn a_libsql_file_or_a_url_that_names_no_server_is_not_imported() {
+    for (field, value) in [
+        ("libsqlFilePath", "/Users/me/local.db"),
+        ("databaseUrl", ""),
+        ("databaseUrl", "file:///Users/me/local.db"),
+        ("databaseUrl", "ws://127.0.0.1:8080"),
+        ("databaseUrl", "libsql://shop-ada.turso.io?authToken=secret"),
+    ] {
+        let row = only_row(ForeignConnection {
+            engine: "libSQL".to_owned(),
+            additional_fields: BTreeMap::from([(field.to_owned(), value.to_owned())]),
+            ..settings()
+        });
+
+        assert!(row.connection.is_none(), "{value}");
+        assert!(!row.selected_by_default);
+        assert!(!format!("{:?}", row.notes).contains("secret"));
+    }
 }

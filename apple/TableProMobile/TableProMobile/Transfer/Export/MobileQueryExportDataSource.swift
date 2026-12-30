@@ -10,23 +10,26 @@ nonisolated final class MobileQueryExportDataSource: PluginExportDataSource, @un
     let databaseTypeId: String
     let lexicalFeatures: SQLLexicalFeatures
 
-    private let query: String
+    private let select: ExportSelect
     private let driver: any DatabaseDriver
     private let databaseType: DatabaseType
     private let readOnly: Bool
     private let skipsSnapshotStatements: Bool
     private let columnCatalog: Result<any MobileExportCatalog, any Error>?
+    private let unreadableText: UnreadableTextTally
 
     init(
-        query: String,
+        select: ExportSelect,
         driver: any DatabaseDriver,
         databaseType: DatabaseType,
         readOnly: Bool,
         skipsSnapshotStatements: Bool = false,
-        columnCatalog: Result<any MobileExportCatalog, any Error>? = nil
+        columnCatalog: Result<any MobileExportCatalog, any Error>? = nil,
+        unreadableText: UnreadableTextTally = UnreadableTextTally(holdsUnreadableText: nil)
     ) {
         self.columnCatalog = columnCatalog
-        self.query = query
+        self.unreadableText = unreadableText
+        self.select = select
         self.driver = driver
         self.databaseType = databaseType
         self.readOnly = readOnly
@@ -38,10 +41,31 @@ nonisolated final class MobileQueryExportDataSource: PluginExportDataSource, @un
     }
 
     func streamRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        rows(table: table) { $0.exportRows(query: select.statement(on: $0), readOnly: readOnly) }
+    }
+
+    func streamRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        guard object.addedSelectItems.isEmpty else {
+            return rows(table: object.name) {
+                $0.exportRows(query: select.statement(on: $0, adding: object.addedSelectItems), readOnly: readOnly)
+            }
+        }
+        guard object.readsValueTypes else {
+            return streamRows(table: object.name, databaseName: object.databaseName)
+        }
+        return rows(table: object.name) {
+            $0.exportRowsWithValueTypes(query: select.statement(on: $0), readOnly: readOnly)
+        }
+    }
+
+    private func rows(
+        table: String,
+        reading read: (any ExportRowStreaming) -> AsyncThrowingStream<PluginStreamElement, Error>
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
         guard let rows = driver as? any ExportRowStreaming else {
             return MobileExportStreams.failing(DatabaseDriverCapabilityError.unsupported(.exportRows))
         }
-        return rows.exportRows(query: query, readOnly: readOnly)
+        return unreadableText.counting(read(rows), table: table)
     }
 
     func fetchApproximateRowCount(table: String, databaseName: String) async throws -> Int? {
@@ -60,6 +84,12 @@ nonisolated final class MobileQueryExportDataSource: PluginExportDataSource, @un
     func fetchAllColumns(databaseName: String) async throws -> [String: [PluginColumnInfo]] {
         guard let columnCatalog else { return [:] }
         return try await columnCatalog.get().fetchAllColumns(databaseName: databaseName)
+    }
+
+    // The rows' table's own sequences, so the restore settles one another table shares past these rows too.
+    func fetchDependentSequences(table: String, databaseName: String) async throws -> [PluginSequenceInfo] {
+        guard let columnCatalog else { return [] }
+        return try await columnCatalog.get().fetchDependentSequences(table: table, databaseName: databaseName)
     }
 
     func execute(query: String) async throws -> PluginQueryResult {

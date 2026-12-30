@@ -26,7 +26,7 @@ enum QueryResultsExport {
             return ExportScopeOption(
                 kind: .result,
                 source: .rows(rows),
-                detail: String(format: String(localized: "Exports the %d rows shown."), viewModel.bufferedRowCount)
+                detail: shownRowsDetail(viewModel.bufferedRowCount)
             )
         }
     }
@@ -36,9 +36,15 @@ enum QueryResultsExport {
         rows: [Row],
         indices: [Int]
     ) throws(ClipboardExporter.IncompleteValues) -> ExportScopeOption {
-        let picked = indices.filter(rows.indices.contains).map { rows[$0].cells }
-        let rowSet = try ExportRowSet(columns: columns, cells: picked)
+        let picked = indices.filter(rows.indices.contains).map { rows[$0] }
+        let rowSet = try ExportRowSet(columns: columns, cells: picked.map(\.cells), valueTypes: picked.map(\.valueTypes))
         return ExportScopeOption(kind: .selectedRows, source: .rows(rowSet), detail: selectedRowsDetail(picked.count))
+    }
+
+    static func shownRowsDetail(_ count: Int) -> String {
+        count == 1
+            ? String(localized: "Exports the 1 row shown.")
+            : CountText.plural(String(localized: "Exports the %d rows shown."), count)
     }
 
     static func selectedRowsDetail(_ count: Int) -> String {
@@ -48,14 +54,15 @@ enum QueryResultsExport {
     // Off the main actor, so a large pick formats without holding up the screen.
     @concurrent
     nonisolated static func clipboardText(
-        _ rows: [[Cell]],
+        _ rows: [Row],
         columns: [ColumnInfo],
         format: ExportFormat,
         databaseType: DatabaseType,
         driver: (any DatabaseDriver)?
     ) async throws -> String {
         try ClipboardExporter.exportRows(
-            columns: columns, rows: rows, format: format, databaseType: databaseType, driver: driver
+            columns: columns, rows: rows.map(\.cells), valueTypes: rows.map(\.valueTypes), format: format,
+            databaseType: databaseType, driver: driver
         )
     }
 }

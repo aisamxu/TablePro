@@ -63,6 +63,20 @@ struct RedisKeyBrowseValueTests {
         #expect(result.rows.first?[4] == .bytes(blob))
     }
 
+    @Test("GET and HGET show a binary value as its bytes, and NULL only when there is none", arguments: ["GET k", "HGET h f"])
+    func singleValueReadsKeepBinary(command: String) async throws {
+        let blob = Data([0xFF, 0xFE, 0x00, 0x01])
+        let channel = StubRedisChannel([.data(blob), .string("text"), .null])
+        var cells: [PluginCellValue?] = []
+        for _ in 0 ..< 3 {
+            let result = try await driver().executeOperation(
+                try RedisCommandParser.parse(command), connection: channel, startTime: Date()
+            )
+            cells.append(result.rows.first?[1])
+        }
+        #expect(cells == [.bytes(blob), .text("text"), .null])
+    }
+
     @Test("The export summary reads every string whole")
     func exportSummaryReadsWholeValues() async throws {
         let whole = String(repeating: "b", count: RedisStringPreview.byteLimit + 10)
@@ -104,16 +118,18 @@ struct RedisKeyBrowseValueTests {
         let result = try await Self.summaries(of: keys, rowCap: nil, byteLimit: 10)
         #expect(result.rows.map { $0[0] } == keys.prefix(6).map(PluginCellValue.text))
         #expect(result.isTruncated)
-        #expect(result.pipelineSizes == [RedisPluginDriver.keySummaryBatchSize * 2])
+        #expect(result.pipelineSizes == [PluginReadBudget.firstPageRows * 2])
     }
 
-    @Test("A read inside its byte limit takes every batch")
+    @Test("A read inside its byte limit starts with a small batch, then takes full ones")
     func byteLimitNotReached() async throws {
         let keys = (0 ..< 250).map { "k\($0)" }
         let result = try await Self.summaries(of: keys, rowCap: nil, byteLimit: 10_000)
         #expect(result.rows.count == 250)
         #expect(!result.isTruncated)
-        #expect(result.pipelineSizes == [RedisPluginDriver.keySummaryBatchSize * 2, 100])
+        let first = PluginReadBudget.firstPageRows
+        let full = RedisPluginDriver.keySummaryBatchSize
+        #expect(result.pipelineSizes == [first * 2, full * 2, (250 - first - full) * 2])
     }
 
     @Test("A capped read with a byte limit summarizes only the keys it may show")
@@ -209,7 +225,7 @@ struct RedisReadLimitTests {
         )
         #expect(listing.rows.count == 1)
         #expect(listing.isTruncated)
-        #expect(server.commands.filter { $0.first == "TYPE" }.count == 100)
+        #expect(server.commands.filter { $0.first == "TYPE" }.count == PluginReadBudget.firstPageRows)
 
         let next = try await driver.executeUserQuery(
             query: "GET key", rowCap: nil, parameters: nil, context: PluginStatementContext()

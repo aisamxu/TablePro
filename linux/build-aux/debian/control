@@ -16,7 +16,6 @@ Build-Depends:
  libkrb5-dev,
  liblcms2-dev,
  libseccomp-dev,
- libsqlite3-dev (>= 3.46),
  libxml2-utils,
  meson (>= 1.7),
  pkgconf,
@@ -50,7 +49,7 @@ Recommends:
 Suggests:
  krb5-user,
 Description: database client for GNOME
- TablePro connects to PostgreSQL, MySQL, SQLite, DuckDB, SQL Server,
- ClickHouse, Cassandra, ScyllaDB, Redis and MongoDB. Browse tables, edit
- rows in place, run SQL with syntax highlighting, and reach servers behind
- an SSH bastion.
+ TablePro connects to PostgreSQL, MySQL, SQLite, libSQL, DuckDB, SQL Server,
+ Oracle, ClickHouse, Cassandra, ScyllaDB, Redis and MongoDB. Browse tables,
+ edit rows in place, run SQL with syntax highlighting, and reach servers
+ behind an SSH bastion.

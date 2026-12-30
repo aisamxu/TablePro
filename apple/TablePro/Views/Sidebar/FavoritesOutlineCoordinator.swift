@@ -337,8 +337,27 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
     internal func menuNeedsUpdate(_ menu: NSMenu) {
         let clicked = outlineView
             .flatMap { $0.clickedRow >= 0 ? $0.item(atRow: $0.clickedRow) as? FavoritesOutlineNode : nil }
-        let context = FavoritesMenuContext(
-            clicked: clicked?.kind,
+        SidebarMenuBuilder.fill(
+            menu,
+            with: FavoritesMenuSpec.sections(for: menuContext(for: clicked)),
+            target: self,
+            action: #selector(performFavoritesMenuCommand(_:))
+        )
+    }
+
+    internal func fillActionsMenu(_ menu: NSMenu) {
+        SidebarMenuBuilder.fill(
+            menu,
+            with: FavoritesMenuSpec.actionSections(for: menuContext(for: selectedNode())),
+            target: self,
+            action: #selector(performFavoritesMenuCommand(_:)),
+            showsShortcuts: false
+        )
+    }
+
+    private func menuContext(for node: FavoritesOutlineNode?) -> FavoritesMenuContext {
+        FavoritesMenuContext(
+            clicked: node?.kind,
             allFolders: owner.input.allFolders,
             teamLibraryTeams: owner.input.teamLibraryTeams,
             hasTeamLibraryConflicts: owner.input.hasTeamLibraryConflicts,
@@ -346,13 +365,8 @@ internal final class FavoritesOutlineCoordinator<Row: View>: NSObject, NSOutline
             activeDatabase: owner.input.activeDatabase,
             linkedFileGitStates: owner.input.linkedFileGitStates,
             linkedFolderGitStates: owner.input.linkedFolderGitStates,
-            sharesLinks: ShareAvailability.isAvailable
-        )
-        SidebarMenuBuilder.fill(
-            menu,
-            with: FavoritesMenuSpec.sections(for: context),
-            target: self,
-            action: #selector(performFavoritesMenuCommand(_:))
+            sharesLinks: ShareAvailability.isAvailable,
+            editableTeamQueryIds: Set(owner.input.teamQueries.filter(\.canWrite).map(\.id))
         )
     }
 

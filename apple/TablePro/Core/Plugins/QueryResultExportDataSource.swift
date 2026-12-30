@@ -13,18 +13,22 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
 
     private let columns: [String]
     private let columnTypeNames: [String]
+    // Left out of an INSERT, which cannot set them.
+    private let generatedColumns: Set<String>
     private let rows: [[PluginCellValue]]
-    private let exportDocuments: [PluginExportDocument?]
+    private let exportDocuments: [RowExportDocument?]
+    // One entry per row, by column; see `PluginQueryResult.valueTypes`.
+    private let valueTypes: [[Int: String]]
     // Row index to the row, for rows holding values the page left on the server.
     private let unloadedRows: [Int: UnloadedRow]
     private let fillUnloaded: UnloadedValueFill?
+    // A column whose empty cells are values the driver could not read.
+    private let unreadableColumn: String?
+    private let unreadableText: UnreadableTextTally
 
     private static let filledChunkSize = 50
 
-    /// How this engine quotes an identifier and escapes a literal, resolved once from the driver
-    /// when there is one and from the engine's declared dialect when there is not. There is no
-    /// third answer: writing ANSI for an engine that is not ANSI produces a dump that either will
-    /// not parse or, worse, parses and rewrites the data.
+    // From the driver, else the engine's dialect: ANSI for an engine that is not ANSI writes a dump that rewrites data.
     private let quoteIdentifierFn: (String) -> String
     private let escapeStringFn: (String) -> String
     let lexicalFeatures: SQLLexicalFeatures
@@ -34,22 +38,30 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
     private init(
         columns: [String],
         columnTypeNames: [String],
+        generatedColumns: Set<String> = [],
         rows: [[PluginCellValue]],
-        exportDocuments: [PluginExportDocument?] = [],
+        exportDocuments: [RowExportDocument?] = [],
+        valueTypes: [[Int: String]] = [],
         unloadedRows: [Int: UnloadedRow] = [:],
         fillUnloaded: UnloadedValueFill? = nil,
+        unreadableColumn: String?,
+        unreadableText: UnreadableTextTally = UnreadableTextTally(holdsUnreadableText: nil),
         databaseTypeId: String,
         quoteIdentifier: @escaping (String) -> String,
         escapeStringLiteral: @escaping (String) -> String,
         lexicalFeatures: SQLLexicalFeatures = []
     ) {
         self.databaseTypeId = databaseTypeId
+        self.unreadableText = unreadableText
         self.columns = columns
         self.columnTypeNames = columnTypeNames
+        self.generatedColumns = generatedColumns
         self.rows = rows
         self.exportDocuments = exportDocuments
+        self.valueTypes = valueTypes.contains { !$0.isEmpty } ? valueTypes : []
         self.unloadedRows = unloadedRows
         self.fillUnloaded = fillUnloaded
+        self.unreadableColumn = unreadableColumn
         self.quoteIdentifierFn = quoteIdentifier
         self.escapeStringFn = escapeStringLiteral
         self.lexicalFeatures = lexicalFeatures
@@ -65,12 +77,15 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
         let hasUnloaded = tableRows.hasUnloadedValues
         var rows: [[PluginCellValue]] = []
         rows.reserveCapacity(tableRows.count)
-        var exportDocuments: [PluginExportDocument?] = []
+        var exportDocuments: [RowExportDocument?] = []
         exportDocuments.reserveCapacity(tableRows.count)
+        var valueTypes: [[Int: String]] = []
+        valueTypes.reserveCapacity(tableRows.count)
         var unloadedRows: [Int: UnloadedRow] = [:]
         tableRows.forEachRow { index, row in
             rows.append(Array(row.values))
-            exportDocuments.append(tableRows.exportDocument(of: row))
+            exportDocuments.append(tableRows.exportDocument(of: row.id))
+            valueTypes.append(tableRows.valueTypes(of: row.id))
             if hasUnloaded {
                 unloadedRows[index] = tableRows.unloadedRow(withID: row.id)
             }
@@ -78,10 +93,14 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
         self.init(
             columns: tableRows.columns,
             columnTypeNames: Self.columnTypeNames(of: tableRows),
+            generatedColumns: tableRows.generatedColumns,
             rows: rows,
             exportDocuments: exportDocuments,
+            valueTypes: valueTypes,
             unloadedRows: unloadedRows,
             fillUnloaded: fillUnloaded.map { Self.masking($0, by: tableRows.masks) },
+            unreadableColumn: tableRows.unreadableColumn ?? tableRows.store?.unreadableColumn,
+            unreadableText: UnreadableTextTally(databaseType: databaseType),
             databaseTypeId: databaseType.rawValue,
             quoteIdentifier: quoting.quoteIdentifier,
             escapeStringLiteral: quoting.escapeStringLiteral,
@@ -104,7 +123,8 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
             columns: tableRows.columns,
             columnTypeNames: Self.columnTypeNames(of: tableRows),
             rows: rows,
-            exportDocuments: selected.map { tableRows.exportDocument(of: $0) },
+            exportDocuments: selected.map { tableRows.exportDocument(of: $0.id) },
+            unreadableColumn: tableRows.unreadableColumn ?? tableRows.store?.unreadableColumn,
             databaseTypeId: databaseTypeId,
             quoteIdentifier: SQLEscaping.quoteIdentifier,
             escapeStringLiteral: SQLEscaping.escapeStringLiteral
@@ -157,10 +177,35 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
         )
     }
 
+    // The rows are masked already, so the count is of what the format writes. A result has no table to name.
+    var unreadableTextWarnings: [String] {
+        unreadableText.warnings(namingTables: false)
+    }
+
     func streamRows(table: String, databaseName: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        unreadableText.counting(heldRows(), table: table)
+    }
+
+    func streamRows(for object: PluginExportTable) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        let rewrite = UnreadableTextTally.leavingOut(object.unwrittenColumns, then: nil)
+        guard object.readsValueTypes, !valueTypes.isEmpty else {
+            return unreadableText.counting(heldRows(), table: object.name, rewriteFor: rewrite)
+        }
+        let source = ValueTypeAddingSource(heldRows(), types: valueTypes)
+        return unreadableText.counting(
+            AsyncThrowingStream(unfolding: { try await source.next() }), table: object.name, rewriteFor: rewrite
+        )
+    }
+
+    private func heldRows() -> AsyncThrowingStream<PluginStreamElement, Error> {
         let columns = self.columns
         let columnTypeNames = self.columnTypeNames
         let snapshot = self.rows
+        if let unreadableColumn {
+            return AsyncThrowingStream {
+                $0.finish(throwing: OracleEngineError(.valueNotExported(column: unreadableColumn)))
+            }
+        }
         if !unloadedRows.isEmpty {
             guard let fillUnloaded else {
                 return AsyncThrowingStream { $0.finish(throwing: UnloadedValueError.rowsNotFound) }
@@ -245,6 +290,13 @@ final class QueryResultExportDataSource: PluginExportDataSource, @unchecked Send
         escapeStringFn(value)
     }
 
+    func fetchColumns(table: String, databaseName: String) async throws -> [PluginColumnInfo] {
+        let generated = Set(generatedColumns.map { CatalogName($0) })
+        return zip(columns, columnTypeNames).filter { generated.contains(CatalogName($0.0)) }.map {
+            PluginColumnInfo(name: $0.0, dataType: $0.1, isGenerated: true)
+        }
+    }
+
     func fetchTableDDL(table: String, databaseName: String) async throws -> String {
         ""
     }
@@ -291,13 +343,51 @@ private final class ExportChunkCursor: @unchecked Sendable {
     }
 }
 
+// Ends each row with the types of its values, a column for each column that has some.
+// One consumer reads an export stream, so one call at a time reaches the iterator.
+private final class ValueTypeAddingSource: @unchecked Sendable {
+    private var iterator: AsyncThrowingStream<PluginStreamElement, Error>.AsyncIterator
+    private let types: [[Int: String]]
+    private let columns: [Int]
+    private var offset = 0
+
+    init(_ stream: AsyncThrowingStream<PluginStreamElement, Error>, types: [[Int: String]]) {
+        iterator = stream.makeAsyncIterator()
+        self.types = types
+        columns = Set(types.lazy.flatMap(\.keys)).sorted()
+    }
+
+    func next() async throws -> PluginStreamElement? {
+        guard let element = try await iterator.next() else { return nil }
+        switch element {
+        case .header(let header):
+            let names = header.columnTypeNames
+            var added = PluginStreamHeader(
+                columns: header.columns + columns.indices.map { "tablepro_value_type_\($0 + 1)" },
+                columnTypeNames: names + columns.map { names.indices.contains($0) ? names[$0] : "" },
+                estimatedRowCount: header.estimatedRowCount
+            )
+            added.valueTypeColumns = Dictionary(
+                uniqueKeysWithValues: columns.enumerated().map { ($1, header.columns.count + $0) }
+            )
+            return .header(added)
+        case .rows(let rows):
+            let start = offset
+            offset += rows.count
+            return .rows(rows.enumerated().map { index, row in
+                row + columns.map { types[safe: start + index]?[$0].map(PluginCellValue.text) ?? .null }
+            })
+        }
+    }
+}
+
 // One consumer reads an export stream, so one call at a time reaches the iterator.
 private final class DocumentAligningSource: @unchecked Sendable {
     private var iterator: AsyncThrowingStream<PluginStreamElement, Error>.AsyncIterator
-    private let documents: [PluginExportDocument?]
+    private let documents: [RowExportDocument?]
     private var offset = 0
 
-    init(_ stream: AsyncThrowingStream<PluginStreamElement, Error>, documents: [PluginExportDocument?]) {
+    init(_ stream: AsyncThrowingStream<PluginStreamElement, Error>, documents: [RowExportDocument?]) {
         iterator = stream.makeAsyncIterator()
         self.documents = documents
     }
@@ -310,7 +400,7 @@ private final class DocumentAligningSource: @unchecked Sendable {
         case .rows(let rows):
             let end = offset + rows.count
             let aligned = end <= documents.count ? Array(documents[offset..<end]) : []
-            let complete = aligned.compactMap { $0 }
+            let complete = aligned.compactMap { $0?.document }
             offset = end
             return .rows(rows, documents: complete.count == rows.count ? complete : nil)
         }

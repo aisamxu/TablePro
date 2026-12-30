@@ -33,8 +33,10 @@ nonisolated protocol MobileExportCatalog: Sendable {
     func fetchAllForeignKeys(databaseName: String) async throws -> [String: [PluginForeignKeyInfo]]
     var tableDDLIncludesForeignKeys: Bool { get }
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String]
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]?
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String]
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo?
     func scriptText(for ddl: String) -> String
     var lexicalFeatures: SQLLexicalFeatures { get }
     func fetchGrantStatements(principal: String, host: String?) async throws -> [String]
@@ -62,10 +64,12 @@ nonisolated extension MobileExportCatalog {
     func fetchAllForeignKeys(databaseName: String) async throws -> [String: [PluginForeignKeyInfo]] { [:] }
     var tableDDLIncludesForeignKeys: Bool { false }
     func fetchIndexDDL(table: String, databaseName: String) async throws -> [String] { [] }
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? { nil }
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] { [] }
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String {
         try await fetchTableDDL(table: object.name, databaseName: object.databaseName)
     }
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? { nil }
     func scriptText(for ddl: String) -> String {
         ddl.hasSuffix(";") ? ddl : ddl + ";"
     }

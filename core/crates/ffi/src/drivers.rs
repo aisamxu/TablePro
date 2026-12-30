@@ -1,32 +1,45 @@
+use std::sync::Arc;
+
 use tablepro_core::{
-    AuthMode, DataModel, DatabaseDriver, DriverRegistry, EndpointKind, EngineCategory, NetworkOptions,
+    AuthMode, DataModel, DatabaseDriver, DriverRegistry, EndpointKind, EngineCategory, NetworkOption, NetworkOptions,
     ServerNameOverride,
 };
 use tablepro_storage::offers_file_access;
 
 use crate::library::TlsModeTag;
 
-#[cfg(not(feature = "engines"))]
-pub(crate) fn registry() -> DriverRegistry {
-    DriverRegistry::new()
-}
-
 // Compiled in until the driver ABI lands (core/docs/decisions/0004-driver-plugin-abi.md).
-#[cfg(feature = "engines")]
 pub(crate) fn registry() -> DriverRegistry {
-    use std::sync::Arc;
-
+    let drivers: [Arc<dyn DatabaseDriver>; _] = [
+        #[cfg(feature = "cassandra")]
+        Arc::new(tablepro_driver_cassandra::CassandraDriver),
+        #[cfg(feature = "clickhouse")]
+        Arc::new(tablepro_driver_clickhouse::ClickhouseDriver),
+        #[cfg(feature = "duckdb")]
+        Arc::new(tablepro_driver_duckdb::DuckDbDriver),
+        #[cfg(feature = "hana")]
+        Arc::new(tablepro_driver_hana::HanaDriver),
+        #[cfg(feature = "libsql")]
+        Arc::new(tablepro_driver_libsql::LibsqlDriver),
+        #[cfg(feature = "mongodb")]
+        Arc::new(tablepro_driver_mongodb::MongoDriver),
+        #[cfg(feature = "mssql")]
+        Arc::new(tablepro_driver_mssql::MssqlDriver),
+        #[cfg(feature = "mysql")]
+        Arc::new(tablepro_driver_mysql::MysqlDriver),
+        #[cfg(feature = "oracle")]
+        Arc::new(tablepro_driver_oracle::OracleDriver),
+        #[cfg(feature = "postgres")]
+        Arc::new(tablepro_driver_postgres::PgDriver),
+        #[cfg(feature = "redis")]
+        Arc::new(tablepro_driver_redis::RedisDriver),
+        #[cfg(feature = "sqlite")]
+        Arc::new(tablepro_driver_sqlite::SqliteDriver),
+    ];
     let mut registry = DriverRegistry::new();
-    registry.register(Arc::new(tablepro_driver_cassandra::CassandraDriver));
-    registry.register(Arc::new(tablepro_driver_clickhouse::ClickhouseDriver));
-    registry.register(Arc::new(tablepro_driver_duckdb::DuckDbDriver));
-    registry.register(Arc::new(tablepro_driver_hana::HanaDriver));
-    registry.register(Arc::new(tablepro_driver_mongodb::MongoDriver));
-    registry.register(Arc::new(tablepro_driver_mssql::MssqlDriver));
-    registry.register(Arc::new(tablepro_driver_mysql::MysqlDriver));
-    registry.register(Arc::new(tablepro_driver_postgres::PgDriver));
-    registry.register(Arc::new(tablepro_driver_redis::RedisDriver));
-    registry.register(Arc::new(tablepro_driver_sqlite::SqliteDriver));
+    for driver in drivers {
+        registry.register(driver);
+    }
     registry
 }
 
@@ -48,6 +61,10 @@ pub struct DriverInfo {
     pub supports_client_identity: bool,
     // Whether a connection carries the choice to let its SQL reach files outside the database.
     pub offers_file_access: bool,
+    // Whether a connect is refused until a database is named.
+    pub database_required: bool,
+    // Whether a connection names a service or a SID and may log in as SYSDBA or SYSOPER.
+    pub offers_oracle_login: bool,
 }
 
 /// Where the certificate can be checked against a name other than the host.
@@ -97,6 +114,8 @@ pub enum EndpointInfo {
     /// gets first.
     File {
         suffixes: Vec<String>,
+        /// Whether a connection's password is the key of an encrypted file.
+        opens_encrypted_files: bool,
     },
 }
 
@@ -127,15 +146,47 @@ impl DriverInfo {
             supports_integrated_auth: capabilities.supports(AuthMode::Kerberos),
             supports_client_identity: capabilities.tls.is_some_and(|tls| tls.client_identity),
             offers_file_access: offers_file_access(driver.id()),
+            database_required: capabilities.database_required,
+            offers_oracle_login: capabilities.offers(NetworkOption::OracleLogin),
             endpoint: match &capabilities.endpoint {
                 EndpointKind::Network { default_port } => EndpointInfo::Network {
                     default_port: *default_port,
                 },
                 EndpointKind::File(format) => EndpointInfo::File {
                     suffixes: format.suffixes.iter().map(|suffix| (*suffix).to_owned()).collect(),
+                    opens_encrypted_files: format.opens_encrypted_files,
                 },
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod linked_engines {
+    use super::*;
+
+    #[test]
+    fn a_build_links_the_engines_its_features_name_and_no_other() {
+        let named = [
+            ("cassandra", cfg!(feature = "cassandra")),
+            ("clickhouse", cfg!(feature = "clickhouse")),
+            ("duckdb", cfg!(feature = "duckdb")),
+            ("hana", cfg!(feature = "hana")),
+            ("libsql", cfg!(feature = "libsql")),
+            ("mongodb", cfg!(feature = "mongodb")),
+            ("mssql", cfg!(feature = "mssql")),
+            ("mysql", cfg!(feature = "mysql")),
+            ("oracle", cfg!(feature = "oracle")),
+            ("postgres", cfg!(feature = "postgres")),
+            ("redis", cfg!(feature = "redis")),
+            ("sqlite", cfg!(feature = "sqlite")),
+        ];
+        let named: Vec<&str> = named.into_iter().filter(|(_, on)| *on).map(|(id, _)| id).collect();
+        let registry = registry();
+        let mut linked: Vec<&str> = registry.iter().map(|driver| driver.id()).collect();
+        linked.sort_unstable();
+
+        assert_eq!(linked, named);
     }
 }
 
@@ -144,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_ten_engines_of_the_first_windows_release_are_linked_in() {
+    fn every_engine_is_linked_in() {
         let registry = registry();
         let mut ids: Vec<&str> = registry.iter().map(|driver| driver.id()).collect();
         ids.sort_unstable();
@@ -156,9 +207,11 @@ mod tests {
                 "clickhouse",
                 "duckdb",
                 "hana",
+                "libsql",
                 "mongodb",
                 "mssql",
                 "mysql",
+                "oracle",
                 "postgres",
                 "redis",
                 "sqlite"
@@ -176,7 +229,7 @@ mod tests {
                 .map(|driver| DriverInfo::of(driver.as_ref()).category)
         };
 
-        for id in ["hana", "mssql", "mysql", "postgres", "sqlite"] {
+        for id in ["hana", "libsql", "mssql", "mysql", "oracle", "postgres", "sqlite"] {
             assert_eq!(category(id), Some(EngineCategoryTag::Relational), "{id}");
         }
         assert_eq!(category("mongodb"), Some(EngineCategoryTag::Document));
@@ -199,6 +252,31 @@ mod tests {
     }
 
     #[test]
+    fn only_mysql_and_oracle_need_a_database_named_before_they_connect() {
+        let mut needing: Vec<String> = registry()
+            .iter()
+            .map(|driver| DriverInfo::of(driver.as_ref()))
+            .filter(|info| info.database_required)
+            .map(|info| info.id)
+            .collect();
+
+        needing.sort();
+        assert_eq!(needing, ["mysql", "oracle"]);
+    }
+
+    #[test]
+    fn only_oracle_offers_a_sid_and_a_role() {
+        let offering: Vec<String> = registry()
+            .iter()
+            .map(|driver| DriverInfo::of(driver.as_ref()))
+            .filter(|info| info.offers_oracle_login)
+            .map(|info| info.id)
+            .collect();
+
+        assert_eq!(offering, ["oracle"]);
+    }
+
+    #[test]
     fn the_form_gets_each_drivers_tls_and_login_capabilities() {
         for driver in registry().iter() {
             let info = DriverInfo::of(driver.as_ref());
@@ -218,6 +296,19 @@ mod tests {
         );
     }
 
+    // A pull reads the record's type, and a save the driver, to tell when a password would become a file's key.
+    #[test]
+    fn the_wire_and_the_drivers_agree_on_which_engines_open_a_file() {
+        for driver in registry().iter() {
+            let wire = tablepro_records::schema::wire_type(driver.id());
+            assert_eq!(
+                tablepro_records::schema::opens_a_file(wire),
+                driver.capabilities().is_file_based(),
+                "{wire}"
+            );
+        }
+    }
+
     #[test]
     fn a_new_connection_starts_on_the_mode_the_engines_own_client_starts_on() {
         let expected = [
@@ -225,9 +316,11 @@ mod tests {
             ("clickhouse", TlsModeTag::Disable),
             ("duckdb", TlsModeTag::Disable),
             ("hana", TlsModeTag::VerifyFull),
+            ("libsql", TlsModeTag::VerifyFull),
             ("mongodb", TlsModeTag::Disable),
             ("mssql", TlsModeTag::VerifyFull),
             ("mysql", TlsModeTag::Prefer),
+            ("oracle", TlsModeTag::Disable),
             ("postgres", TlsModeTag::Prefer),
             ("redis", TlsModeTag::Disable),
             ("sqlite", TlsModeTag::Disable),
@@ -280,6 +373,8 @@ mod tests {
         let sqlite = DriverInfo::of(&tablepro_driver_sqlite::SqliteDriver);
 
         assert_eq!(sqlite.display_name, "SQLite");
-        assert!(matches!(&sqlite.endpoint, EndpointInfo::File { suffixes } if suffixes.iter().any(|s| s == "sqlite")));
+        assert!(
+            matches!(&sqlite.endpoint, EndpointInfo::File { suffixes, .. } if suffixes.iter().any(|s| s == "sqlite"))
+        );
     }
 }

@@ -1,3 +1,5 @@
+use percent_encoding::percent_decode_str;
+
 use super::SqlGrammar;
 use super::statement_tokens::StatementToken;
 
@@ -15,7 +17,8 @@ pub struct CredentialRules {
     /// An `OR REPLACE` straight after the first word is skipped.
     pub statement_prefixes: &'static [&'static [&'static str]],
     /// A prefix that counts only when one of the words with it follows
-    /// in the same statement, such as `GRANT` with `IDENTIFIED`.
+    /// in the same statement, such as `GRANT` with `IDENTIFIED`, or names
+    /// a parameter of a SQLite `file:` URI there.
     pub conditional_prefixes: &'static [(&'static [&'static str], &'static [&'static str])],
     /// Functions, procedures and table engines whose arguments can hold
     /// a login or a connection string.
@@ -57,6 +60,7 @@ impl CredentialRules {
                 || self.conditional_at(grammar, tokens, at)
                 || self.carrier_at(grammar, tokens, at)
                 || self.secret_parameter_at(tokens, at)
+                || (grammar == SqlGrammar::Oracle && self.oracle_secret_at(tokens, at))
         })
     }
 
@@ -73,6 +77,29 @@ impl CredentialRules {
             .any(|secret| name.contains(&secret.to_ascii_uppercase()))
     }
 
+    // `password => 'p'` and `l_password VARCHAR2(30) := 'p'`, and SQL*Plus's `CONNECT u/p`, which the server refuses but
+    // the history would keep.
+    fn oracle_secret_at(&self, tokens: &[StatementToken<'_>], at: usize) -> bool {
+        let punct = |at: usize, sign: char| tokens.get(at).is_some_and(|token| token.is_punct(sign));
+        let logs_in = tokens[at].is_word("CONNECT") || tokens[at].is_word("CONN");
+        if logs_in && punct(at + 2, '/') && !tokens[at + 1].is_word("BY") {
+            return true;
+        }
+        let Some(name) = tokens[at].name().map(str::to_ascii_uppercase) else {
+            return false;
+        };
+        if !self.secret_parameters.iter().any(|secret| name.contains(secret)) {
+            return false;
+        }
+        if punct(at + 1, '=') && punct(at + 2, '>') {
+            return true;
+        }
+        let assigned = tokens[at + 1..]
+            .iter()
+            .position(|token| matches!(token, StatementToken::Punct(sign) if !matches!(sign, '.' | '%' | ',')));
+        assigned.is_some_and(|sign| punct(at + 1 + sign, ':') && punct(at + 2 + sign, '='))
+    }
+
     fn prefix_at(&self, tokens: &[StatementToken<'_>], at: usize) -> bool {
         self.statement_prefixes
             .iter()
@@ -87,6 +114,7 @@ impl CredentialRules {
                         || tokens[at]
                             .name()
                             .is_some_and(|name| triggers.iter().any(|trigger| trigger.eq_ignore_ascii_case(name)))
+                        || (grammar == SqlGrammar::Sqlite && file_uri_names(&tokens[at], triggers))
                 })
             })
         })
@@ -155,6 +183,27 @@ fn after_uescape(tokens: &[StatementToken<'_>], at: usize) -> usize {
         .iter()
         .take_while(|token| matches!(token, StatementToken::StringLiteral(_) | StatementToken::DollarBody(_)));
     at + 1 + strings.count()
+}
+
+/// Whether the token is a file name SQLite reads as a URI, with one of
+/// `names` among its parameters. SQLite decodes `%6b` in a name first.
+fn file_uri_names(token: &StatementToken<'_>, names: &[&str]) -> bool {
+    let text = match token {
+        StatementToken::StringLiteral(text) => text.trim_matches('\''),
+        StatementToken::QuotedName(text) => text,
+        _ => return false,
+    };
+    let Some((_, parameters)) = text
+        .strip_prefix("file:")
+        .and_then(|uri| uri.split('#').next())
+        .and_then(|uri| uri.split_once('?'))
+    else {
+        return false;
+    };
+    parameters.split('&').any(|parameter| {
+        let name = percent_decode_str(parameter.split('=').next().unwrap_or_default()).decode_utf8_lossy();
+        names.iter().any(|known| known.eq_ignore_ascii_case(&name))
+    })
 }
 
 fn starts_statement(tokens: &[StatementToken<'_>], start: usize) -> bool {

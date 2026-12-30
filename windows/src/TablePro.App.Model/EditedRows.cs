@@ -107,10 +107,10 @@ internal sealed class EditedRows(ITableEditor editor, TableEdits edits, ResultSe
     }
 
     // Read as the save will read it, so a cell the user leaves says why it would not save.
-    public EditRefusal? CommitEdit(int row, int column, string text)
+    public EditRefusal? CommitEdit(int row, int column, CellEdit edit)
     {
-        ArgumentNullException.ThrowIfNull(text);
-        return CellRefusal(edits, row, column) ?? Apply(row, column, new CellEdit.Text(text));
+        ArgumentNullException.ThrowIfNull(edit);
+        return CellRefusal(edits, row, column) ?? Apply(row, column, edit);
     }
 
     // One value pasted into a cell is an edit as if typed there; a NULL is one as Set value puts it.
@@ -134,8 +134,54 @@ internal sealed class EditedRows(ITableEditor editor, TableEdits edits, ResultSe
         return Apply(row, column, edit);
     }
 
-    // Each copy starts its key and the columns the server computes as a new row would, as on macOS.
-    public int DuplicateRows(IReadOnlyList<int> rows) => edits.DuplicateRows(rows);
+    // The core refuses every row picked when one's key or value cannot be read back exactly, so none is half copied.
+    public EditRefusal? DuplicateRows(IReadOnlyList<int> rows, out int last)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        last = -1;
+        try
+        {
+            last = edits.DuplicateRows(rows);
+            return null;
+        }
+        catch (TableProException exception) when (exception.Code == "edit.not_copyable")
+        {
+            return EditRefusal.NotCopyable.Instance;
+        }
+        catch (TableProException exception)
+        {
+            return new EditRefusal.Invalid(exception.Error);
+        }
+    }
+
+    // A row whose key cannot be read back exactly cannot be named by the save, so the core refuses every row picked.
+    public EditRefusal? DeleteRows(IReadOnlyList<int> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        try
+        {
+            edits.DeleteRows(rows);
+            return null;
+        }
+        catch (TableProException exception)
+        {
+            return new EditRefusal.Invalid(exception.Error);
+        }
+    }
+
+    public EditRefusal? RestoreRows(IReadOnlyList<int> rows)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        try
+        {
+            edits.RestoreRows(rows);
+            return null;
+        }
+        catch (TableProException exception)
+        {
+            return new EditRefusal.Invalid(exception.Error);
+        }
+    }
 
     // A data row copies only when its values do exactly; a new row holds what was typed.
     public EditRefusal? CopyRefusal(IReadOnlyList<int> rows)

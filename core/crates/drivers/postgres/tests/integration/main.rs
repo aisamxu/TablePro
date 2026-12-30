@@ -9,6 +9,8 @@
 mod activity;
 mod cancellation;
 mod catalog_ddl;
+mod cockroach;
+mod cockroach_engine;
 mod conformance_engine;
 mod copy_in;
 mod csv_import;
@@ -27,6 +29,7 @@ mod paging;
 mod pgbouncer;
 mod read_only;
 mod round_trip;
+mod schema_sync;
 mod slow_route;
 mod stream_bound;
 mod support;

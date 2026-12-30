@@ -58,7 +58,7 @@ internal struct AccountKeysPage: View {
             Section {
                 AccountKeysStatusRow(
                     symbol: "lock",
-                    title: String(localized: "Not included in your plan"),
+                    title: String(localized: "Not Included in Your Plan"),
                     message: String(
                         localized: """
                             End-to-end encryption protects everything TablePro Sync carries and Team Library's passwords. \
@@ -86,7 +86,7 @@ internal struct AccountKeysPage: View {
             Section {
                 AccountKeysStatusRow(
                     symbol: "lock.slash",
-                    title: String(localized: "This Mac can't keep keys"),
+                    title: String(localized: "This Mac Can't Keep Keys"),
                     message: String(localized: "Without a place to keep keys, TablePro Sync carries only team records without their secrets here.")
                 )
             }
@@ -227,7 +227,36 @@ private struct AccountKeysLockedSection: View {
                     }
                 }
             }
+
+            if cause == .updateNeeded {
+                if case .failed(let message) = model.keysPass {
+                    NoticeLabel(message)
+                } else if model.checkedJustNow {
+                    RecentCheckLabel(expired: model.forgetCheck)
+                }
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button(String(localized: "Check Again")) {
+                        Task { await model.checkAgain() }
+                    }
+                    .disabled(model.keysPass == .running)
+                    .accessibilityIdentifier("account-keys-check-again")
+                }
+            }
         }
+    }
+}
+
+// The core looks for a held key at most once a minute when a person asks (core ADR 0051, Key suites).
+internal struct RecentCheckLabel: View {
+    let expired: () -> Void
+
+    var body: some View {
+        NoticeLabel(String(localized: "Checked just now. Try again in a minute."), severity: .info)
+            .task {
+                guard (try? await Task.sleep(for: .seconds(60))) != nil else { return }
+                expired()
+            }
     }
 }
 
@@ -276,9 +305,11 @@ private struct AccountKeysRequestsSection: View {
         } header: {
             Text("Waiting for Approval")
         } footer: {
-            Text("Approve only a device you're signing in to right now.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            FormFooter {
+                Text("Approve only a device you're signing in to right now.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -370,9 +401,8 @@ private struct AccountKeyDeviceRow: View {
             }
         }
         .contextMenu {
-            if !device.thisDevice, !isRemoving {
+            if !device.thisDevice, !isRemoving, !isDisabled {
                 Button(awaitsKeyChange ? String(localized: "Finish…") : String(localized: "Remove…"), action: onRemove)
-                    .disabled(isDisabled)
             }
         }
     }

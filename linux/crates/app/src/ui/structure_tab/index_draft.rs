@@ -53,6 +53,7 @@ impl IndexDraft {
             return Err(errors);
         }
         Ok(IndexInfo {
+            schema: None,
             name: name.to_owned(),
             keys: self
                 .keys
@@ -66,6 +67,7 @@ impl IndexDraft {
             primary: false,
             predicate: None,
             definition: None,
+            constraint: None,
         })
     }
 

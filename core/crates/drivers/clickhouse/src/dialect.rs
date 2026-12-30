@@ -20,6 +20,8 @@ use tablepro_core::value::{Temporal, Value};
 
 use crate::cell_seed::CellPlan;
 use crate::clickhouse_type::ClickHouseType;
+use crate::instant_key::{InstantKey, reads_as};
+use crate::nested_text::server_text;
 use crate::param_value::param_name;
 
 /// The characters ClickHouse's lexer reads a backslash before, inside a
@@ -100,7 +102,19 @@ impl SqlDialect for ClickHouseDialect {
                     found: "an engine row address",
                 });
             }
-            BindTarget::Column(column) => (column_param_type(column, &value)?, bind_type(column)?),
+            BindTarget::Column(column) => {
+                if let Some((sql, text)) = nested_param(ordinal, &value, column)? {
+                    return Ok(Placeholder::bound(
+                        sql,
+                        BoundParam::new(Value::Text(text), ParamType::Text)?,
+                    ));
+                }
+                let exact = InstantKey::of(column).and_then(|key| key.bind(&value, &param_name(ordinal)));
+                if let Some((param_type, sql)) = exact {
+                    return Ok(Placeholder::bound(sql, BoundParam::new(value, param_type)?));
+                }
+                (column_param_type(column, &value)?, bind_type(column)?)
+            }
         };
         let param = BoundParam::new(value, param_type)?;
         Ok(Placeholder::bound(
@@ -150,6 +164,18 @@ impl SqlDialect for ClickHouseDialect {
             direction.comparison(),
             markers.join(", ")
         )
+    }
+
+    fn exact_key(&self, column: &ColumnInfo) -> Option<String> {
+        InstantKey::of(column).map(|key| key.read(&self.quote_identifier(&column.name)))
+    }
+
+    fn key_condition(&self, column: &ColumnInfo, value: &Value, marker_sql: &str) -> String {
+        let column_sql = self.quote_identifier(&column.name);
+        match value {
+            Value::Timestamp(_) if InstantKey::of(column).is_some() => reads_as(&column_sql, marker_sql),
+            _ => format!("{column_sql} = {marker_sql}"),
+        }
     }
 
     fn engine_row_id(&self, _id: EngineRowId) -> Option<String> {
@@ -255,6 +281,73 @@ fn bind_type(column: &ColumnInfo) -> Result<String, BindError> {
         })
 }
 
+/// The SQL and the text that write back a value read as an array, a Map
+/// or a Tuple. As a parameter of the type itself, an array takes no
+/// quoted number and a Map no JSON.
+fn nested_param(ordinal: usize, value: &Value, column: &ColumnInfo) -> Result<Option<(String, String)>, BindError> {
+    let marker = format!("{{{}:String}}", param_name(ordinal));
+    let other = match value {
+        Value::Array(elements) => {
+            let sql = format!("CAST({marker}, {})", quoted(&bind_type(column)?));
+            return Ok(Some((sql, array_text(elements)?)));
+        }
+        // A type the driver does not know has an editor, and its text may
+        // be what the user typed.
+        Value::Other(other) if is_raw(&other.type_name) && !matches!(column.column_type.kind, ColumnKind::Other) => {
+            other
+        }
+        _ => return Ok(None),
+    };
+    let type_sql = bind_type(column)?;
+    if let Some(text) = server_text(&other.type_name, &other.text) {
+        return Ok(Some((cast_one(&marker, &type_sql), format!("[{text}]"))));
+    }
+    if type_sql == "JSON" || type_sql.starts_with("JSON(") {
+        let sql = format!("JSONExtract({marker}, {})", quoted(&type_sql));
+        return Ok(Some((sql, other.text.clone())));
+    }
+    Err(BindError::Unrepresentable {
+        expected: "a value whose text names its type",
+        found: value.variant_name(),
+    })
+}
+
+/// A string cast to one value of a type. The server casts no string to a
+/// Map, but does to an array of them.
+fn cast_one(text_sql: &str, type_sql: &str) -> String {
+    format!("CAST({text_sql}, {})[1]", quoted(&format!("Array({type_sql})")))
+}
+
+fn array_text(elements: &[Value]) -> Result<String, BindError> {
+    let refused = |element: &Value| BindError::Unrepresentable {
+        expected: "an array element with a text form",
+        found: element.variant_name(),
+    };
+    let texts = elements
+        .iter()
+        .map(|element| match element {
+            Value::Array(inner) => array_text(inner),
+            Value::Text(text) => Ok(quoted(text)),
+            Value::Bytes(_) => Err(refused(element)),
+            Value::Other(other) if is_raw(&other.type_name) => {
+                server_text(&other.type_name, &other.text).ok_or_else(|| refused(element))
+            }
+            _ => literal(element).map_err(|_| refused(element)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!("[{}]", texts.join(", ")))
+}
+
+/// Whether the driver keeps a value of this type as the JSON the server
+/// wrote for it.
+fn is_raw(type_name: &str) -> bool {
+    let mut plan = &ClickHouseType::parse(type_name).plan;
+    while let CellPlan::Nullable(inner) = plan {
+        plan = inner;
+    }
+    matches!(plan, CellPlan::Raw { .. })
+}
+
 /// What a value is checked against before it is bound. The server parses
 /// the text as the column's own type either way; this catches a value
 /// of the wrong shape before it reaches the server.
@@ -297,7 +390,7 @@ fn column_param_type(column: &ColumnInfo, value: &Value) -> Result<ParamType, Bi
         | ColumnKind::Variant
         | ColumnKind::Composite
         | ColumnKind::Array { .. }
-        | ColumnKind::Interval
+        | ColumnKind::Interval(_)
         | ColumnKind::BitString { .. }
         | ColumnKind::Other => ParamType::ServerText(
             column_type
@@ -346,11 +439,12 @@ fn literal(value: &Value) -> Result<String, LiteralError> {
                 reason: format!("{:?}", undecodable.reason),
             });
         }
-        // A Map, Tuple, Variant or JSON value is the JSON the server
-        // wrote, which a string of it does not cast back from.
-        Value::Other(other) if matches!(ClickHouseType::parse(&other.type_name).plan, CellPlan::Raw { .. }) => {
-            format!("JSONExtract({}, {})", quoted(&other.text), quoted(&other.type_name))
-        }
+        // A Variant, Dynamic or JSON value is the JSON the server wrote,
+        // which a string of it does not cast back from.
+        Value::Other(other) if is_raw(&other.type_name) => match server_text(&other.type_name, &other.text) {
+            Some(text) => cast_one(&literal(&Value::Text(format!("[{text}]")))?, &other.type_name),
+            None => format!("JSONExtract({}, {})", quoted(&other.text), quoted(&other.type_name)),
+        },
         Value::Other(other) => quoted(&other.text),
         other => match value_to_text(other) {
             Some(text) => quoted(&text),
@@ -365,7 +459,7 @@ fn literal(value: &Value) -> Result<String, LiteralError> {
 
 /// A string literal with the crate's escape set, so it reads the same
 /// whatever it holds.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('\'');
     escape_into(text, &mut quoted);
@@ -463,6 +557,133 @@ mod tests {
         assert_eq!(wide.param.as_ref().map(BoundParam::param_type), Some(&ParamType::Int64));
     }
 
+    fn condition(value: Value, type_text: &str) -> String {
+        let column = column(type_text);
+        let marker = bind(0, value.clone(), type_text).expect("a key value").sql;
+        dialect().key_condition(&column, &value, &marker)
+    }
+
+    /// Two rows an hour apart read as the same wall-clock time when the
+    /// clocks go back, so a page names them by their seconds since 1970.
+    #[test]
+    fn a_time_in_the_key_is_read_and_compared_by_its_instant() {
+        for (type_text, read, value, expected) in [
+            (
+                "DateTime('America/New_York')",
+                "toInt64(`c`)",
+                Value::Int(1_730_613_600),
+                "`c` = toDateTime({p0:Int64})",
+            ),
+            (
+                "Nullable(DateTime64(3, 'America/New_York'))",
+                "toDecimal128(`c`, 3)",
+                Value::Decimal("1730613600.500".parse().expect("a decimal")),
+                "`c` = toDateTime64({p0:Decimal(38, 3)}, 3)",
+            ),
+            (
+                "DateTime64(0)",
+                "toDecimal128(`c`, 0)",
+                Value::Decimal("1730613600".parse().expect("a decimal")),
+                "`c` = toDateTime64({p0:Decimal(38, 0)}, 0)",
+            ),
+        ] {
+            assert_eq!(
+                dialect().exact_key(&column(type_text)).as_deref(),
+                Some(read),
+                "{type_text}"
+            );
+            assert_eq!(condition(value, type_text), expected, "{type_text}");
+        }
+        for type_text in ["Date", "UInt32", "String"] {
+            assert_eq!(dialect().exact_key(&column(type_text)), None, "{type_text}");
+        }
+    }
+
+    #[test]
+    fn a_time_known_only_by_its_text_matches_every_row_that_reads_so() {
+        let when = chrono::NaiveDate::from_ymd_opt(2024, 11, 3)
+            .and_then(|date| date.and_hms_opt(1, 0, 0))
+            .expect("a timestamp");
+
+        assert_eq!(
+            condition(Value::Timestamp(Temporal::Finite(when)), "DateTime('UTC')"),
+            "`c` >= toDateTime64({p0:DateTime('UTC')}, 0) - INTERVAL 86400 SECOND \
+             AND `c` <= toDateTime64({p0:DateTime('UTC')}, 0) + INTERVAL 86400 SECOND \
+             AND concat(toString(`c`), '') = toString({p0:DateTime('UTC')})"
+        );
+        assert_eq!(condition(Value::Int(7), "UInt64"), "`c` = {p0:UInt64}");
+    }
+
+    #[test]
+    fn an_array_and_a_map_bind_as_text_the_server_reads_as_the_column() {
+        let bound = |value: Value, type_text: &str| {
+            bind(1, value, type_text).map(|placeholder| {
+                let text = placeholder.param.map(|param| param.value().clone());
+                (placeholder.sql, text)
+            })
+        };
+        let text = |text: &str| Some(Value::Text(text.to_owned()));
+        let map = |type_name: &str| {
+            Value::Other(Box::new(tablepro_core::value::OtherValue {
+                type_name: type_name.to_owned(),
+                text: r#"{"a":1}"#.to_owned(),
+            }))
+        };
+
+        assert_eq!(
+            bound(
+                Value::Array(vec![Value::Decimal("1.50".parse().expect("a decimal")), Value::Null]),
+                "Array(Nullable(Decimal(10, 2)))"
+            ),
+            Ok((
+                "CAST({p1:String}, 'Array(Nullable(Decimal(10, 2)))')".to_owned(),
+                text("[1.50, NULL]")
+            ))
+        );
+        assert_eq!(
+            bound(
+                Value::Array(vec![Value::Array(vec![
+                    Value::Text("it's".to_owned()),
+                    Value::Text("a,b".to_owned())
+                ])]),
+                "Array(Array(String))"
+            ),
+            Ok((
+                "CAST({p1:String}, 'Array(Array(String))')".to_owned(),
+                text(r"[['it\'s', 'a,b']]")
+            ))
+        );
+        assert_eq!(
+            bound(map("Map(String, UInt8)"), "Map(String, UInt8)"),
+            Ok((
+                "CAST({p1:String}, 'Array(Map(String, UInt8))')[1]".to_owned(),
+                text("[{'a':1}]")
+            ))
+        );
+        assert_eq!(
+            bound(
+                Value::Array(vec![map("Map(String, UInt8)")]),
+                "Array(Map(String, UInt8))"
+            ),
+            Ok((
+                "CAST({p1:String}, 'Array(Map(String, UInt8))')".to_owned(),
+                text("[{'a':1}]")
+            ))
+        );
+        for type_name in ["JSON", "Nullable(JSON)"] {
+            assert_eq!(
+                bound(map(type_name), type_name),
+                Ok(("JSONExtract({p1:String}, 'JSON')".to_owned(), text(r#"{"a":1}"#)))
+            );
+        }
+        for type_name in ["Dynamic", "Variant(String, UInt8)", "Map(String, Dynamic)"] {
+            assert!(
+                matches!(bound(map(type_name), type_name), Err(BindError::Unrepresentable { .. })),
+                "{type_name}"
+            );
+        }
+    }
+
     #[test]
     fn a_string_that_is_not_utf8_binds_as_its_bytes() {
         let placeholder = bind(0, Value::Bytes(vec![0xff, 0x41]), "String").expect("bytes for a String");
@@ -542,11 +763,15 @@ mod tests {
 
         assert_eq!(
             literal(&other("Map(String, UInt8)", r#"{"a":1}"#)),
-            Ok(r#"JSONExtract('{"a":1}', 'Map(String, UInt8)')"#.to_owned())
+            Ok(r"CAST('[{\'a\':1}]', 'Array(Map(String, UInt8))')[1]".to_owned())
         );
         assert_eq!(
             literal(&Value::Array(vec![other("Tuple(String, Int8)", r#"["it's",-1]"#)])),
-            Ok(r#"[JSONExtract('["it\'s",-1]', 'Tuple(String, Int8)')]"#.to_owned())
+            Ok(r"[CAST('[(\'it\\\'s\',-1)]', 'Array(Tuple(String, Int8))')[1]]".to_owned())
+        );
+        assert_eq!(
+            literal(&other("Dynamic", r#""x""#)),
+            Ok(r#"JSONExtract('"x"', 'Dynamic')"#.to_owned())
         );
         assert_eq!(
             literal(&other("IPv4", "192.168.0.1")),
@@ -617,6 +842,25 @@ mod tests {
                 signed: false
             }))
         );
+    }
+
+    #[test]
+    fn parse_type_takes_a_datetime_with_a_time_zone() {
+        let zoned = dialect().parse_type("DateTime('UTC')").expect("a type").kind;
+        let plain = dialect().parse_type("DateTime").expect("a type").kind;
+
+        assert!(
+            matches!(
+                zoned,
+                ColumnKind::Timestamp {
+                    fractional_digits: Some(0),
+                    ..
+                }
+            ),
+            "{zoned:?}"
+        );
+        assert_ne!(zoned, plain, "the time zone reaches the column kind");
+        assert!(dialect().parse_type("Nullable(DateTime('Asia/Ho_Chi_Minh'))").is_ok());
     }
 
     #[test]

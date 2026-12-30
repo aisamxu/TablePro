@@ -4,35 +4,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection as SqlxConnection, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection as SqlxConnection, SqlitePool};
 use sqlx::{Connection as _, Executor as _};
 use tablepro_core::ddl::{InboundForeignKey, OutboundForeignKey, TableDefinition};
 use tablepro_core::dialect::SqlDialect;
 use tablepro_core::dump::{DumpCatalog, DumpScope};
 use tablepro_core::meta::{
     IndexInfo, ObjectDefinition, ObjectInfo, ObjectScope, RowIdentity, SchemaInfo, TableEstimate, TableInfo, TableRef,
+    TableStorage,
 };
 use tablepro_core::statement::Statement;
 use tablepro_core::{
-    CallOptions, ColumnInfo, CommitResolution, CommitToken, Connection, DriverError, EditorSession,
+    CallOptions, ColumnInfo, CommitResolution, CommitToken, Connection, ConnectionWarning, DriverError, EditorSession,
     EditorSessionOptions, FileEndpoint, FileOpenMode, ForeignKeyInfo, LinkState, LinkWatch, LivenessPolicy, LossPhase,
-    OwnedCalls, QueryResult, ReadOnlyRefusal, ReadStatement, ResultSink, RowLimit, ServerInfo, StreamSummary,
-    TimeoutPhase, WorkspaceSettings, WriteAtomicity, WriteBatch, WriteKind, WriteLedger, WriteReport, bridged_sink,
-    deadline_elapsed,
+    OwnedCalls, QueryResult, ReadOnlyRefusal, ReadStatement, ResultSink, RowLimit, ServerInfo, StopReason,
+    StreamSummary, TimeoutPhase, WorkspaceSettings, WriteAtomicity, WriteBatch, WriteKind, WriteLedger, WriteReport,
+    bridged_sink, deadline_elapsed,
 };
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::catalog::{SqliteVersion, check_runtime_version};
+use tablepro_sqlite_dialect::{SqliteDialect, metadata};
+
+use crate::backup::{BackupSource, back_up};
+use crate::catalog::SqlxCatalog;
+use crate::cipher::Access;
 use crate::create_file::make_file;
 use crate::deadline;
-use crate::dialect::SqliteDialect;
-use crate::driver::WORKSPACE_POOL_MAX_SIZE;
 use crate::editor_session::SqliteEditorSession;
 use crate::errors::{map_error, map_open_error};
 use crate::interrupt::{InterruptFlag, SqliteStop};
-use crate::metadata;
 use crate::open::connect_options;
+use crate::opened_file::{FileOpener, OpenedFile};
 use crate::result_stream::{StreamOutcome, collect, count, run_bound, run_script, stream_bound as stream_bound_rows};
 use crate::sqlite_pooled::SqlitePooled;
 use crate::sqlite_standalone::SqliteStandalone;
@@ -47,6 +50,8 @@ use crate::write_batch;
 pub(crate) struct SqliteConnection {
     pool: SqlitePool,
     path: PathBuf,
+    access: Access,
+    key_not_used: bool,
     settings: WorkspaceSettings,
     liveness: LivenessPolicy,
     server_info: ServerInfo,
@@ -63,8 +68,7 @@ impl SqliteConnection {
         liveness: LivenessPolicy,
     ) -> Result<Self, DriverError> {
         let path = endpoint.path().to_path_buf();
-        // Until the pool holds a descriptor on the file, a header read
-        // elsewhere in the process could close one and drop its locks.
+        // Making the file must not meet another engine opening it.
         let opening = tablepro_core::opening_file().await;
         // SQLite would close a DuckDB file again on finding no database in
         // it, which drops the locks DuckDB holds on it.
@@ -83,32 +87,18 @@ impl SqliteConnection {
         if std::fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
             return Err(DriverError::NotADatabase { path });
         }
-        let options = connect_options(&path, settings.read_only, settings.lock_timeout);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(u32::try_from(WORKSPACE_POOL_MAX_SIZE).unwrap_or(1))
-            .acquire_timeout(liveness.pool_wait)
-            .after_connect(|connection, _| {
-                Box::pin(async move {
-                    crate::statement_limit::install(connection)
-                        .await
-                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-                    crate::attach_guard::install(connection)
-                        .await
-                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))
-                })
-            })
-            .connect_with(options)
-            .await
-            .map_err(|error| map_open_error(error, &path))?;
         drop(opening);
-
-        let version = match check_file(&pool, &path).await {
-            Ok(version) => version,
-            Err(error) => {
-                pool.close().await;
-                return Err(error);
-            }
+        let opener = FileOpener {
+            path: path.clone(),
+            settings,
+            liveness,
         };
+        let OpenedFile {
+            pool,
+            access,
+            library: version,
+            key_not_used,
+        } = opener.open(endpoint.key()).await?;
         let server_info = ServerInfo::library(
             "SQLite",
             version.to_string(),
@@ -119,6 +109,8 @@ impl SqliteConnection {
         Ok(Self {
             pool,
             path,
+            access,
+            key_not_used,
             settings,
             liveness,
             server_info,
@@ -221,40 +213,101 @@ impl SqliteConnection {
     /// SELECT would: SQLite 3.51 reads the schema before it compiles a
     /// connection's first SELECT (3.46 waited for a table name), and so
     /// waits out the lock the busy calls are waiting on.
+    ///
+    /// The open and its close run on a task of their own: dropped half
+    /// made, a connection closes its file on its own thread after the
+    /// probe has answered. A stop leaves them the cancel grace to finish.
     async fn probe_standalone(&self, options: &CallOptions) -> Result<(), DriverError> {
-        let options_for_probe = self.options(true);
-        let probing = async {
-            let connection = SqlxConnection::connect_with(&options_for_probe)
-                .await
-                .map_err(|error| map_open_error(error, &self.path))?;
-            connection.close().await.map_err(map_error)
-        };
-        tokio::select! {
-            biased;
-            () = options.cancel().cancelled() => Err(DriverError::Cancelled),
-            () = deadline_elapsed(options.deadline()) => Err(DriverError::Timeout {
+        if options.cancel().is_cancelled() {
+            return Err(DriverError::Cancelled);
+        }
+        if options.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(DriverError::Timeout {
                 phase: TimeoutPhase::Probe,
                 server_cancelled: false,
-            }),
-            probed = probing => probed,
+            });
         }
-    }
-
-    async fn open_standalone(&self, options: &CallOptions) -> Result<SqlxConnection, DriverError> {
-        let read_only = self.options(true);
-        tokio::select! {
+        let options_for_probe = self.options(true);
+        let path = self.path.clone();
+        let mut probing = self.calls.spawn_owned(async move {
+            let connection = SqlxConnection::connect_with(&options_for_probe)
+                .await
+                .map_err(|error| map_open_error(error, &path))?;
+            connection.close().await.map_err(map_error)
+        });
+        let stopped = tokio::select! {
             biased;
-            () = options.cancel().cancelled() => Err(DriverError::Cancelled),
-            () = deadline_elapsed(options.deadline()) => Err(DriverError::Timeout {
-                phase: TimeoutPhase::Statement,
+            () = options.cancel().cancelled() => DriverError::Cancelled,
+            () = deadline_elapsed(options.deadline()) => DriverError::Timeout {
+                phase: TimeoutPhase::Probe,
                 server_cancelled: false,
-            }),
-            opened = SqlxConnection::connect_with(&read_only) => {
-                let mut connection = opened.map_err(|error| map_open_error(error, &self.path))?;
-                crate::statement_limit::install(&mut connection).await?;
-                crate::read_guard::install(&mut connection).await?;
-                Ok(connection)
-            }
+            },
+            probed = &mut probing => return probed.map_err(|error| {
+                DriverError::Protocol(format!("probing the database file stopped: {error}"))
+            })?,
+        };
+        let _ = tokio::time::timeout(self.calls.cancel_grace(), probing).await;
+        Err(stopped)
+    }
+}
+
+pub(crate) fn stopped_before_running(reason: Option<StopReason>) -> DriverError {
+    match reason {
+        Some(StopReason::DeadlineElapsed) => DriverError::Timeout {
+            phase: TimeoutPhase::Statement,
+            server_cancelled: false,
+        },
+        Some(StopReason::Shutdown) => DriverError::ConnectionLost {
+            during: LossPhase::Statement,
+        },
+        Some(StopReason::Cancelled) | None => DriverError::Cancelled,
+    }
+}
+
+fn refuse_stopped(options: &CallOptions) -> Result<(), DriverError> {
+    if options.cancel().is_cancelled() {
+        return Err(DriverError::Cancelled);
+    }
+    if options.deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+        return Err(stopped_before_running(Some(StopReason::DeadlineElapsed)));
+    }
+    Ok(())
+}
+
+/// What a connection opened for one call may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandaloneUse {
+    /// Run SQL that only reads, the user's included.
+    Read,
+    /// Run `VACUUM INTO`, which attaches the file it writes.
+    Backup,
+}
+
+// Runs to its end whatever stops the read meanwhile: a connection dropped half made closes its file on its own thread,
+// after the read has returned.
+pub(crate) async fn open_standalone(
+    options: SqliteConnectOptions,
+    access: Access,
+    path: PathBuf,
+    purpose: StandaloneUse,
+) -> Result<SqlxConnection, DriverError> {
+    let mut connection = SqlxConnection::connect_with(&options)
+        .await
+        .map_err(|error| map_open_error(error, &path))?;
+    let set_up = async {
+        access.unlock(&mut connection).await?;
+        crate::statement_limit::install(&mut connection).await?;
+        match purpose {
+            // Last, since it refuses the pragmas that unlock the file.
+            StandaloneUse::Read => crate::read_guard::install(&mut connection).await,
+            StandaloneUse::Backup => crate::attach_guard::install(&mut connection).await,
+        }
+    };
+    match set_up.await {
+        Ok(()) => Ok(connection),
+        Err(error) => {
+            let _ = connection.close().await;
+            Err(error)
         }
     }
 }
@@ -304,29 +357,8 @@ async fn read_user_sql(
     crate::read_guard::refuse_more_than_one(connection, sql).await?;
     // The count took the busy handler off.
     flag.install(connection, lock_timeout).await?;
-    run_script(connection, sql, None, sink, || false).await
-}
-
-/// Read the file once, so a file that is not a database fails the
-/// connect rather than the first browse, and refuse a library older
-/// than the catalogue queries need.
-///
-/// Every statement here is part of the open, because which one reads
-/// the file first depends on the library: SQLite 3.51 reads the schema
-/// to compile `sqlite_version()`, 3.46 only for `sqlite_schema`.
-async fn check_file(pool: &SqlitePool, path: &Path) -> Result<SqliteVersion, DriverError> {
-    let version: String = sqlx::query_scalar("SELECT sqlite_version()")
-        .fetch_one(pool)
-        .await
-        .map_err(|error| map_open_error(error, path))?;
-    let version = SqliteVersion::parse(&version)
-        .ok_or_else(|| DriverError::Protocol(format!("SQLite reported version {version:?}")))?;
-    check_runtime_version(&version)?;
-    sqlx::query("SELECT count(*) FROM sqlite_schema")
-        .execute(pool)
-        .await
-        .map_err(|error| map_open_error(error, path))?;
-    Ok(version)
+    // The guard refuses every statement that opens another file.
+    run_script(connection, sql, None, None, sink, || false).await
 }
 
 #[async_trait]
@@ -341,6 +373,13 @@ impl Connection for SqliteConnection {
 
     fn read_only(&self) -> bool {
         self.settings.read_only
+    }
+
+    fn warnings(&self) -> Vec<ConnectionWarning> {
+        match self.key_not_used {
+            true => vec![ConnectionWarning::EncryptionKeyNotUsed],
+            false => Vec::new(),
+        }
     }
 
     fn link_state(&self) -> LinkState {
@@ -372,14 +411,16 @@ impl Connection for SqliteConnection {
     }
 
     async fn list_schemas(&self, options: CallOptions) -> Result<Vec<SchemaInfo>, DriverError> {
-        self.read_catalog(options, |connection| Box::pin(metadata::list_schemas(connection)))
-            .await
+        self.read_catalog(options, |connection| {
+            Box::pin(async move { metadata::list_schemas(&mut SqlxCatalog::new(connection)).await })
+        })
+        .await
     }
 
     async fn list_objects(&self, scope: &ObjectScope, options: CallOptions) -> Result<Vec<ObjectInfo>, DriverError> {
         let scope = scope.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::list_objects(connection, &scope).await })
+            Box::pin(async move { metadata::list_objects(&mut SqlxCatalog::new(connection), &scope).await })
         })
         .await
     }
@@ -391,7 +432,7 @@ impl Connection for SqliteConnection {
     ) -> Result<Option<ObjectDefinition>, DriverError> {
         let object = object.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_object_definition(connection, &object).await })
+            Box::pin(async move { metadata::fetch_object_definition(&mut SqlxCatalog::new(connection), &object).await })
         })
         .await
     }
@@ -399,15 +440,29 @@ impl Connection for SqliteConnection {
     async fn read_dump_catalog(&self, scope: &DumpScope, options: CallOptions) -> Result<DumpCatalog, DriverError> {
         let scope = scope.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { crate::dump::read_dump_catalog(connection, &scope).await })
+            Box::pin(async move {
+                tablepro_sqlite_dialect::read_dump_catalog(&mut SqlxCatalog::new(connection), &scope).await
+            })
         })
         .await
+    }
+
+    async fn backup_to_file(&self, destination: &Path, options: CallOptions) -> Result<(), DriverError> {
+        self.ensure_open()?;
+        refuse_stopped(&options)?;
+        let source = BackupSource {
+            path: self.path.clone(),
+            options: self.options(true),
+            access: self.access.clone(),
+            lock_timeout: self.settings.lock_timeout,
+        };
+        back_up(&self.calls, source, destination, options).await
     }
 
     async fn fetch_columns(&self, table: &TableRef, options: CallOptions) -> Result<Vec<ColumnInfo>, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_columns(connection, &table).await })
+            Box::pin(async move { metadata::fetch_columns(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -415,7 +470,7 @@ impl Connection for SqliteConnection {
     async fn fetch_indexes(&self, table: &TableRef, options: CallOptions) -> Result<Vec<IndexInfo>, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_indexes(connection, &table).await })
+            Box::pin(async move { metadata::fetch_indexes(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -427,7 +482,7 @@ impl Connection for SqliteConnection {
     ) -> Result<Vec<ForeignKeyInfo>, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_foreign_keys(connection, &table).await })
+            Box::pin(async move { metadata::fetch_foreign_keys(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -439,7 +494,9 @@ impl Connection for SqliteConnection {
     ) -> Result<Vec<OutboundForeignKey>, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_outbound_foreign_keys(connection, &table).await })
+            Box::pin(
+                async move { metadata::fetch_outbound_foreign_keys(&mut SqlxCatalog::new(connection), &table).await },
+            )
         })
         .await
     }
@@ -451,7 +508,9 @@ impl Connection for SqliteConnection {
     ) -> Result<Vec<InboundForeignKey>, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_inbound_foreign_keys(connection, &table).await })
+            Box::pin(
+                async move { metadata::fetch_inbound_foreign_keys(&mut SqlxCatalog::new(connection), &table).await },
+            )
         })
         .await
     }
@@ -463,7 +522,7 @@ impl Connection for SqliteConnection {
     ) -> Result<TableDefinition, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::fetch_table_definition(connection, &table).await })
+            Box::pin(async move { metadata::fetch_table_definition(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -471,7 +530,7 @@ impl Connection for SqliteConnection {
     async fn row_identity(&self, table: &TableRef, options: CallOptions) -> Result<RowIdentity, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::row_identity(connection, &table).await })
+            Box::pin(async move { metadata::row_identity(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -479,7 +538,7 @@ impl Connection for SqliteConnection {
     async fn table_estimate(&self, table: &TableRef, options: CallOptions) -> Result<TableEstimate, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::table_estimate(connection, &table).await })
+            Box::pin(async move { metadata::table_estimate(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -487,7 +546,15 @@ impl Connection for SqliteConnection {
     async fn table_info(&self, table: &TableRef, options: CallOptions) -> Result<TableInfo, DriverError> {
         let table = table.clone();
         self.read_catalog(options, move |connection| {
-            Box::pin(async move { metadata::table_info(connection, &table).await })
+            Box::pin(async move { metadata::table_info(&mut SqlxCatalog::new(connection), &table).await })
+        })
+        .await
+    }
+
+    async fn table_storage(&self, table: &TableRef, options: CallOptions) -> Result<TableStorage, DriverError> {
+        let table = table.clone();
+        self.read_catalog(options, move |connection| {
+            Box::pin(async move { metadata::table_storage(&mut SqlxCatalog::new(connection), &table).await })
         })
         .await
     }
@@ -554,33 +621,57 @@ impl Connection for SqliteConnection {
     ) -> Result<StreamSummary, DriverError> {
         self.ensure_open()?;
         // Read-only at open, so user SQL that writes is refused by
-        // SQLite itself for the whole read.
-        let connection = self.open_standalone(&options).await?;
+        // SQLite itself for the whole read. A read stopped before it
+        // starts opens nothing. One stopped during the open answers at
+        // once and leaves the open running, and the close waits for it,
+        // so no half-made connection is dropped with its file open.
+        refuse_stopped(&options)?;
+        let (standalone, close) = SqliteStandalone::opening(open_standalone(
+            self.options(true),
+            self.access.clone(),
+            self.path.clone(),
+            StandaloneUse::Read,
+        ));
         let flag = InterruptFlag::new();
         let stop = Arc::new(SqliteStop::new(flag.clone()));
         let lock_timeout = self.settings.lock_timeout;
         let read = read.clone();
         let streamed = self
             .calls
-            .run_read(
+            .run_read_then_close(
                 options,
-                SqliteStandalone::new(connection),
+                standalone,
                 stop,
-                move |mut held, _request| async move {
+                move |held, request| async move {
                     let mut sink = sink;
-                    let result = match flag.install(held.connection(), lock_timeout).await {
-                        Ok(()) => match &read {
-                            ReadStatement::Generated(statement) => {
-                                run_bound(held.connection(), statement, sink.as_mut()).await
-                            }
-                            ReadStatement::User(sql) => {
-                                read_user_sql(held.connection(), &flag, lock_timeout, sql.as_str(), sink.as_mut()).await
-                            }
+                    // A stop during the open answers at once: the open goes on, and the close waits for it.
+                    let opened = tokio::select! {
+                        biased;
+                        opened = held.connection() => opened,
+                        () = request.requested() => Err(stopped_before_running(request.reason())),
+                    };
+                    let result = match opened {
+                        // A statement too short for the progress handler would run to its end and read as done.
+                        Ok(_) if request.is_requested() => Err(stopped_before_running(request.reason())),
+                        Ok(mut connection) => match flag.install(&mut connection, lock_timeout).await {
+                            Ok(()) => match &read {
+                                ReadStatement::Generated(statement) => {
+                                    run_bound(&mut connection, statement, sink.as_mut()).await
+                                }
+                                ReadStatement::User(sql) => {
+                                    read_user_sql(&mut connection, &flag, lock_timeout, sql.as_str(), sink.as_mut())
+                                        .await
+                                }
+                            },
+                            Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     };
+                    // The close waits on a statement still stepping for a sink that went away; the flag stops it.
+                    flag.raise();
                     (held, result)
                 },
+                close,
             )
             .await?;
         // The sink stopped reading, so the read did not run to its end.
@@ -637,6 +728,7 @@ impl Connection for SqliteConnection {
         self.ensure_open()?;
         let session = SqliteEditorSession::open(
             &self.options(self.settings.read_only),
+            &self.access,
             &self.path,
             options,
             &self.liveness,
@@ -673,7 +765,7 @@ mod tests {
         let options = SqliteConnectOptions::new()
             .filename(directory.path().join("snapshot.sqlite3"))
             .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await

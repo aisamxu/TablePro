@@ -253,7 +253,7 @@ impl SqlDialect for DuckDbDialect {
         let name = self.quote_identifier(&column.name);
         match column.column_type.read_form {
             ReadForm::ServerText | ReadForm::ServerNumeric => format!("CAST({name} AS VARCHAR) AS {name}"),
-            ReadForm::Native => name,
+            ReadForm::Native | ReadForm::Rounded => name,
         }
     }
 
@@ -296,7 +296,7 @@ fn needs_cast(column: &ColumnType) -> bool {
                 | ColumnKind::Float(_)
                 | ColumnKind::Text { .. }
                 | ColumnKind::Bytes { .. }
-                | ColumnKind::Interval
+                | ColumnKind::Interval(_)
         )
 }
 

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -10,6 +11,7 @@ using TablePro.App.Model;
 using TablePro.App.Services;
 using TablePro.DataGrid;
 using TablePro.Editor;
+using TablePro.Graphics;
 using TablePro.Interop;
 
 namespace TablePro.App.Views;
@@ -64,7 +66,7 @@ public sealed partial class DiagramTabView : UserControl, IPaneContent, IDiagram
         Scroller.SizeChanged += (_, _) => OpenAtItsZoom();
         AttachSurfaceInput();
         Loaded += (_, _) => ApplyColors();
-        ActualThemeChanged += (_, _) => DispatcherQueue.TryEnqueue(ApplyColors);
+        ActualThemeChanged += (_, _) => DispatcherQueue.TryEnqueueUi(ApplyColors);
         ShowZoom();
     }
 
@@ -392,7 +394,7 @@ public sealed partial class DiagramTabView : UserControl, IPaneContent, IDiagram
             96 * scale, 96 * scale,
             pixels.ToArray());
         await encoder.FlushAsync();
-        await System.IO.File.WriteAllBytesAsync(path, StreamToBytes(stream));
+        await SaveExportAsync(path, StreamToBytes(stream));
     }
 
     private async void OnExportSvg(object sender, RoutedEventArgs e)
@@ -409,8 +411,19 @@ public sealed partial class DiagramTabView : UserControl, IPaneContent, IDiagram
         }
 
         var picture = TakePicture(layout);
-        var svg = DiagramSvg.Write(picture);
-        await System.IO.File.WriteAllTextAsync(path, svg);
+        await SaveExportAsync(path, Encoding.UTF8.GetBytes(DiagramSvg.Write(picture)));
+    }
+
+    private async Task SaveExportAsync(string path, byte[] bytes)
+    {
+        try
+        {
+            await Task.Run(() => HeldFile.Retry(() => File.WriteAllBytes(path, bytes)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            await FileDialogs.ShowSaveFailedAsync(this, path, exception.Message);
+        }
     }
 
     private async Task<string?> PickExportFileAsync(XamlRoot root, string extension, string filterName, string filterExt)

@@ -21,6 +21,8 @@ struct StubCatalog: SQLCompletionCatalog {
     // Runs where the provider reads the table list, which is where the request runs.
     var onTableRead: (@Sendable () -> Void)?
     let keyReads = KeyReads()
+    // Each table whose columns were asked for, as `schema.table`.
+    let columnReads = KeyReads()
 
     final class KeyReads: @unchecked Sendable {
         private let lock = NSLock()
@@ -62,7 +64,8 @@ struct StubCatalog: SQLCompletionCatalog {
     }
 
     func columnCompletionItems(for tableName: String, schema: String?) -> [SQLCompletionItem] {
-        (columns[tableName.lowercased()] ?? []).map { SQLCompletionItem.column($0, dataType: nil, tableName: tableName) }
+        columnReads.record("\(schema ?? "").\(tableName)")
+        return (columns[tableName.lowercased()] ?? []).map { SQLCompletionItem.column($0, dataType: nil, tableName: tableName) }
     }
 
     func tableCompletionItems() -> [SQLCompletionItem] {
@@ -141,6 +144,57 @@ struct SQLCompletionProviderCatalogTests {
         #expect(Set(session.items.map(\.label)) == ["id", "total", "status"])
     }
 
+    // MySQL reads `@u.2` as one user variable, so its dot qualifies nothing and no column replaces its end.
+    @Test("Nothing completes inside a MySQL user variable")
+    func userVariableCompletesNothing() async {
+        let provider = SQLCompletionProvider(
+            catalog: StubCatalog(tables: ["users"], columns: ["users": ["id", "name"]]),
+            grammar: .engine("MySQL"),
+            vocabulary: .generic
+        )
+        for marked in ["SELECT @u.2| FROM users u", "SELECT @u.| FROM users u", "SELECT @| FROM users u"] {
+            let marker = (marked as NSString).range(of: "|")
+            let text = (marked as NSString).replacingCharacters(in: marker, with: "")
+            let session = await provider.completionSession(text: text, cursorPosition: marker.location)
+            #expect(session.items.isEmpty, "\(marked)")
+        }
+        let column = await provider.completionSession(text: "SELECT u. FROM users u", cursorPosition: 9)
+        #expect(Set(column.items.map(\.label)) == ["id", "name"])
+        let system = await provider.completionSession(text: "SELECT @@session.", cursorPosition: 17)
+        #expect(system.context.isInsideUserVariable == false)
+    }
+
+    // `FROM app.order a` names a table since MySQL and PostgreSQL read a keyword after a qualifier as a name.
+    @Test("An alias reads its own table's schema when two tables share a name")
+    func aliasReadsItsOwnSchema() async {
+        let catalog = StubCatalog(tables: ["order"], columns: ["order": ["id"]])
+        let provider = SQLCompletionProvider(catalog: catalog, grammar: .engine("PostgreSQL"), vocabulary: .generic)
+        let text = "SELECT b. FROM archive.order a JOIN live.order b ON true"
+        let session = await provider.completionSession(text: text, cursorPosition: 9)
+        #expect(Set(session.items.map(\.label)) == ["id"])
+        #expect(catalog.columnReads.all == ["live.order"])
+    }
+
+    @Test("A table's own name reads the schema of the reference no alias renames")
+    func nameReadsTheUnaliasedSchema() async {
+        let catalog = StubCatalog(tables: ["orders"], columns: ["orders": ["id"]])
+        let provider = SQLCompletionProvider(catalog: catalog, grammar: .engine("PostgreSQL"), vocabulary: .generic)
+        let text = "SELECT orders. FROM archive.orders AS o JOIN live.orders ON true"
+        let session = await provider.completionSession(text: text, cursorPosition: 14)
+        #expect(Set(session.items.map(\.label)) == ["id"])
+        #expect(catalog.columnReads.all == ["live.orders"])
+    }
+
+    @Test("A table's name and schema come from the same reference")
+    func nameAndSchemaFromOneReference() async {
+        let catalog = StubCatalog(tables: ["Orders", "orders"], columns: ["orders": ["id"]])
+        let provider = SQLCompletionProvider(catalog: catalog, grammar: .engine("PostgreSQL"), vocabulary: .generic)
+        let text = "SELECT orders. FROM archive.\"Orders\" AS o JOIN live.orders ON true"
+        let session = await provider.completionSession(text: text, cursorPosition: 14)
+        #expect(Set(session.items.map(\.label)) == ["id"])
+        #expect(catalog.columnReads.all == ["live.orders"])
+    }
+
     @Test("A database and a dot offer its schemas")
     func databaseDotOffersSchemas() async {
         let catalog = StubCatalog(
@@ -203,6 +257,38 @@ struct SQLCompletionProviderCatalogTests {
         let session = await provider.completionSession(text: text, cursorPosition: (text as NSString).length)
         #expect(session.items.isEmpty)
         #expect(session.context.isInsideString)
+    }
+
+    @Test(
+        "A number offers no name it is only a part of",
+        arguments: ["SELECT * FROM orders LIMIT 1", "SELECT * FROM orders WHERE id = 1", "SELECT 1"],
+        [false, true]
+    )
+    func numberOffersNothing(text: String, indexesTables: Bool) async {
+        let provider = SQLCompletionProvider(
+            catalog: StubCatalog(tables: ["orders", "sales1"], columns: ["orders": ["id", "line1"]], indexesTables: indexesTables),
+            grammar: .engine("MySQL"),
+            vocabulary: .generic
+        )
+        let session = await provider.completionSession(text: text, cursorPosition: (text as NSString).length)
+        #expect(session.items.isEmpty, "\(session.items.map(\.label))")
+        #expect(provider.filterAndRank([.table("sales1")], prefix: "1", context: session.context).isEmpty)
+    }
+
+    @Test("A name that starts with the digits still completes, and a table slot matches digits anywhere")
+    func digitsStillFindNames() async {
+        let provider = SQLCompletionProvider(
+            catalog: StubCatalog(tables: ["orders", "sales_2024"], columns: ["orders": ["2019", "total"]]),
+            grammar: .engine("MySQL"),
+            vocabulary: .generic
+        )
+        let column = "SELECT * FROM orders WHERE 20"
+        let columns = await provider.completionSession(text: column, cursorPosition: (column as NSString).length)
+        #expect(columns.items.map(\.label) == ["2019"])
+
+        let table = "SELECT * FROM 2024"
+        let tables = await provider.completionSession(text: table, cursorPosition: (table as NSString).length)
+        #expect(tables.items.contains { $0.label == "sales_2024" })
     }
 
     @Test("A quoted name with a space ranks on the whole name")

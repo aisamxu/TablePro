@@ -4,7 +4,9 @@
 //
 
 import Foundation
+import TableProMSSQLCore
 import TableProPluginKit
+import TableProSQLQuoting
 
 /// Renders one row of a result as the `(v1, v2, v3)` tuple an `INSERT` carries.
 ///
@@ -48,7 +50,14 @@ nonisolated internal struct SQLExportRowValueEncoder {
     }
 
     private let bareText: [BareText]
+    private let temporalLiterals: [SQLExportOracleTemporalLiteral?]
+    // SQL Server gives one VALUES list one type, so 0x00FF beside N'a' in a sql_variant column restores as nvarchar. A
+    // literal cast to sql_variant keeps its own base type, and sql_variant outranks every type it holds.
+    private let castsToVariant: [Bool]
+    // Where each sql_variant value's base type is in the row, by the value's own position. Empty on every other engine.
+    private let variantTypePositions: [Int: Int]
     private let databaseTypeId: String
+    private let isOracle: Bool
     private let stringLiteralPrefix: String
     private let escapeStringLiteral: (String) -> String
 
@@ -57,10 +66,16 @@ nonisolated internal struct SQLExportRowValueEncoder {
         columnTypeNames: [String],
         excludedColumnNames: Set<[UInt8]>,
         databaseTypeId: String,
+        variantTypes: SQLExportVariantTypes = .none,
+        valueTypeColumns: [Int: Int]? = nil,
         escapeStringLiteral: @escaping (String) -> String
     ) {
+        // A table's rows bring the types the export asked for by name, a statement's the ones its driver read.
+        let typePositions = valueTypeColumns ?? variantTypes.positions(in: columns)
+        variantTypePositions = typePositions
+        let added = Set(typePositions.values)
         includedColumnIndices = columns.enumerated().compactMap { index, name in
-            excludedColumnNames.contains(PluginExportSpelling.key(name)) ? nil : index
+            added.contains(index) || excludedColumnNames.contains(PluginExportSpelling.key(name)) ? nil : index
         }
         let readsBitAsNumber = SqlDialect.from(databaseTypeId: databaseTypeId) == .mysql
         bareText = includedColumnIndices.map { index in
@@ -69,7 +84,16 @@ nonisolated internal struct SQLExportRowValueEncoder {
             if readsBitAsNumber, Self.isBitType(columnTypeNames[index]) { return .unsignedInteger }
             return .never
         }
+        temporalLiterals = includedColumnIndices.map { index in
+            guard index < columnTypeNames.count else { return nil }
+            return SQLExportOracleTemporalLiteral(typeName: columnTypeNames[index], databaseTypeId: databaseTypeId)
+        }
+        let isSQLServer = databaseTypeId == "SQL Server"
+        castsToVariant = includedColumnIndices.map { index in
+            isSQLServer && index < columnTypeNames.count && MSSQLVariantValue.isVariant(typeName: columnTypeNames[index])
+        }
         self.databaseTypeId = databaseTypeId
+        isOracle = databaseTypeId == "Oracle"
         // SQL Server reads '...' in the database's code page, so 日本 in an nvarchar restored as ??, and db-lib
         // reports an nvarchar column as varchar, so the type cannot pick the columns. N'...' converts back into any
         // text column. Measured on SQL Server 2022.
@@ -105,6 +129,13 @@ nonisolated internal struct SQLExportRowValueEncoder {
                 line += "NULL"
                 continue
             }
+            let castsToVariant = castsToVariant[position] && !row[columnIndex].isNull
+            if castsToVariant { line += "CAST(" }
+            if castsToVariant, let literal = baseTypeLiteral(at: columnIndex, of: row) {
+                line += literal
+                line += " AS SQL_VARIANT)"
+                continue
+            }
             switch row[columnIndex] {
             case .null:
                 line += "NULL"
@@ -119,14 +150,39 @@ nonisolated internal struct SQLExportRowValueEncoder {
                      .unsignedInteger where Self.isUnsignedInteger(value):
                     line += value
                 default:
+                    if let literal = temporalLiterals[position]?.render(value) {
+                        line += literal
+                        continue
+                    }
+                    if isOracle, let literal = OracleTextLiteral.withoutLineBreaks(value) {
+                        line += literal
+                        continue
+                    }
                     line += stringLiteralPrefix
                     line += escapeStringLiteral(value)
                     line += "'"
                 }
             }
+            if castsToVariant { line += " AS SQL_VARIANT)" }
         }
         line += ")"
         return line
+    }
+
+    // Nil when the type did not arrive, or does not hold the value whole.
+    private func baseTypeLiteral(at columnIndex: Int, of row: [PluginCellValue]) -> String? {
+        guard let typeIndex = variantTypePositions[columnIndex], typeIndex < row.count,
+              let properties = row[typeIndex].asText, let type = MSSQLVariantType(properties: properties) else { return nil }
+        switch row[columnIndex] {
+        case .null:
+            return nil
+        case .text(let text):
+            return type.literal(for: text)
+        case .bytes(let data):
+            return type.literal(
+                forBytes: SQLExportBinaryLiteral.render(data, databaseTypeId: databaseTypeId), count: data.count
+            )
+        }
     }
 
     private static func estimatedLength(of row: [PluginCellValue], columns: [Int]) -> Int {

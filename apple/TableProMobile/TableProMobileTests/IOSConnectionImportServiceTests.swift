@@ -786,19 +786,23 @@ struct IOSConnectionImportServiceTests {
         }
     }
 
-    @Test("An unknown SSL mode imports as required, never as off")
-    func unknownSSLModeImportsRequired() async throws {
+    @Test("An unknown SSL mode waits for the person and imports as Verify Full")
+    func unknownSSLModeImportsVerifyFull() async throws {
         let bundle = try ConnectionBundle(appVersion: "Tests", connections: [
             BundleConnection(ref: "c1", settings: settings(ssl: ExportableSSLConfig(mode: "strict-ish")))
         ])
         let preview = try await analyzed(bundle)
-        #expect(preview.connections.first?.warnings.isEmpty == false)
+        let row = try #require(preview.connections.first)
+        #expect(!row.warnings.isEmpty)
+        var selection = ImportSelection.defaults(for: preview)
+        #expect(selection.resolution(for: row.ref) == nil)
 
-        await apply(preview)
+        selection.setSelected(true, connection: row.ref, in: preview)
+        await apply(preview, selection)
 
         let connection = try #require(appState.connections.first)
         #expect(connection.sslEnabled)
-        #expect(connection.sslConfiguration?.mode == .require)
+        #expect(connection.sslConfiguration?.mode == .verifyFull)
     }
 
     @Test("A disabled SSL mode imports with SSL off")
@@ -1013,6 +1017,37 @@ struct IOSConnectionImportServiceTests {
         #expect(config.authMethod == .sshAgent)
         let hop = try #require(config.jumpHosts.first)
         #expect(hop.macAuthMethod == .sshAgent)
+    }
+
+    // MARK: - Picking rows
+
+    @Test("Picking rows in the review writes only what changed, and a query keeps its choice while its connection is out")
+    func pickingRowsInTheReview() async throws {
+        var builder = ConnectionBundleBuilder(appVersion: "Tests")
+        builder.addConnection(settings(), ref: "c1")
+        builder.addConnection(settings(name: "Reports", host: "reports.example.com"), ref: "c2")
+        let query = builder.addSavedQuery(name: "Daily active users", sql: "select 1", keyword: nil, connection: "c1")
+        let preview = try await analyzed(try builder.build())
+        let orders = MobileConnectionImportSheet.ImportRowID.connection(try ref(of: "Orders", in: preview))
+        let reports = MobileConnectionImportSheet.ImportRowID.connection(try ref(of: "Reports", in: preview))
+        let users = MobileConnectionImportSheet.ImportRowID.query(query)
+        var review = MobileConnectionImportSheet.Review(preview: preview, selection: .defaults(for: preview))
+        func picked() -> Set<MobileConnectionImportSheet.ImportRowID> {
+            review.pickedRows(review.plan(targetProjectId: nil).queryStatuses)
+        }
+        #expect(picked() == [orders, reports, users])
+
+        var shown = picked()
+        review.pick([reports, users], from: shown)
+        #expect(picked() == [reports])
+
+        shown = picked()
+        review.pick([orders, reports], from: shown)
+        #expect(picked() == [orders, reports, users])
+
+        shown = picked()
+        review.pick([orders, reports], from: shown)
+        #expect(picked() == [orders, reports])
     }
 }
 

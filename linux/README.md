@@ -1,25 +1,28 @@
 # TablePro Linux
 
-Native Linux database client, the Linux sibling of the macOS TablePro app. It builds on the shared Rust core in [`../core`](../core/ARCHITECTURE.md), which the macOS app does not use yet.
+Native Linux database client, the Linux sibling of the macOS TablePro app. It builds on the shared Rust core in [`../core`](../core/ARCHITECTURE.md).
 
 ## Status
 
-The first release is [0.1.0](https://github.com/TableProApp/TablePro/releases/tag/linux-v0.1.0). It connects to 11 engines: PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Cassandra, ScyllaDB, SQLite, DuckDB, Redis and MongoDB. [Supported servers](#supported-servers) lists the tested versions and limits. A window holds several connection sessions side by side in one tab view. Follow the [install guide](https://docs.tablepro.app/linux/install) for the PPA, COPR and Flatpak repositories. [docs/features.md](docs/features.md) lists what is built, the repository's [ROADMAP.md](../ROADMAP.md) what is not, and [docs/releasing.md](docs/releasing.md#release-criteria) the release criteria.
+The first release is [0.1.0](https://github.com/TableProApp/TablePro/releases/tag/linux-v0.1.0). It connects to 11 engines: PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Cassandra, ScyllaDB, SQLite, DuckDB, Redis and MongoDB. The next release adds libSQL and Oracle. [Supported servers](#supported-servers) lists the tested versions and limits. A window holds several connection sessions side by side in one tab view. Follow the [install guide](https://docs.tablepro.app/linux/install) for the PPA, COPR and Flatpak repositories. [docs/features.md](docs/features.md) lists what is built, the repository's [ROADMAP.md](../ROADMAP.md) what is not, and [docs/releasing.md](docs/releasing.md#release-criteria) the release criteria.
 
 ## Supported servers
 
-TablePro supports the server releases their vendors still support, and PostgreSQL back to 10. CI runs each driver's whole Docker suite on every release in the second column ([docs/testing.md](docs/testing.md#server-releases)).
+TablePro supports the server releases their vendors still support, and PostgreSQL back to 10. CI runs each driver's whole Docker suite on every release in the second column ([core/docs/testing.md](../core/docs/testing.md#server-releases)).
 
 | Engine | Tested releases | Not supported |
 |---|---|---|
 | PostgreSQL | 14, 15, 17 and 18 | 9.6 and older, which the driver refuses when it connects. 19 until it is released |
+| CockroachDB | 25.4 and 26.4 | Releases between them are not tested. A structure change cannot be undone there: each statement stays once it ran |
 | MySQL | 8.0, 8.4 and 9.7 | 8.1 to 9.6, innovation releases past end of life. 5.7 and older |
 | MariaDB | 10.11, 11.4 and 12.3 | 10.6 and older, past end of life (10.6 on 2026-07-06). Rolling releases such as 13.0 |
 | SQL Server | 2017, 2019, 2022 and 2025 | 2016 and older, past extended support (2016 on 2026-07-14) |
+| Oracle | 11.2, 18c, 21c and 23ai | 11.1 and older. Releases between the tested ones, such as 19c, are not tested. A server that sets `SQLNET.ALLOW_WEAK_CRYPTO_CLIENTS=FALSE` |
 | ClickHouse | 26.3 and 26.8 | Monthly releases between long-term ones. 25.8 and older long-term releases, past end of life (25.8 on 2026-08-29) |
 | Apache Cassandra | 4.0 and 5.0 | 3.11 and older, past end of life. 6.0 until it is released |
 | ScyllaDB | 2025.1 and 2026.1 | Feature releases between long-term ones, such as 2026.3. Enterprise 2024.1 and older, past end of life |
 | SQLite | the system library, 3.43.0 or newer | older libraries, which the driver refuses when it opens a file |
+| libSQL | libSQL server 0.24 | Turso's hosted service, which takes the same requests and is not tested. Replicas synced into a local file |
 | DuckDB | 2.0.1, compiled into the app ([ADR 0031](docs/decisions/0031-duckdb-2.md)) | files a newer DuckDB wrote in a storage format 2.0.1 cannot read |
 | Redis | 7.4 and 8.10 | 7.2 and older, past end of life. Cluster and Sentinel deployments. Valkey answers the same commands and is not tested |
 | MongoDB | 7.0 and 8.0 | 6.0 and older, past end of life (6.0 on 2025-07-31). Minor releases between major ones, such as 8.2, are not tested. A sharded cluster is reached through `mongos` and is not tested |
@@ -29,7 +32,7 @@ TablePro supports the server releases their vendors still support, and PostgreSQ
 - MariaDB 11.8, PostgreSQL 16 and Cassandra 4.1 are supported between the tested releases, which bound them.
 - PostgreSQL 10 to 13 are past end of life and work: CI checks every catalog read, a row save and connecting on them, not the whole suite.
 
-Redshift, CockroachDB, TiDB, OceanBase and Databend are untested on Linux. PostgreSQL or MySQL protocol compatibility, or importing a connection from another app, does not establish support. Add a product here only after connect, catalog, read and write tests against that product pass on Linux.
+Redshift, TiDB, OceanBase and Databend are untested on Linux. PostgreSQL or MySQL protocol compatibility, or importing a connection from another app, does not establish support. Add a product here only after connect, catalog, read and write tests against that product pass on Linux.
 
 ## Known limits
 
@@ -130,7 +133,7 @@ Besides the usage data below, TablePro makes no network requests of its own unti
 | GUI toolkit | GTK 4, libadwaita, GtkSourceView and GLib at the GNOME 50 floor ([ADR 0015](docs/decisions/0015-gnome-50-platform-floor.md)) |
 | App architecture | gtk-rs subclasses with composite templates ([ADR 0012](docs/decisions/0012-window-per-session.md)), several connection sessions to a window ([ADR 0028](docs/decisions/0028-sessions-share-a-window.md)) |
 | Async | the app's tokio runtime (`AppRuntime`) for background work, results delivered to the GLib main loop |
-| Database drivers | tokio-postgres with deadpool-postgres (PostgreSQL), sqlx 0.9 (MySQL and MariaDB, SQLite), tiberius 0.13 (SQL Server), the official `clickhouse` crate, scylla 1.9 (Cassandra and ScyllaDB), redis 1.7 (Redis), mongodb 3.9 (MongoDB) and the `duckdb` crate with DuckDB compiled in, all from crates.io ([ADR 0016](docs/decisions/0016-driver-contract-v2.md)) |
+| Database drivers | tokio-postgres with deadpool-postgres (PostgreSQL), sqlx 0.9 (MySQL and MariaDB, SQLite), tiberius 0.13 (SQL Server), our fork of Oracle's `oracledb` crate, a beta (Oracle, [ADR 0153](../core/docs/decisions/0153-oracle-11-2-through-a-fork-we-keep.md)), the official `clickhouse` crate, scylla 1.9 (Cassandra and ScyllaDB), redis 1.7 (Redis), the app's own Hrana client over hyper (libSQL), mongodb 3.9 (MongoDB) and the `duckdb` crate with DuckDB compiled in, all but Oracle's from crates.io ([ADR 0016](docs/decisions/0016-driver-contract-v2.md)) |
 | SSH | the system OpenSSH client ([ADR 0013](docs/decisions/0013-openssh-client-transport.md)) |
 | TLS | rustls with aws-lc-rs as the only crypto provider ([ADR 0009](docs/decisions/0009-crypto-provider-and-sources.md)) |
 | Secrets | oo7: the Secret portal inside Flatpak, the Secret Service over D-Bus on the host ([ADR 0004](docs/decisions/0004-libsecret-secret-storage.md)) |
@@ -153,13 +156,13 @@ System dependencies:
 
 ```bash
 # Ubuntu 26.04 and 26.10
-sudo apt install -y build-essential pkgconf meson ninja-build gettext desktop-file-utils appstream libglib2.0-bin libxml2-utils libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libsqlite3-dev libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev openssh-client
+sudo apt install -y build-essential pkgconf meson ninja-build gettext desktop-file-utils appstream libglib2.0-bin libxml2-utils libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libkrb5-dev liblcms2-dev libseccomp-dev clang libclang-dev openssh-client
 
 # Fedora 44 and 45
-sudo dnf install -y gcc gcc-c++ pkgconf meson ninja-build gettext desktop-file-utils appstream glib2-devel libxml2 gtk4-devel libadwaita-devel gtksourceview5-devel sqlite-devel krb5-devel lcms2-devel libseccomp-devel clang-devel openssh-clients
+sudo dnf install -y gcc gcc-c++ pkgconf meson ninja-build gettext desktop-file-utils appstream glib2-devel libxml2 gtk4-devel libadwaita-devel gtksourceview5-devel krb5-devel lcms2-devel libseccomp-devel clang-devel openssh-clients
 
 # Arch (not covered by CI)
-sudo pacman -S --needed base-devel pkgconf meson ninja gettext desktop-file-utils appstream libxml2 gtk4 libadwaita gtksourceview5 sqlite krb5 lcms2 libseccomp clang openssh
+sudo pacman -S --needed base-devel pkgconf meson ninja gettext desktop-file-utils appstream libxml2 gtk4 libadwaita gtksourceview5 krb5 lcms2 libseccomp clang openssh
 ```
 
 The Ubuntu list is the .deb's build dependencies in `build-aux/debian/control` and the Fedora list the RPM's in `build-aux/rpm/tablepro.spec`, less the ones only their tests need. CI builds both.
@@ -179,11 +182,10 @@ sudo dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon adwaita-icon
 ```
 
 Check the installed versions against the floors in
-[ADR 0015](docs/decisions/0015-gnome-50-platform-floor.md). SQLite needs
-3.46 or later.
+[ADR 0015](docs/decisions/0015-gnome-50-platform-floor.md).
 
 ```bash
-pkg-config --modversion gtk4 libadwaita-1 gtksourceview-5 glib-2.0 sqlite3
+pkg-config --modversion gtk4 libadwaita-1 gtksourceview-5 glib-2.0
 ```
 
 Install Rust with [rustup](https://rustup.rs). `rust-toolchain.toml` pins
@@ -212,15 +214,13 @@ metainfo, the GSettings schema, the icons and the man page. See
 
 Before pushing, run the [fast-job commands](CONTRIBUTING.md#fast-job-commands). [docs/testing.md](docs/testing.md) describes the test suites, including the ones that need Docker.
 
-`libsqlite3-dev` is there because the SQLite driver and the query history
-link the system SQLite through sqlx's `sqlite-unbundled` feature rather
-than compiling a second copy into the binary. `libclang-dev` lets
-`libsqlite3-sys` run bindgen against the installed `sqlite3.h`.
-
 `libseccomp-dev` and `liblcms2-dev` are there for glycin, which decodes
 the picture of a binary value in Row Details in a sandbox
 ([ADR 0029](docs/decisions/0029-images-decode-in-glycin.md)). At run time
 it needs the glycin loaders, which GNOME installs.
+
+SQLite is not in the list: the app compiles its own, SQLCipher, which also
+reads encrypted files ([core ADR 0150](../core/docs/decisions/0150-linux-and-windows-link-sqlcipher.md)).
 
 A C++ compiler is there for DuckDB, which the `duckdb` crate compiles
 from its own sources: `build-essential` brings g++ on Ubuntu, `gcc-c++`
@@ -228,10 +228,9 @@ on Fedora. The first build of it takes several minutes.
 
 `libkrb5-dev` is there for the app's default `kerberos` feature: SQL
 Server Windows integrated auth links MIT Kerberos and runs bindgen against
-its headers. `meson setup _build -Dkerberos=false`, or
-`cargo build -p tablepro --no-default-features`, leaves it out, and the
-connect dialog then hides Windows (Kerberos). clang and libclang stay
-either way, for the SQLite bindings.
+its headers, which needs `libclang-dev`. `meson setup _build -Dkerberos=false`,
+or `cargo build -p tablepro --no-default-features`, leaves it out, and the
+connect dialog then hides Windows (Kerberos).
 
 ## Flatpak
 
@@ -454,8 +453,9 @@ well as with TablePro:
 | PostgreSQL | `pg_dump` plain format, INSERTs instead of COPY | `psql -v ON_ERROR_STOP=1 -f file.sql` | Owners, grants, policies, rules, publications, event triggers, foreign tables; the rows of extension configuration tables |
 | MySQL, MariaDB | `mysqldump`, with its `SET` header and `DELIMITER ;;` blocks | `mysql db < file.sql` | Events; FEDERATED and CONNECT tables, whose rows are another server's; `DEFINER` clauses, so the account that loads the file owns the objects |
 | SQL Server | SSMS's Generate Scripts, a `GO` after each batch | `sqlcmd -b -i file.sql` | CLR and encrypted modules, which have no SQL to write; the indexes of indexed views; system versioning, so a temporal table and its history load as ordinary tables with their period times |
+| Oracle | A SQL*Plus script, a `/` after each PL/SQL block | `sqlplus user@//host:1521/service @file.sql`, after the `SET DEFINE OFF` that the first line of the file names | External tables, tables of objects and tables with a nested table; synonyms, grants and database links |
 | ClickHouse | `SHOW CREATE` for each table and view | `clickhouse-client < file.sql` | User-defined functions, which belong to no database; the rows a materialized view without `TO` keeps itself, so it fills again only from new rows |
-| SQLite | `sqlite3 .dump` | `sqlite3 new.db < file.sql` | |
+| SQLite, libSQL | `sqlite3 .dump` | `sqlite3 new.db < file.sql` | |
 | DuckDB | `EXPORT DATABASE`, in one file | `duckdb new.duckdb < file.sql` | |
 
 Tables are read one after another, each in a read-only transaction of
@@ -468,8 +468,9 @@ ScyllaDB have no SQL dump; use `redis-cli --rdb`, `mongodump` or
 **Main menu → Import SQL File…** runs a `.sql` or `.sql.gz` file on the
 connection, on a session of its own so what the file sets stays there.
 The file is read as it runs, so its size does not matter. It is split
-as the engine's client splits it: at `;`, at a MySQL `DELIMITER`, and at
-SQL Server `GO` lines, a `GO 3` batch running three times. Files from
+as the engine's client splits it: at `;`, at a MySQL `DELIMITER`, at a
+line with only `/` after an Oracle PL/SQL block, and at SQL Server `GO`
+lines, a `GO 3` batch running three times. Files from
 `pg_dump` load too: their `COPY ... FROM stdin` rows go through
 PostgreSQL's copy protocol as psql sends them, text or CSV, and the
 `\restrict` and `\unrestrict` lines that only psql reads are passed
@@ -480,13 +481,13 @@ line.
   `psql -v ON_ERROR_STOP=1`. Off, the rest of the file runs and the
   summary lists each failure with its line; Copy Details copies them with
   their statements.
-- **Run as One Transaction** is offered on PostgreSQL, SQL Server, SQLite
-  and DuckDB, whose CREATE and DROP roll back: a failure or Stop then
+- **Run as One Transaction** is offered on PostgreSQL, SQL Server, SQLite,
+  libSQL and DuckDB, whose CREATE and DROP roll back: a failure or Stop then
   undoes everything the file did. The file's own `BEGIN` and `COMMIT`
   are passed over inside it, and a `ROLLBACK`, or a SQL Server batch that
   holds a `COMMIT` or `ROLLBACK`, stops the import before it runs. MySQL,
-  MariaDB and ClickHouse commit each statement as it runs, so what ran
-  before a failure stays.
+  MariaDB, Oracle and ClickHouse commit each statement as it runs, so what
+  ran before a failure stays.
 - On Safe Mode Read-Only, Import SQL File is off. On Confirm
   Writes, the import dialog is the one question for the whole file.
 - A file must be UTF-8. A MySQL dump of binary columns made without
@@ -517,13 +518,13 @@ worth knowing:
   or a CNAME usually does not.
 
 Under Flatpak the app brings its own Kerberos configuration and reads
-tickets from the KCM cache. [Kerberos inside Flatpak](docs/drivers/sql-server.md#kerberos-inside-flatpak)
+tickets from the KCM cache. [Kerberos inside Flatpak](../core/docs/drivers/sql-server.md#kerberos-inside-flatpak)
 says where the realm, the KDC and the tickets come from there.
 
 ## SQL Server with strict encryption
 
 A server set to Force Strict Encryption takes only TDS 8.0 logins, which
-start with TLS. Pick **Encryption → Strict** in the connect dialog. It
+start with TLS. Pick **Network → Encryption → Strict** in the connect dialog. It
 needs SQL Server 2022 or later on Windows, or 2025 or later on Linux, and
 checks the server's certificate as Verify full does, so a self-signed
 certificate works once you choose it as the connection's CA certificate.
@@ -545,21 +546,21 @@ Each request bills to your own account with that provider. The key is kept in th
 
 **Suggest While Typing**, off by default, asks for a completion when you pause at the end of a line and shows it dimmed after the cursor: Tab accepts it, Escape or typing on drops it. Each pause sends the text around the cursor.
 
-Each connection's **AI Assistant** setting, under Options in its connect dialog, decides what leaves it:
+Each connection's **AI Assistant** setting, on the Safety page of its connect dialog, decides what leaves it:
 
 | Setting | The assistant |
 |---|---|
 | Ask Each Time, the default | asks before its first request in a window, naming the provider and its address; the answer lasts until the window disconnects |
 | Allow | sends without asking |
-| Never | sends nothing from the connection: not its structure, its SQL or a question asked beside it |
+| Never | sends nothing from the connection: not its structure, its SQL or a question asked beside it. MCP clients and the `tablepro` command don't see the connection either |
 
 The assistant reads no rows: the structure comes from the catalog, and a statement it writes runs only when you run it, under the connection's Safe Mode. What leaves the computer is what you type, the SQL it acts on, that structure, and for **Fix with AI** the server's error message, which can quote a value.
 
 ## MCP server
 
-MCP clients on this computer, such as Claude Code, can use your saved connections through TablePro ([ADR 0022](docs/decisions/0022-ai-assistant-and-mcp-server.md)). The server is off until you turn on **Preferences > MCP > Enable MCP Server**, and runs while TablePro is open. It listens on `127.0.0.1` only, on port 23508 unless you change it there, and answers only programs running as your user: another account on the computer is refused even with the access token.
+MCP clients on this computer, such as Claude Code, can use your saved connections through TablePro ([ADR 0022](docs/decisions/0022-ai-assistant-and-mcp-server.md)). The server is off until you turn on **Preferences > AI > Enable MCP Server**, and runs while TablePro is open. It listens on `127.0.0.1` only, on port 23508 unless you change it there, and answers only programs running as your user: another account on the computer is refused even with the access token.
 
-**Clients** on that page lists the clients TablePro knows, the ones set up or found on this computer first, each with its state, such as Not set up, Set up, or set up with an old access token:
+**MCP Clients** on that page lists the clients TablePro knows, the ones set up or found on this computer first, each with its state, such as Not set up, Set up, or set up with an old access token:
 
 - **Install** and **Update** write TablePro's entry into the client's own configuration file and keep the rest of it, comments included. **Update** changes only what TablePro sets in its entry and keeps your other settings there. The file as it was is kept beside it as `<file>.tablepro-backup`, and a file that holds the token is readable only by you.
 - Claude Code is set up through its own `claude mcp add` command, which TablePro runs without a shell. The Flatpak cannot start it, so there you copy the command instead.
@@ -577,15 +578,17 @@ claude mcp add --scope user --transport http tablepro http://127.0.0.1:23508/mcp
 
 **Regenerate Access Token** on that page, with the server on or off, turns the old token away from the next request. While the server runs, the clients set up with the old token show **Update**.
 
-Each connection's **External Clients** level, under Options in its connect dialog, decides what a client may do there:
+Each connection's **MCP Clients** level, on the Safety page of its connect dialog, decides what a client may do there:
 
 | Level | A client |
 |---|---|
 | Blocked | does not see the connection |
-| Read Only, the default | reads the schema and the data |
+| Read-Only, the default | reads the schema and the data |
 | Read & Write | also writes, each statement after you approve it |
 
-Read Only stops statements that write. A function the connection's login may call that reads files on the server still runs, so give such a connection a login without that privilege.
+Two settings hide a connection from clients and from the `tablepro` command: **MCP Clients** on **Blocked**, and **AI Assistant** on **Never**. The other **AI Assistant** choices are for the assistant alone, and a client is not asked about under **Ask Each Time**.
+
+Read-Only stops statements that write. A function the connection's login may call that reads files on the server still runs, so give such a connection a login without that privilege.
 
 A client works on a connection open in a TablePro window; its `connect` tool opens one there, and anything the connect needs, such as a password, is asked in that window. A read runs on a read-only connection. A write runs one statement per call, never under Safe Mode Read-Only, and only after you click **Run** in Safe Mode's dialog in the connection's window, whatever the Safe Mode level. What a client runs with `execute_query` goes into the query history as the editor's runs do.
 
@@ -593,7 +596,7 @@ The 11 tools are `list_connections`, `connect`, `list_databases`, `list_schemas`
 
 ## TablePro account
 
-TablePro for Linux is licensed as the macOS app is: the same plans and accounts, and a license covers 3 devices at a time, Mac or Linux. Signing in uses your plan on this computer; everything else works without an account ([ADR 0038](docs/decisions/0038-account-page-and-license-ask.md), [ADR 0042](docs/decisions/0042-account-page-lists-this-platforms-features.md)).
+TablePro for Linux is licensed as the macOS app is: the same plans and accounts, and a license covers 3 devices at a time. Signing in uses your plan on this computer; everything else works without an account ([ADR 0038](docs/decisions/0038-account-page-and-license-ask.md), [ADR 0042](docs/decisions/0042-account-page-lists-this-platforms-features.md)).
 
 **Preferences > Account > Sign In** opens `account.tablepro.app` in your browser, which sends you back to TablePro once you approve. The page lists your plan, your devices with **Remove**, and your teams. A computer that never reaches the internet imports an offline file made for the Machine ID the page shows. What is sent, and when: [Privacy](#privacy).
 
@@ -608,10 +611,10 @@ From the 30th day you use TablePro without a license, a toast asks whether you w
 | The work left, for Linux, Windows and the core | [ROADMAP.md](../ROADMAP.md) |
 | The 0.1.0 release criteria | [docs/releasing.md](docs/releasing.md#release-criteria) |
 | Contributing: dev workflow, lint, commits, PRs | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| **Adding a database driver** | [docs/adding-drivers.md](docs/adding-drivers.md) |
+| **Adding a database driver** | [core/docs/adding-drivers.md](../core/docs/adding-drivers.md) |
 | State management: windows, sessions, background work | [docs/state-management.md](docs/state-management.md) |
 | Persistence: secrets, settings, files | [docs/storage.md](docs/storage.md) |
-| Error handling conventions | [docs/error-handling.md](docs/error-handling.md) |
+| Error handling conventions | [core/docs/error-handling.md](../core/docs/error-handling.md) |
 | Testing conventions and suites | [docs/testing.md](docs/testing.md) |
 | Saved passwords, SSH, Kerberos, logs and crash reports, for users | [docs/troubleshooting.md](docs/troubleshooting.md) |
 | Release setup, releases and packaging fixes | [docs/releasing.md](docs/releasing.md) |

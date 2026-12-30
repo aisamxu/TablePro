@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,16 +9,20 @@ use tokio_util::sync::CancellationToken;
 use crate::call_options::CallOptions;
 use crate::editor_session::{EditorSession, EditorSessionState};
 use crate::error::DriverError;
+use crate::loss_phase::LossPhase;
+use crate::plan::ExplainVariant;
 use crate::read_only_refusal::ReadOnlyRefusal;
 use crate::result_event::ResultEvent;
 use crate::result_sink::{ResultSink, SinkFlow};
 use crate::run_options::{RunOptions, ScriptPart};
+use crate::sql_syntax::may_last_unanswered;
 use crate::transaction_state::TransactionState;
 use crate::user_sql::UserSql;
 
 use super::budget::{Kept, ScriptRun, room_after};
 use super::collector::BatchCollector;
 use super::entry::{AfterRun, ScriptBatchReport, ScriptEntry, Verdict, continues};
+use super::session_hold::SessionHold;
 use super::store::ScriptResultStore;
 
 /// Whether the caller still wants the rest of the run's reports.
@@ -35,22 +40,19 @@ pub trait BatchReporter: Send {
     fn report<'a>(&'a mut self, report: ScriptBatchReport) -> Pin<Box<dyn Future<Output = ReportFlow> + Send + 'a>>;
 }
 
-/// Send each batch in turn, reporting each one as it ends. `transaction`
-/// is where the session's transaction stood before the run. Rows go to
-/// `store`; the reports point at each set by its store index. The caller
-/// says the run is finished once the tab knows where it left the session.
+/// Send each batch in turn, reporting each one as it ends. `held` is what
+/// earlier runs left on the session. Rows go to `store`; the reports point at
+/// each set by its store index. The caller says the run is finished once the
+/// tab knows where it left the session.
 pub async fn run_batches(
     editor: &Arc<dyn EditorSession>,
     run: &ScriptRun,
     cancel: &CancellationToken,
     store: &Arc<dyn ScriptResultStore>,
     reporter: &mut dyn BatchReporter,
-    transaction: Option<TransactionState>,
+    held: SessionHold,
 ) -> AfterRun {
-    let mut after = AfterRun {
-        transaction,
-        rollback_told: false,
-    };
+    let mut after = AfterRun { held, loss_told: false };
     let mut kept = Kept::default();
     let last_sent = run.batches.iter().rposition(|batch| !batch.refused);
     let texts: Arc<[String]> = run
@@ -83,12 +85,7 @@ pub async fn run_batches(
                 break 'batches;
             }
             let last = last_sent == Some(index) && time + 1 == repeat;
-            let part = match (std::mem::replace(&mut started, true), last) {
-                (false, true) => ScriptPart::Whole,
-                (false, false) => ScriptPart::First(texts.clone()),
-                (true, false) => ScriptPart::Middle,
-                (true, true) => ScriptPart::Last,
-            };
+            let part = script_part(std::mem::replace(&mut started, true), last, &texts);
             let script_continues = part.continues();
             let sql = UserSql::new(batch.text.as_str());
             let (room, row_limit, byte_limit) = room_after(run, kept.rows, kept.bytes);
@@ -102,23 +99,33 @@ pub async fn run_batches(
                 collector: collector.clone(),
             });
             let started = Instant::now();
-            let ran = editor.run(sql, options, sink).await;
+            let ran = match run.explain {
+                Some(variant) => editor.explain_plan(variant, sql, options, sink).await,
+                None => editor.run(sql, options, sink).await,
+            };
             let elapsed_ms = started.elapsed().as_millis();
+            // An error of the session itself, such as one still busy, comes before the server gets the text.
+            let reached_server = ran.is_ok();
             let collected = std::mem::replace(&mut *lock(&collector), BatchCollector::new(store.clone()));
             let state = editor.state();
             let lost = state == EditorSessionState::Lost;
-            let in_transaction = transaction_open(after.transaction);
-            let outcome = collected.finish(ran, state, in_transaction, batch.error_base);
+            let mut outcome = collected.finish(ran, state, &after.held, batch.error_base);
+            leave_out_prefix(&mut outcome.entries, run.explain, batch.error_base);
+            note_unknown_outcome(&mut outcome.entries, run, &batch.text);
             let unsaid = outcome.transaction == Some(TransactionState::Unknown);
             unsettled = script_continues && !lost;
             // A lost session's last word describes a connection that is
             // gone, not the transaction the user had; a driver that held
             // its question back says nothing new.
             if !lost && outcome.transaction.is_some() && !(script_continues && unsaid) {
-                after.transaction = outcome.transaction;
+                after.held.transaction = outcome.transaction;
             }
-            after.rollback_told |= lost
-                && in_transaction
+            if !lost && reached_server && run.explain.is_none_or(ExplainVariant::runs_statement) {
+                after
+                    .held
+                    .sent(&batch.text, run.grammar, outcome.verdict == Verdict::Completed);
+            }
+            after.loss_told |= lost
                 && outcome
                     .entries
                     .iter()
@@ -149,6 +156,52 @@ pub async fn run_batches(
     after
 }
 
+fn script_part(started: bool, last: bool, texts: &Arc<[String]>) -> ScriptPart {
+    match (started, last) {
+        (false, true) => ScriptPart::Whole,
+        (false, false) => ScriptPart::First(texts.clone()),
+        (true, false) => ScriptPart::Middle,
+        (true, true) => ScriptPart::Last,
+    }
+}
+
+// The server counts an error's position in the text it got, which a prefix variant starts with words the buffer does
+// not have. An error in those words is nowhere in the buffer.
+fn leave_out_prefix(entries: &mut [ScriptEntry], explain: Option<&ExplainVariant>, error_base: usize) {
+    let Some(before) = explain.map(ExplainVariant::chars_before_statement) else {
+        return;
+    };
+    for entry in entries {
+        if let ScriptEntry::Failed { error_char, .. } = entry {
+            *error_char = error_char
+                .and_then(|at| at.checked_sub(before))
+                .filter(|at| *at >= error_base);
+        }
+    }
+}
+
+// A server that answered with an error did not do what it was asked, so only a silent loss leaves it open.
+fn note_unknown_outcome(entries: &mut [ScriptEntry], run: &ScriptRun, text: &str) {
+    if !run.explain.is_none_or(ExplainVariant::runs_statement) {
+        return;
+    }
+    for entry in entries {
+        if let ScriptEntry::Failed {
+            error,
+            lost: true,
+            in_transaction,
+            outcome_unknown,
+            ..
+        } = entry
+            && let DriverError::ConnectionLost {
+                during: LossPhase::Statement | LossPhase::Commit,
+            } = error.cause()
+        {
+            *outcome_unknown = may_last_unanswered(text, run.grammar, *in_transaction);
+        }
+    }
+}
+
 // A fresh token: a stopped script still has to know where it left the session.
 async fn settle(editor: &Arc<dyn EditorSession>, after: &mut AfterRun) {
     if editor.state() == EditorSessionState::Lost {
@@ -159,7 +212,7 @@ async fn settle(editor: &Arc<dyn EditorSession>, after: &mut AfterRun) {
         CancellationToken::new(),
     );
     if let Ok(state) = editor.transaction_state(asked).await {
-        after.transaction = Some(state);
+        after.held.transaction = Some(state);
     }
 }
 
@@ -188,19 +241,14 @@ pub(super) fn refusal(batch: usize) -> ScriptBatchReport {
             error_char: None,
             lost: false,
             in_transaction: false,
+            session_state: BTreeSet::new(),
+            outcome_unknown: false,
         }],
         verdict: Verdict::Failed,
         transaction: None,
         lost: false,
         elapsed_ms: 0,
     }
-}
-
-fn transaction_open(transaction: Option<TransactionState>) -> bool {
-    matches!(
-        transaction,
-        Some(TransactionState::InTransaction | TransactionState::Failed)
-    )
 }
 
 struct CollectingSink {

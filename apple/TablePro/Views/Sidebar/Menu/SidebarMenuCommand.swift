@@ -25,8 +25,8 @@ internal enum SidebarMenuCommand: Equatable {
     case showStructure(DatabaseTreeTableRef)
     case showERDiagram
     case copyTableNames([String])
-    case exportTables(names: Set<String>, ref: DatabaseTreeTableRef)
-    case transferTables(names: Set<String>, ref: DatabaseTreeTableRef)
+    case exportTables(targets: Set<DatabaseTreeTableRef>, ref: DatabaseTreeTableRef)
+    case transferTables(names: Set<CatalogName>, ref: DatabaseTreeTableRef)
     case importTables(formatId: String, ref: DatabaseTreeTableRef)
     case generateRows(DatabaseTreeTableRef)
     case maintenance(operation: PluginMaintenanceOperation, tableName: String, ref: DatabaseTreeTableRef)
@@ -58,6 +58,7 @@ internal enum SidebarMenuCommand: Equatable {
     case refreshHierarchicalSchema(String)
     case copyText(String)
     case showObjectSource(DatabaseObjectRef)
+    case runRoutine(DatabaseTreeRoutineRef)
     case debugRoutine(DatabaseTreeRoutineRef)
     case dropUserType(DatabaseTreeUserTypeRef)
     case renameUserType(DatabaseTreeUserTypeRef)

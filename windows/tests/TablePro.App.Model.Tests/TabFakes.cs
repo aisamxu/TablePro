@@ -92,6 +92,14 @@ internal sealed class FakeSession : ITabSession
     // A filtered read the core built ends this way, as when the server refuses a raw SQL condition or Stop is pressed.
     public QueryOutcome? FilteredReadEnds { get; set; }
 
+    // The rows a page holds when the byte limit cuts it.
+    public long? CutAfter { get; set; }
+
+    // The rows a read brings before it is stopped.
+    public long? StopsAfter { get; set; }
+
+    public QueryOutcome StoppedAs { get; set; } = new QueryOutcome.Cancelled();
+
     public FilterChoices Choices { get; set; } = new(
         [
             new FilterColumn(
@@ -252,6 +260,20 @@ internal sealed class FakeSession : ITabSession
             var ended = FakeRun.Ending(ending);
             Pages.Add(ended);
             return new TablePageRead(ended, 2, CanSeek: true, ViewSql);
+        }
+
+        if (CutAfter is { } kept)
+        {
+            var cut = FakeRun.CutForSize(kept);
+            Pages.Add(cut);
+            return new TablePageRead(cut, 2, CanSeek: true, ViewSql);
+        }
+
+        if (StopsAfter is { } arrived)
+        {
+            var stopped = FakeRun.Partial(arrived, StoppedAs);
+            Pages.Add(stopped);
+            return new TablePageRead(stopped, 2, CanSeek: true, ViewSql);
         }
 
         var page = FakeRun.Rows(Math.Clamp(RowsPicked(filter) - offset, 0, limit));
@@ -481,7 +503,9 @@ internal sealed class FakeEditor(FakeSession session) : ITabEditor
 
     public List<FakeRun> Started { get; } = [];
 
-    public bool IsLost { get; set; }
+    public IReadOnlyList<SessionStateKind> Held { get; set; } = [];
+
+    public SessionLoss? Loss { get; set; }
 
     public Gate? Disposing { get; set; }
 
@@ -566,6 +590,21 @@ internal sealed class FakeRun(IReadOnlyList<QueryEvent> events) : ITabRun
     public static FakeRun Ending(QueryOutcome outcome) => new(
     [
         new QueryEvent.Finished(outcome, TransactionState.Idle),
+    ]);
+
+    public static FakeRun Partial(long rows, QueryOutcome outcome) => new(
+    [
+        new QueryEvent.ResultSetStarted(0, Columns),
+        new QueryEvent.ResultSetFinished(0, rows, null, Truncation.Complete),
+        new QueryEvent.Finished(outcome, TransactionState.Idle),
+    ]);
+
+    public static FakeRun CutForSize(long rows) => new(
+    [
+        new QueryEvent.ResultSetStarted(0, Columns),
+        new QueryEvent.ByteLimitReached(0, rows, 256_000_000),
+        new QueryEvent.ResultSetFinished(0, rows, null, Truncation.Complete),
+        new QueryEvent.Finished(new QueryOutcome.Completed(TimeSpan.FromMilliseconds(12)), TransactionState.Idle),
     ]);
 
     public static FakeRun Script() => new(
@@ -758,7 +797,15 @@ internal sealed class FakeQueryView : IQueryTabView
 
     public void ShowRefused() => Shown.Add("refused");
 
-    public void ShowTransactionLost() => Shown.Add("transaction lost");
+    public void ShowSessionLost(SessionLoss loss) => Shown.Add("stopped, lost " + Words(loss));
+
+    public void ShowSessionLeft(string database, IReadOnlyList<SessionStateKind> kinds) =>
+        Shown.Add($"stopped, moves to {database} without {string.Join(' ', kinds)}");
+
+    public void ShowRunLost(CoreError failure, SessionLoss loss) => Shown.Add($"{failure.Code}, lost {Words(loss)}");
+
+    private static string Words(SessionLoss loss) =>
+        string.Join(' ', loss.Kinds.Select(kind => kind.ToString()).Prepend(loss.InTransaction ? "transaction" : "no transaction"));
 
     public void ShowSortedHeld(long rows) => Shown.Add($"sorted held {rows}");
 
@@ -845,7 +892,10 @@ internal sealed class FakeTableView : ITableTabView
 
     public bool? OffersSave { get; private set; }
 
-    public bool DiscardsForReload { get; set; } = true;
+    public SaveBeforeClose ReloadAnswer { get; set; } = SaveBeforeClose.DontSave;
+
+    // Whether each question before a reload offered Save.
+    public List<bool> ReloadsOfferSave { get; } = [];
 
     public bool Discards { get; set; } = true;
 
@@ -909,10 +959,11 @@ internal sealed class FakeTableView : ITableTabView
 
     public void FocusRow(int row) => Focused.Add(row);
 
-    public Task<bool> ConfirmDiscardForReloadAsync(ReloadReason reason)
+    public Task<SaveBeforeClose> AskSaveBeforeReloadAsync(ReloadReason reason, string table, bool offerSave)
     {
         ReloadsAsked.Add(reason);
-        return Task.FromResult(DiscardsForReload);
+        ReloadsOfferSave.Add(offerSave);
+        return Task.FromResult(ReloadAnswer);
     }
 
     public Task<bool> ConfirmDiscardAsync() => Task.FromResult(Discards);
@@ -928,9 +979,13 @@ internal sealed class FakeTableView : ITableTabView
         return Task.FromResult(CloseAnswer);
     }
 
+    // What happens while the question is up, as a close from elsewhere.
+    public Action? OnDeleteAsked { get; set; }
+
     public Task<bool> ConfirmDeleteAsync(string table, int rows)
     {
         DeletesAsked.Add((table, rows));
+        OnDeleteAsked?.Invoke();
         return Task.FromResult(ConfirmsDelete);
     }
 
@@ -955,6 +1010,11 @@ internal sealed class FakeTableView : ITableTabView
     public void ShowStructureFailed(CoreError failure) => StructureFailures.Add(failure);
 
     public void ShowFilterChoicesFailed(CoreError failure) => ChoicesFailures.Add(failure);
+
+    // What the last failed read offered.
+    public Func<Task>? ReadAgain { get; set; }
+
+    public void OfferReadAgain(Func<Task> readAgain) => ReadAgain = readAgain;
 
     public List<CoreError> InfoFailures { get; } = [];
 
@@ -1042,6 +1102,9 @@ internal sealed class FakeTableEditor : ITableEditor
 
     public Func<long, bool> Copies { get; set; } = _ => true;
 
+    // Why a data row's key cannot be read back exactly, which refuses every row picked with it, as the core does.
+    public Func<long, CoreError?> KeyFailure { get; set; } = _ => null;
+
     public bool CopiesExactly(ResultSet? rows, long row) => Copies(row);
 
     public IReadOnlyList<StoredValue> GetStoredValues(ResultSet? rows, int column, long firstRow, int rowCount) =>
@@ -1086,6 +1149,12 @@ internal sealed class FakeTableEditor : ITableEditor
 
     public EditSummary DuplicateRows(ResultSet? rows, IReadOnlyList<long> places)
     {
+        CheckKeys(places);
+        if (places.Any(place => place < DataRows && !Copies(place)))
+        {
+            throw new TableProException(new CoreError("edit.not_copyable", ["edit.not_copyable"], "not copyable", null, null));
+        }
+
         foreach (var place in places.Distinct().OrderBy(place => place))
         {
             var draft = NewDraft();
@@ -1103,12 +1172,21 @@ internal sealed class FakeTableEditor : ITableEditor
         return Summary();
     }
 
+    private void CheckKeys(IReadOnlyList<long> places)
+    {
+        if (places.Where(place => place < DataRows).Select(KeyFailure).FirstOrDefault(failure => failure is not null) is { } failure)
+        {
+            throw new TableProException(failure);
+        }
+    }
+
     // A new row starts as each column's NewRow value, as the core editor makes it.
     private Dictionary<int, CellEdit> NewDraft() =>
         Enumerable.Range(0, Columns.Count).ToDictionary(column => column, column => Columns[column].NewRow);
 
     public EditSummary DeleteRows(ResultSet? rows, IReadOnlyList<long> places)
     {
+        CheckKeys(places);
         foreach (var place in places)
         {
             if (place >= DataRows)
@@ -1277,6 +1355,10 @@ internal sealed class FakeTableEditor : ITableEditor
     private static TablePro.Interop.PendingCell Mark(CellEdit edit) => edit switch
     {
         CellEdit.Text text => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Value, text.Value),
+        CellEdit.Float number =>
+            new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Value, number.Value, Float: true),
+        CellEdit.Toggle flag => new TablePro.Interop.PendingCell(
+            TablePro.Interop.PendingKind.Value, flag.Value ? "true" : "false", Toggle: true),
         CellEdit.Null => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Null, string.Empty),
         _ => new TablePro.Interop.PendingCell(TablePro.Interop.PendingKind.Default, string.Empty),
     };
@@ -1335,7 +1417,10 @@ internal sealed class FakeResultEditView : IResultEditView
     // What keeping the open editor's text does, as the grid raises CellEditCommitting.
     public Action? OnCommit { get; set; }
 
-    public bool DiscardsForReplace { get; set; } = true;
+    public SaveBeforeClose ReplaceAnswer { get; set; } = SaveBeforeClose.DontSave;
+
+    // The table each question before a replacement named, and whether it offered Save.
+    public List<(string Table, bool OffersSave)> ReplacesNamed { get; } = [];
 
     public bool Discards { get; set; } = true;
 
@@ -1383,10 +1468,11 @@ internal sealed class FakeResultEditView : IResultEditView
 
     public void FocusRow(int row) => Focused.Add(row);
 
-    public Task<bool> ConfirmDiscardForReplaceAsync(ResultReplacement reason)
+    public Task<SaveBeforeClose> AskSaveBeforeReplaceAsync(ResultReplacement reason, string table, bool offerSave)
     {
         ReplacesAsked.Add(reason);
-        return Task.FromResult(DiscardsForReplace);
+        ReplacesNamed.Add((table, offerSave));
+        return Task.FromResult(ReplaceAnswer);
     }
 
     public Task<bool> ConfirmDiscardAsync() => Task.FromResult(Discards);
@@ -1398,9 +1484,13 @@ internal sealed class FakeResultEditView : IResultEditView
         return Task.FromResult(CloseAnswer);
     }
 
+    // What happens while the question is up, as a close from elsewhere.
+    public Action? OnDeleteAsked { get; set; }
+
     public Task<bool> ConfirmDeleteAsync(string table, int rows)
     {
         DeletesAsked.Add(rows);
+        OnDeleteAsked?.Invoke();
         return Task.FromResult(ConfirmsDelete);
     }
 
@@ -1427,6 +1517,13 @@ internal static class Errors
 {
     public static CoreError Of(string code, SecretKind? secret = null, HostKeyFailure? hostKey = null) =>
         new(code, [code], code, null, null, secret, hostKey);
+
+    // An encrypted file opened with no key, then with a wrong one.
+    public static CoreError FileKeyRequired(string path) => FileKey("driver.file_key_required", path);
+
+    public static CoreError FileKeyRefused(string path) => FileKey("driver.file_key_refused", path);
+
+    private static CoreError FileKey(string code, string path) => new(code, [code], code, null, path);
 }
 
 internal sealed class FakeScriptRun(IReadOnlyList<ScriptEvent> events) : ITabScriptRun
@@ -1444,7 +1541,7 @@ internal sealed class FakeScriptRun(IReadOnlyList<ScriptEvent> events) : ITabScr
         new(index, entries, verdict, TransactionState.Idle, Lost: false, TimeSpan.FromMilliseconds(5));
 
     public static ScriptEvent.Finished Finished(TransactionState transaction = TransactionState.Idle) =>
-        new(transaction, Lost: false, RolledBack: false);
+        new(transaction, Lost: false, LossTold: false);
 
     public static ScriptEntry.ResultSet Rows(int setIndex, long rows) =>
         new(setIndex, rows, null, Truncation.Complete, null, null);

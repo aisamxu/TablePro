@@ -5,6 +5,7 @@
 
 import Foundation
 import os
+import TableProPluginKit
 
 private let columnScopeLog = Logger(subsystem: "com.TablePro", category: "ColumnFetchScope")
 
@@ -20,6 +21,7 @@ struct TableQueryColumns {
     let columnTypes: [ColumnType]
     let selectColumns: [String]?
     let unloadedValues: UnloadedValuePlan?
+    let primaryKeys: [String]
 }
 
 extension MainContentCoordinator {
@@ -30,6 +32,7 @@ extension MainContentCoordinator {
     func selectColumns(for tab: QueryTab, schema: SchemaColumnStore.Entry?) -> [String]? {
         guard let schema else { return nil }
         if let scoped = scopedColumns(for: tab, schema: schema) { return scoped }
+        guard !schema.hasInvisibleColumns else { return schema.columns }
         // A deferred column is spelled out in the select list, so the list cannot be `*`.
         return unloadedValuePlan(for: tab, selecting: schema.columns, schema: schema) == nil ? nil : schema.columns
     }
@@ -53,8 +56,15 @@ extension MainContentCoordinator {
             columns: columns,
             columnTypes: columnTypes,
             selectColumns: selectColumns(for: tab),
-            unloadedValues: unloadedValuePlan(for: tab)
+            unloadedValues: unloadedValuePlan(for: tab),
+            primaryKeys: tableSchemaColumns(for: tab)?.primaryKeys ?? loadedPrimaryKeys(for: tab)
         )
+    }
+
+    // The key the loaded rows came with, for a table whose columns are not read yet. A definition change can have
+    // dropped it.
+    private func loadedPrimaryKeys(for tab: QueryTab) -> [String] {
+        tabSessionRegistry.needsDefinition(tab.id) ? [] : tab.tableContext.primaryKeyColumns
     }
 
     // As a first page builds it from this list alone, before any rows arrive to type its filters.
@@ -67,7 +77,8 @@ extension MainContentCoordinator {
             columns: columns,
             columnTypes: columnTypes,
             selectColumns: selectColumns(for: tab, schema: schema),
-            unloadedValues: unloadedValuePlan(for: tab, schema: schema)
+            unloadedValues: unloadedValuePlan(for: tab, schema: schema),
+            primaryKeys: schema.primaryKeys
         )
     }
 
@@ -105,7 +116,12 @@ extension MainContentCoordinator {
         selecting columns: [String],
         schema: SchemaColumnStore.Entry
     ) -> UnloadedValuePlan? {
-        UnloadedValuePlan.resolve(
+        // The read that loads a value gets its keys back as text, and a FLOAT cut to six digits can name another row.
+        let keyTypes = schema.primaryKeys.compactMap { schema.columnTypes[$0]?.rawType }
+        guard !MySQLServerValues.expectsFloats(
+            typeNames: keyTypes, databaseType: connection.type, server: serverIdentity
+        ) else { return nil }
+        return UnloadedValuePlan.resolve(
             selectedColumns: columns,
             columnTypes: schema.columnTypes,
             primaryKeys: schema.primaryKeys,
@@ -210,7 +226,7 @@ extension MainContentCoordinator {
                 for: schemaColumnsKey(tableName, scope: scope)
             )
         }
-        return parseSchemaMetadata(schema)
+        return parseSchemaMetadata(schema, tabId: claim.tabId)
     }
 
     func columnsForVisibilityPicker(for tab: QueryTab, resultColumns: [String]) -> [String] {
@@ -233,6 +249,25 @@ extension MainContentCoordinator {
     func cachedSchemaColumns(for tab: QueryTab) -> SchemaColumnStore.Entry? {
         guard let tableName = tab.tableContext.tableName else { return nil }
         return schemaColumns.cached(schemaColumnsKey(tableName, scope: scope(for: tab)))
+    }
+
+    var serverIdentity: PluginServerIdentity? {
+        services.databaseManager.driver(for: connectionId)?.serverIdentity
+    }
+
+    // Columns not read yet count, since the driver would run the page twice to find a FLOAT, and a view or a function
+    // in a filter can write.
+    func tableReadExpectsFloats(for tab: QueryTab, sql: String) -> Bool {
+        guard tab.tabType == .table else { return false }
+        let schema = catalogPageList(of: tab, sql: sql) ?? cachedSchemaColumns(for: tab)
+        var types = schema.map { Array($0.columnTypes.values) } ?? []
+        if types.isEmpty { types = tabSessionRegistry.tableRows(for: tab.id).columnTypes }
+        guard !types.isEmpty else {
+            return MySQLServerValues.sendsWholeFloats(connection.type, server: serverIdentity)
+        }
+        return MySQLServerValues.expectsFloats(
+            typeNames: types.compactMap(\.rawType), databaseType: connection.type, server: serverIdentity
+        )
     }
 
     func effectiveResultColumns(for tab: QueryTab) -> [String] {

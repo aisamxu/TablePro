@@ -21,6 +21,8 @@ internal struct FavoritesMenuContext {
     internal let linkedFileGitStates: [UUID: LinkedFileGitState]
     internal let linkedFolderGitStates: [UUID: LinkedFolderGitMenuState]
     internal let sharesLinks: Bool
+    // Team Library queries of teams whose library this account writes.
+    internal let editableTeamQueryIds: Set<String>
 
     internal init(
         clicked: FavoritesOutlineNode.Kind?,
@@ -31,7 +33,8 @@ internal struct FavoritesMenuContext {
         activeDatabase: String? = nil,
         linkedFileGitStates: [UUID: LinkedFileGitState] = [:],
         linkedFolderGitStates: [UUID: LinkedFolderGitMenuState] = [:],
-        sharesLinks: Bool = true
+        sharesLinks: Bool = true,
+        editableTeamQueryIds: Set<String> = []
     ) {
         self.clicked = clicked
         self.allFolders = allFolders
@@ -42,6 +45,7 @@ internal struct FavoritesMenuContext {
         self.linkedFileGitStates = linkedFileGitStates
         self.linkedFolderGitStates = linkedFolderGitStates
         self.sharesLinks = sharesLinks
+        self.editableTeamQueryIds = editableTeamQueryIds
     }
 }
 
@@ -57,9 +61,27 @@ internal enum FavoritesMenuSpec {
             return tableSections(row)
         case .query(let node):
             return querySections(node, context: context)
-        case .header, .teamQuery:
+        case .teamQuery(let id, _, _):
+            return backgroundSections(context) + teamQuerySections(id, context: context)
+        case .header:
             return backgroundSections(context)
         }
+    }
+
+    // The sidebar's Actions menu: the selected row's own commands, then the library's, which no row carries.
+    internal static func actionSections(for context: FavoritesMenuContext) -> [FavoritesMenuSection] {
+        guard let clicked = context.clicked else { return backgroundSections(context) }
+        switch clicked {
+        case .database, .table, .query:
+            return sections(for: context) + [teamSection(context)]
+        case .databaseEnvironment, .header, .teamQuery:
+            return sections(for: context)
+        }
+    }
+
+    private static func teamQuerySections(_ id: String, context: FavoritesMenuContext) -> [FavoritesMenuSection] {
+        guard context.editableTeamQueryIds.contains(id) else { return [] }
+        return [FavoritesMenuSection([.command(String(localized: "Delete"), .deleteTeamQuery(id: id))])]
     }
 
     private static func databaseSections(
@@ -197,7 +219,7 @@ internal enum FavoritesMenuSpec {
     ) -> [FavoritesMenuSection] {
         [
             FavoritesMenuSection([
-                .command(String(localized: "Open in Editor"), .openLinkedFavorite(favorite)),
+                .command(String(localized: "Open in New Tab"), .openLinkedFavorite(favorite)),
                 .command(String(localized: "Edit Metadata…"), .editLinkedMetadata(favorite))
             ]),
             FavoritesMenuSection(gitItems(favorite, gitState: gitState, folderGitState: folderGitState)),
@@ -310,6 +332,10 @@ internal enum FavoritesMenuSpec {
     }
 
     internal static func backgroundSections(_ context: FavoritesMenuContext) -> [FavoritesMenuSection] {
+        creationSections() + [teamSection(context)]
+    }
+
+    private static func teamSection(_ context: FavoritesMenuContext) -> FavoritesMenuSection {
         var team: [FavoritesMenuItem] = []
         if context.teamLibraryTeams.count == 1, let only = context.teamLibraryTeams.first {
             team.append(.command(
@@ -330,6 +356,6 @@ internal enum FavoritesMenuSpec {
                 .resolveTeamLibraryConflicts
             ))
         }
-        return creationSections() + [FavoritesMenuSection(team)]
+        return FavoritesMenuSection(team)
     }
 }

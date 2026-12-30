@@ -23,6 +23,14 @@ protocol DatabaseDriver: AnyObject, Sendable {
 
     var hasLostConnection: Bool { get }
 
+    // The table this session holds IDENTITY_INSERT for, as far as the texts sent through this driver tell.
+    var identityInsertHolder: ExplicitIdentityInsert.Holder { get }
+
+    // Whether this session's server takes a SAVEPOINT, nil until one was tried. A server that refuses one aborts the
+    // transaction it was sent in.
+    var takesSavepoints: Bool? { get }
+    func noteTakesSavepoints(_ takes: Bool)
+
     // The raw string the server reported, which version checks parse. What people read is `serverIdentity`.
     var serverVersion: String? { get }
 
@@ -248,6 +256,8 @@ protocol DatabaseDriver: AnyObject, Sendable {
     func generateDropTriggerSQL(name: String, table: String, schema: String?) -> String?
     var triggerEditUsesReplace: Bool { get }
     var supportsTransactionalDDL: Bool { get }
+    // False where a function and a procedure of one name are two objects, as on MySQL.
+    var routinesShareOneNamespace: Bool { get }
 
     var unsupportedStructureColumnFields: Set<StructureColumnField> { get }
     var unsupportedIndexTypes: Set<String> { get }
@@ -502,6 +512,12 @@ protocol DatabaseDriver: AnyObject, Sendable {
     /// transaction over one the user already has open on the same session.
     func sessionTransactionState() async -> PluginSessionTransactionState
 
+    // What the session holds that its statements' text does not show, which a reconnect reports as lost.
+    var sessionHeldState: PluginSessionHeldState { get }
+
+    // What the startup commands left, which every new session gets again, is no loss.
+    func startupCommandsFinished()
+
     /// Reads and consumes what the session printed on the server since the last read.
     func fetchServerOutput() async throws -> PluginServerOutput
 
@@ -526,11 +542,28 @@ protocol DatabaseDriver: AnyObject, Sendable {
     func truncateTableStatements(table: String, schema: String?, cascade: Bool) -> [String]?
     func dropObjectStatement(name: String, objectType: String, schema: String?, cascade: Bool) -> String?
 
-    func streamRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginStreamElement, Error>
-    func streamExportRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginExportStreamElement, Error>
+    // `addsValueTypeColumns` is the reader's word that it takes `PluginStreamHeader.valueTypeColumns`.
+    func streamRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        addsValueTypeColumns: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginStreamElement, Error>
+    // `isTyped`: see `PluginStatementContext.isTyped`.
+    func streamExportRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginExportStreamElement, Error>
 
     /// Quote an identifier (table or column name) using the driver's quoting style
     func quoteIdentifier(_ name: String) -> String
+
+    // See `PluginDatabaseDriver.literal(for:valueType:)`.
+    func literal(for value: PluginCellValue, valueType: String) -> String?
+
+    // See `PluginDatabaseDriver.valueTypeExpression(forColumn:typeName:)`.
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String?
 
     /// Escape a string value for safe use in SQL string literals
     func escapeStringLiteral(_ value: String) -> String
@@ -638,6 +671,17 @@ extension DatabaseDriver {
         return PluginStatementContext(enforcesReadOnly: true)
     }
 
+    // What a grid tab's own read carries: Read-Only's context when it applies, and the tab it fills, so a driver that
+    // pages per browse moves only that tab's pages. Nil for a read that is neither, which keeps the calls it always made.
+    func runContext(safeModeIsReadOnly: Bool, filling browse: UUID?) -> PluginStatementContext? {
+        var context = readOnlyRunContext(safeModeIsReadOnly: safeModeIsReadOnly)
+        if let browse {
+            context = context ?? PluginStatementContext()
+            context?.browse = browse
+        }
+        return context
+    }
+
     func executeRead(query: String) async throws -> QueryResult {
         try await execute(query: query)
     }
@@ -727,18 +771,36 @@ extension DatabaseDriver {
 
     var plugin: (any PluginDatabaseDriver)? { nil }
 
+    func literal(for value: PluginCellValue, valueType: String) -> String? { nil }
+
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String? { nil }
+
     var sessionQueryTimeoutSeconds: Int? { nil }
 
     func truncateTableStatements(table: String, schema: String?, cascade: Bool) -> [String]? { nil }
     func dropObjectStatement(name: String, objectType: String, schema: String?, cascade: Bool) -> String? { nil }
 
     func streamRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        streamRows(query: query, safeModeIsReadOnly: safeModeIsReadOnly, addsValueTypeColumns: false, isTyped: false)
+    }
+
+    func streamRows(
+        query: String,
+        safeModeIsReadOnly: Bool,
+        addsValueTypeColumns: Bool,
+        isTyped: Bool
+    ) -> AsyncThrowingStream<PluginStreamElement, Error> {
         AsyncThrowingStream { $0.finish(throwing: DatabaseError.unsupportedOperation) }
+    }
+
+    func streamExportRows(query: String, safeModeIsReadOnly: Bool) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
+        streamExportRows(query: query, safeModeIsReadOnly: safeModeIsReadOnly, isTyped: false)
     }
 
     func streamExportRows(
         query: String,
-        safeModeIsReadOnly: Bool
+        safeModeIsReadOnly: Bool,
+        isTyped: Bool
     ) -> AsyncThrowingStream<PluginExportStreamElement, Error> {
         AsyncThrowingStream { $0.finish(throwing: DatabaseError.unsupportedOperation) }
     }
@@ -782,6 +844,10 @@ extension DatabaseDriver {
 
     func sessionTransactionState() async -> PluginSessionTransactionState { .unknown }
 
+    var sessionHeldState: PluginSessionHeldState { [] }
+
+    func startupCommandsFinished() {}
+
     func fetchServerOutput() async throws -> PluginServerOutput { .none }
 
     func quoteIdentifier(_ name: String) -> String {
@@ -822,6 +888,7 @@ extension DatabaseDriver {
     func generateDropTriggerSQL(name: String, table: String, schema: String?) -> String? { nil }
     var triggerEditUsesReplace: Bool { false }
     var supportsTransactionalDDL: Bool { false }
+    var routinesShareOneNamespace: Bool { true }
 
     var unsupportedStructureColumnFields: Set<StructureColumnField> { [] }
     var unsupportedIndexTypes: Set<String> { [] }
@@ -1154,6 +1221,12 @@ extension DatabaseDriver {
     var supportsTransactions: Bool { true }
 
     var hasLostConnection: Bool { false }
+
+    var identityInsertHolder: ExplicitIdentityInsert.Holder { .none }
+
+    var takesSavepoints: Bool? { nil }
+
+    func noteTakesSavepoints(_ takes: Bool) {}
 
     func cancelQuery() throws {
     }

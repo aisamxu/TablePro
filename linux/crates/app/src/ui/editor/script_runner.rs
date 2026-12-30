@@ -1,20 +1,22 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tablepro_core::script_run::{
-    BatchReporter, ReportFlow, ScriptBatchReport, ScriptResultStore, plan_script, run_batches as drive_batches,
+    BatchReporter, ReportFlow, ScriptBatchReport, ScriptEntry, ScriptResultStore, SessionHold, plan_script,
+    run_batches as drive_batches,
 };
-use tablepro_core::sql_syntax::SqlGrammar;
 use tablepro_core::sql_syntax::script::{BatchErrorPolicy, ScriptDiagnostic};
-use tablepro_core::{DriverError, EditorSession, EditorSessionState, ReadOnlyRefusal, TransactionState, UserSql};
+use tablepro_core::sql_syntax::{SessionStateKind, SqlGrammar};
+use tablepro_core::{DriverError, EditorSession, EditorSessionState, QueryTimeout, ReadOnlyRefusal, UserSql};
 use tablepro_session::{MonitorSignal, Session};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::editor_session_slot::{AcquireError, EditorSessionSlot, close_quietly, transaction_open};
-use super::run_log::{BatchReport, EntryKind, ResultViews, RunEvent, Verdict, continues, entry_kind};
+use super::editor_session_slot::{AcquireError, EditorSessionSlot, close_quietly};
+use super::run_log::{BatchReport, EntryKind, ResultViews, RunEvent, TimeLimit, Verdict, continues, entry_kind};
 use super::run_scope::ScopedText;
 
 // The planner, the batch loop, the error policy, the run-wide budget and
@@ -60,45 +62,55 @@ pub fn sql_preview(sql: &str) -> String {
 
 /// Send each batch in turn on the tab's editor session, reporting each
 /// one as it ends. Rows go to the `ResultViews` the reports draw from.
-/// `transaction` is where the session's transaction stood before the run;
-/// the caller says `Finished` once the tab knows where the run left it.
+/// `editor_timeout` is where the run's statement timeout came from, and
+/// `held` what earlier runs left on the session; the caller says
+/// `Finished` once the tab knows where the run left it.
 pub async fn run_batches(
     editor: &Arc<dyn EditorSession>,
     run: &ScriptRun,
+    editor_timeout: QueryTimeout,
     cancel: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
-    transaction: Option<TransactionState>,
+    held: SessionHold,
 ) -> AfterRun {
     let views = Arc::new(ResultViews::default());
     let store: Arc<dyn ScriptResultStore> = views.clone();
     let mut reporter = EditorReporter {
         run,
+        editor_timeout,
         views,
         events: events.clone(),
     };
-    drive_batches(editor, run, cancel, &store, &mut reporter, transaction).await
+    drive_batches(editor, run, cancel, &store, &mut reporter, held).await
 }
 
 // Words each batch's structured report into a results-list report and
 // sends it on the run's channel.
 struct EditorReporter<'a> {
     run: &'a ScriptRun,
+    editor_timeout: QueryTimeout,
     views: Arc<ResultViews>,
     events: mpsc::Sender<RunEvent>,
 }
 
 impl BatchReporter for EditorReporter<'_> {
     fn report<'a>(&'a mut self, report: ScriptBatchReport) -> Pin<Box<dyn Future<Output = ReportFlow> + Send + 'a>> {
-        let statement = UserSql::new(
-            self.run
-                .batches
-                .get(report.batch)
-                .map_or("", |batch| batch.text.as_str()),
-        );
+        let statement_text = self
+            .run
+            .batches
+            .get(report.batch)
+            .map_or("", |batch| batch.text.as_str());
+        let statement = UserSql::new(statement_text);
+        let limit = TimeLimit::behind(self.editor_timeout, self.run.statement_timeout, report.elapsed_ms);
         let entries: Vec<EntryKind> = report
             .entries
             .into_iter()
-            .map(|entry| entry_kind(entry, &self.views, &statement))
+            .map(|entry| match (self.run.explain, entry) {
+                (Some(variant), ScriptEntry::ResultSet { set_index, .. }) => {
+                    EntryKind::QueryPlan(self.views.plan(set_index, variant))
+                }
+                (_, entry) => entry_kind(entry, &self.views, &statement, limit),
+            })
             .collect();
         let batch_report = BatchReport {
             batch: report.batch,
@@ -151,11 +163,12 @@ pub async fn run_in_tab(
             let _ = events.send(RunEvent::Finished).await;
             return;
         }
-        Err(AcquireError::TransactionRolledBack) => {
-            let message = crate::i18n::gettext(
-                "This tab's connection was lost, so the server rolled back its open transaction. Nothing was run; run again to open a new connection.",
-            );
-            refuse(&events, message, true).await;
+        Err(AcquireError::SessionLost(held)) => {
+            refuse(&events, session_lost_message(&held), true).await;
+            return;
+        }
+        Err(AcquireError::LeavesBehind { database, state }) => {
+            refuse(&events, session_left_message(&database, &state), false).await;
             return;
         }
         Err(AcquireError::Moved { database, reason }) => {
@@ -171,12 +184,14 @@ pub async fn run_in_tab(
             return;
         }
     };
-    let before = slot.transaction(&editor);
-    let after = run_batches(&editor, &run, &cancel, &events, before).await;
+    let editor_timeout = session.workspace_settings().editor_timeout;
+    let held = slot.held(&editor);
+    let after = run_batches(&editor, &run, editor_timeout, &cancel, &events, held).await;
     slot.follow(&editor);
     if editor.state() != EditorSessionState::Lost {
-        slot.note_transaction(&editor, after.transaction);
-        if let Some(state) = after.transaction {
+        let transaction = after.held.transaction;
+        slot.note(&editor, after.held);
+        if let Some(state) = transaction {
             let _ = events.send(RunEvent::Settled(state)).await;
         }
         let _ = events.send(RunEvent::Finished).await;
@@ -184,12 +199,43 @@ pub async fn run_in_tab(
     }
     let generation = *session.link_changes().borrow();
     session.signal(MonitorSignal::ProbeRequested { generation });
-    let refuse_next = transaction_open(after.transaction) && !after.rollback_told;
-    let forgotten = slot.forget(&editor, refuse_next);
+    let untold = if after.loss_told {
+        SessionHold::default()
+    } else {
+        after.held
+    };
+    let forgotten = slot.forget(&editor, untold);
     let _ = events.send(RunEvent::Finished).await;
     if forgotten {
         close_quietly(editor, close_timeout).await;
     }
+}
+
+fn session_lost_message(held: &SessionHold) -> String {
+    let kinds = crate::ui::error_text::session_state_names(&held.state);
+    match (held.in_transaction(), held.state.is_empty()) {
+        (_, true) => crate::i18n::gettext(
+            "This tab’s connection was lost, so the server rolled back its open transaction. Nothing was run; run again to open a new connection.",
+        ),
+        (true, false) => crate::i18n::gettext_f(
+            "This tab’s connection was lost, so the server rolled back its open transaction and what the tab had set up is gone: {kinds}. Nothing was run; run again to open a new connection.",
+            &[("kinds", &kinds)],
+        ),
+        (false, false) => crate::i18n::gettext_f(
+            "This tab’s connection was lost, so what the tab had set up is gone: {kinds}. Nothing was run; run again to open a new connection.",
+            &[("kinds", &kinds)],
+        ),
+    }
+}
+
+fn session_left_message(database: &str, state: &BTreeSet<SessionStateKind>) -> String {
+    crate::i18n::gettext_f(
+        "This tab moved to “{database}”, which needs a new connection, so what the tab had set up will be gone: {kinds}. Nothing was run; run again to go ahead, or switch back to the old database to keep it.",
+        &[
+            ("database", database),
+            ("kinds", &crate::ui::error_text::session_state_names(state)),
+        ],
+    )
 }
 
 /// A batch Safe Mode kept from the server, which fails the way a write
@@ -253,10 +299,12 @@ mod tests {
             ScriptRun {
                 batches,
                 policy,
+                grammar,
                 statement_timeout: None,
                 row_limit: RowLimit::EDITOR_DEFAULT,
                 run_row_limit: RUN_ROW_LIMIT,
                 byte_limit: ByteLimit::EDITOR_DEFAULT,
+                explain: None,
             },
             statements,
             warnings,
@@ -305,7 +353,15 @@ mod tests {
             log
         };
         let running = async {
-            run_batches(&session, run, cancel, &events, None).await;
+            run_batches(
+                &session,
+                run,
+                QueryTimeout::Preference,
+                cancel,
+                &events,
+                SessionHold::default(),
+            )
+            .await;
             let _ = events.send(RunEvent::Finished).await;
         };
         let (_, log) = tokio::join!(running, collect);
@@ -643,6 +699,129 @@ mod tests {
 
         assert!(matches!(reopened.entries()[0].kind, EntryKind::Command { .. }));
         assert_eq!(second.texts(), [UserSql::new("SELECT 2")]);
+    }
+
+    const TRANSACTION_LOST: &str = "This tab’s connection was lost, so the server rolled back its open transaction. Nothing was run; run again to open a new connection.";
+
+    #[tokio::test]
+    async fn an_idle_loss_is_told_once_by_what_the_session_held() {
+        for (setup, transaction, told) in [
+            ("BEGIN", TransactionState::InTransaction, TRANSACTION_LOST),
+            (
+                "SET search_path = staging; CREATE TEMP TABLE customers (id int)",
+                TransactionState::Idle,
+                "This tab’s connection was lost, so what the tab had set up is gone: temporary tables, session settings. Nothing was run; run again to open a new connection.",
+            ),
+            (
+                "BEGIN; SET search_path = staging",
+                TransactionState::InTransaction,
+                "This tab’s connection was lost, so the server rolled back its open transaction and what the tab had set up is gone: session settings. Nothing was run; run again to open a new connection.",
+            ),
+        ] {
+            let first = opening(transaction);
+            let second = Arc::new(FakeEditorSession::new(answering()));
+            let (session, _) = session_opening(vec![first.clone(), second.clone()]);
+            let slot = Arc::new(EditorSessionSlot::new());
+
+            run_in_slot(&session, &slot, setup).await;
+            first.lose();
+            let refused = run_in_slot(&session, &slot, "UPDATE a SET x = 1").await;
+            let reopened = run_in_slot(&session, &slot, "UPDATE a SET x = 1").await;
+
+            assert_eq!(first_failure(&refused), told);
+            assert!(refused.lost());
+            assert!(matches!(reopened.entries()[0].kind, EntryKind::Command { .. }));
+            assert_eq!(second.texts(), [UserSql::new("UPDATE a SET x = 1")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loss_before_the_answer_does_not_say_what_the_server_did() {
+        for (sql, transaction, told) in [
+            (
+                "COMMIT",
+                TransactionState::InTransaction,
+                "It is not known whether the transaction was committed.",
+            ),
+            (
+                "UPDATE a SET x = 1",
+                TransactionState::Idle,
+                "The server may have run the statement.",
+            ),
+        ] {
+            let mut runs = Replies::default();
+            runs.once(FakeRun::completed(Vec::new()).leaving(transaction));
+            runs.always(FakeRun::session_error(DriverError::ConnectionLost {
+                during: LossPhase::Statement,
+            }));
+            let (session, _) = session_opening(vec![Arc::new(FakeEditorSession::new(runs))]);
+            let slot = Arc::new(EditorSessionSlot::new());
+
+            run_in_slot(&session, &slot, "BEGIN").await;
+            let lost = run_in_slot(&session, &slot, sql).await;
+
+            let failure = first_failure(&lost);
+            assert!(failure.contains(told), "{failure}");
+            assert!(!failure.contains("rolled back"), "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_to_another_database_says_once_what_goes_with_the_connection() {
+        let shop = opening(TransactionState::Idle);
+        shop.set_database(Some("shop"));
+        shop.refuse_moves(DriverError::Unsupported {
+            feature: tablepro_core::UnsupportedFeature::DatabaseSwitching,
+        });
+        let analytics = Arc::new(FakeEditorSession::new(answering()));
+        analytics.set_database(Some("analytics"));
+        let (session, _) = session_opening(vec![shop.clone(), analytics.clone()]);
+        let slot = Arc::new(EditorSessionSlot::new());
+
+        run_in_slot(
+            &session,
+            &slot,
+            "SET search_path = staging; CREATE TEMP TABLE customers (id int)",
+        )
+        .await;
+        slot.set_database("analytics".to_owned());
+        let told = run_in_slot(&session, &slot, "UPDATE a SET x = 1").await;
+        let moved = run_in_slot(&session, &slot, "UPDATE a SET x = 1").await;
+
+        assert_eq!(
+            first_failure(&told),
+            "This tab moved to “analytics”, which needs a new connection, so what the tab had set up will be gone: temporary tables, session settings. Nothing was run; run again to go ahead, or switch back to the old database to keep it."
+        );
+        assert!(!told.lost(), "no connection was lost");
+        assert_eq!(shop.texts().len(), 2, "the old session ran the statement");
+        assert!(matches!(moved.entries()[0].kind, EntryKind::Command { .. }));
+        assert_eq!(analytics.texts(), [UserSql::new("UPDATE a SET x = 1")]);
+    }
+
+    /// Some engines notice an idle loss only on the next statement, whose
+    /// error then tells it, so the run after that one goes ahead.
+    #[tokio::test]
+    async fn a_loss_the_error_tells_does_not_refuse_the_next_run() {
+        let mut runs = Replies::default();
+        runs.once(FakeRun::completed(Vec::new()).leaving(TransactionState::Idle));
+        runs.always(FakeRun::session_error(DriverError::ConnectionLost {
+            during: LossPhase::Idle,
+        }));
+        let first = Arc::new(FakeEditorSession::new(runs));
+        let second = Arc::new(FakeEditorSession::new(answering()));
+        let (session, _) = session_opening(vec![first.clone(), second.clone()]);
+        let slot = Arc::new(EditorSessionSlot::new());
+
+        run_in_slot(&session, &slot, "SET search_path = staging").await;
+        let lost = run_in_slot(&session, &slot, "SELECT 1").await;
+        let reopened = run_in_slot(&session, &slot, "SELECT 1").await;
+
+        let message = first_failure(&lost);
+        assert!(
+            message.contains("session settings") && !message.contains("staging"),
+            "{message}"
+        );
+        assert!(matches!(reopened.entries()[0].kind, EntryKind::Command { .. }));
     }
 
     fn sixty_rows() -> FakeRun {

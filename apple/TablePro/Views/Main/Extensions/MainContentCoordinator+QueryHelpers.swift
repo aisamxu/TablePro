@@ -65,7 +65,8 @@ extension MainContentCoordinator {
         trigger: TableLoadTrigger,
         traceToken: TableLoadTraceToken?,
         serverOutput: PluginServerOutput = .none,
-        historySource: QueryHistorySource? = nil
+        historySource: QueryHistorySource? = nil,
+        origin: TabErrorOrigin = .statement(nil)
     ) -> Bool {
         guard tabExecution.settle(claim) else {
             reportStopRollback(error, tabId: tabId)
@@ -94,7 +95,7 @@ extension MainContentCoordinator {
         }
         handleQueryExecutionError(
             error, sql: sql, tabId: tabId, connection: conn, serverOutput: serverOutput, trigger: trigger,
-            historySource: historySource
+            historySource: historySource, origin: origin
         )
         reportQueryOperation(
             claim: claim, trigger: trigger, outcome: .failed(reason: error.localizedDescription)
@@ -116,8 +117,8 @@ extension MainContentCoordinator {
         queryExecutionCoordinator.resolveStatement(sql: sql, tabType: tabType, bypassLimit: bypassLimit)
     }
 
-    func parseSchemaMetadata(_ schema: FetchedTableSchema) -> ParsedSchemaMetadata {
-        queryExecutionCoordinator.parseSchemaMetadata(schema)
+    func parseSchemaMetadata(_ schema: FetchedTableSchema, tabId: UUID) -> ParsedSchemaMetadata {
+        queryExecutionCoordinator.parseSchemaMetadata(schema, tabId: tabId)
     }
 
     func isMetadataCached(tabId: UUID, tableName: String) -> Bool {
@@ -151,6 +152,7 @@ extension MainContentCoordinator {
         absentCells: [Int: Set<Int>] = [:],
         unloadedCells: [Int: [Int: Int]] = [:],
         columnOrigins: [PluginColumnOrigin?]? = nil,
+        valueTypes: [Int: [String?]] = [:],
         prepared: TableRows.PreparedRows? = nil,
         trigger: TableLoadTrigger = .userInitiated
     ) {
@@ -181,6 +183,7 @@ extension MainContentCoordinator {
             absentCells: absentCells,
             unloadedCells: unloadedCells,
             columnOrigins: columnOrigins,
+            valueTypes: valueTypes,
             prepared: prepared,
             trigger: trigger
         )
@@ -202,6 +205,7 @@ extension MainContentCoordinator {
             exportDocuments: fetchResult.exportDocuments,
             absentCells: fetchResult.absentCells,
             unloadedCells: fetchResult.unloadedCells,
+            valueTypes: fetchResult.valueTypes,
             shape: phase1RowShape(
                 tabId: tabId, tableName: tableName, columns: fetchResult.columns, columnTypes: fetchResult.columnTypes
             ),
@@ -286,7 +290,8 @@ extension MainContentCoordinator {
         connection conn: DatabaseConnection,
         serverOutput: PluginServerOutput = .none,
         trigger: TableLoadTrigger = .userInitiated,
-        historySource: QueryHistorySource? = nil
+        historySource: QueryHistorySource? = nil,
+        origin: TabErrorOrigin = .statement(nil)
     ) {
         queryExecutionCoordinator.handleQueryExecutionError(
             error,
@@ -295,7 +300,8 @@ extension MainContentCoordinator {
             connection: conn,
             serverOutput: serverOutput,
             trigger: trigger,
-            historySource: historySource
+            historySource: historySource,
+            origin: origin
         )
     }
 }

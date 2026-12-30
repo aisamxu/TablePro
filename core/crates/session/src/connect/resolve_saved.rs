@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use secrecy::SecretString;
 use tablepro_core::credentials::CredentialInteraction;
 use tablepro_core::{
-    AuthMode, ConfigError, Credentials, DriverError, DriverRegistry, FileEndpoint, NetworkEndpoint, QueryTimeout,
+    AuthMode, ConfigError, Credentials, DriverError, DriverRegistry, FileEndpoint, NetworkOptions, QueryTimeout,
     WorkspaceSettings,
 };
 use tablepro_ssh::{SshAuth, SshConfig, SshDestination};
@@ -45,7 +45,10 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
             .allowing_file_access(saved.allows_file_access());
         RequestTarget::File(endpoint)
     } else {
-        let endpoint = NetworkEndpoint::new(&saved.host, saved.port).map_err(DriverError::from)?;
+        let endpoint = driver
+            .capabilities()
+            .network_endpoint(&saved.host, saved.port)
+            .map_err(DriverError::from)?;
         let ssh = saved
             .ssh
             .as_ref()
@@ -64,9 +67,12 @@ fn saved_request(saved: &SavedConnection, drivers: &DriverRegistry) -> Result<Co
             endpoint,
             ssh,
             credentials,
-            database: Some(saved.database.clone()).filter(|name| !name.trim().is_empty()),
+            database: Some(saved.database_to_open().to_owned()).filter(|name| !name.trim().is_empty()),
             tls: saved.tls.clone(),
-            options: saved.options.clone(),
+            options: NetworkOptions {
+                oracle: saved.oracle_login(),
+                ..saved.options.clone()
+            },
         }
     };
     // No app on the core asks before a read or for proof yet, so a level that does runs as Read-Only.

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::keys::TeamRoleTag;
 use super::service::SyncService;
+use super::team_encryption::{TeamAccessTag, TeamEncryptionTag};
 use crate::core_handle::Core;
 use crate::error::CoreError;
 use crate::library_contents::{LibraryConnectionRecord, stored_connection};
@@ -72,6 +73,19 @@ pub struct TeamLibraryTeamInfo {
     // False while the team's password sync is off, so a publish carries no password.
     #[uniffi(default = true)]
     pub syncs_passwords: bool,
+    // None before the first scopes body this run, but `Sealed` for a team this device knows as encrypted.
+    #[uniffi(default = None)]
+    pub encryption: Option<TeamEncryptionTag>,
+    // None before the first scopes body this run, which never reads as `Ready`: the app keeps showing what it had.
+    #[uniffi(default = None)]
+    pub access: Option<TeamAccessTag>,
+    // Items no key opens after a team key restart, for `remove_unreadable_team_items`.
+    #[uniffi(default = 0)]
+    pub unreadable_items: u32,
+    // While `Sealing` or `Sealed`, for every role: items this computer lacks, or shows an older copy of, until the owner's
+    // computer has encrypted them.
+    #[uniffi(default = 0)]
+    pub waiting_items: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -93,8 +107,9 @@ pub struct TeamQueryArg {
     pub sort_order: i64,
 }
 
-// After the pass the publish starts. `edits` 0: the team already held everything as it would be sent. `conflicts`
-// wait for Keep Mine or Keep Theirs (`SyncService::conflicts`); `unsent` stay on this device, with the pass's error.
+// After the pass the publish starts. `edits` 0: the team already held everything as it would be sent, but for
+// `left_out`. `conflicts` wait for Keep Mine or Keep Theirs (`SyncService::conflicts`); `unsent` stay on this device,
+// with the pass's error.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TeamPublishInfo {
     pub edits: u32,
@@ -105,6 +120,9 @@ pub struct TeamPublishInfo {
     // `.rotation_due` or `.passwords_role`. None when every secret went up, or there was none.
     #[uniffi(default = None)]
     pub secrets_left_out: Option<String>,
+    // What a publish of everything did not send, because a move of it is not over: `query_moves` says why.
+    #[uniffi(default = [])]
+    pub left_out: Vec<TeamLibraryItemRef>,
 }
 
 // One secret of a team connection: `kind` is core ADR 0056's name for it (`password`, `ssh_password`,
@@ -204,7 +222,7 @@ fn malformed(what: &'static str) -> CoreError {
     tablepro_sync_host::team_library::malformed(what).into()
 }
 
-fn team(team_id: &str) -> Result<TeamId, CoreError> {
+pub(super) fn team(team_id: &str) -> Result<TeamId, CoreError> {
     match ScopeName::parse(team_id) {
         Ok(ScopeName::Team(team)) => Ok(team),
         _ => Err(malformed("team id")),
@@ -238,7 +256,7 @@ fn kind(tag: TeamLibraryKindTag) -> TeamLibraryKind {
     }
 }
 
-fn kind_tag(kind: TeamLibraryKind) -> TeamLibraryKindTag {
+pub(super) fn kind_tag(kind: TeamLibraryKind) -> TeamLibraryKindTag {
     match kind {
         TeamLibraryKind::Connection => TeamLibraryKindTag::Connection,
         TeamLibraryKind::Folder => TeamLibraryKindTag::Folder,
@@ -255,21 +273,21 @@ fn role_tag(role: Role) -> TeamRoleTag {
     }
 }
 
-fn item_ref(item: TeamLibraryItemRef) -> TeamItemRef {
+pub(super) fn item_ref(item: TeamLibraryItemRef) -> TeamItemRef {
     TeamItemRef {
         kind: kind(item.kind),
         id: item.id,
     }
 }
 
-fn item_ref_info(item: TeamItemRef) -> TeamLibraryItemRef {
+pub(super) fn item_ref_info(item: TeamItemRef) -> TeamLibraryItemRef {
     TeamLibraryItemRef {
         kind: kind_tag(item.kind),
         id: item.id,
     }
 }
 
-fn item_info(item: TeamItem, names: DriverNames) -> TeamLibraryItemInfo {
+pub(super) fn item_info(item: TeamItem, names: DriverNames) -> TeamLibraryItemInfo {
     let connection = item_connection(&item, names).map(|saved| LibraryConnectionRecord::from(&saved));
     TeamLibraryItemInfo {
         kind: kind_tag(item.item.kind),
@@ -288,17 +306,22 @@ fn team_info(team: TeamLibraryTeam, names: DriverNames) -> TeamLibraryTeamInfo {
         role: team.role.map(role_tag),
         can_write: team.writable,
         syncs_passwords: team.syncs_passwords,
+        encryption: team.encryption.map(TeamEncryptionTag::from),
+        access: team.access.map(TeamAccessTag::from),
+        unreadable_items: team.unreadable_items,
+        waiting_items: team.waiting_items,
         items: team.items.into_iter().map(|item| item_info(item, names)).collect(),
     }
 }
 
-fn publish_info(publish: TeamPublish) -> TeamPublishInfo {
+pub(super) fn publish_info(publish: TeamPublish) -> TeamPublishInfo {
     TeamPublishInfo {
         edits: publish.edits,
         conflicts: publish.conflicts,
         unsent: publish.unsent,
         problem: publish.problem,
         secrets_left_out: publish.secrets_left_out.map(|reason| reason.code().to_owned()),
+        left_out: publish.left_out.into_iter().map(item_ref_info).collect(),
     }
 }
 
@@ -412,7 +435,7 @@ fn team_secret_arg(secret: TeamSecret) -> TeamSecretArg {
     }
 }
 
-fn folder(arg: TeamFolderArg) -> Result<TeamFolder, CoreError> {
+pub(super) fn folder(arg: TeamFolderArg) -> Result<TeamFolder, CoreError> {
     Ok(TeamFolder {
         id: entity(&arg.id, "folder id")?,
         name: arg.name,
@@ -421,7 +444,7 @@ fn folder(arg: TeamFolderArg) -> Result<TeamFolder, CoreError> {
     })
 }
 
-fn query(arg: TeamQueryArg) -> Result<TeamQuery, CoreError> {
+pub(super) fn query(arg: TeamQueryArg) -> Result<TeamQuery, CoreError> {
     Ok(TeamQuery {
         id: entity(&arg.id, "query id")?,
         name: arg.name,
@@ -468,7 +491,7 @@ fn import(arg: TeamLibraryImportArg) -> Result<TeamLibraryImport, CoreError> {
 
 impl SyncService {
     // On the engine of the owner the app means (`SyncHost::on_team_library`).
-    async fn on_team_library<T, F>(
+    pub(super) async fn on_team_library<T, F>(
         &self,
         expected_owner: TeamLibraryOwnerArg,
         work: impl FnOnce(Arc<dyn TeamLibraryControl>) -> F + Send + 'static,
@@ -695,13 +718,18 @@ impl Core {
 )]
 mod tests {
     use secrecy::ExposeSecret;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use tablepro_core::TlsMode;
     use tablepro_records::envelope::SecretKind;
     use tablepro_storage::TeamLibraryItem;
     use tablepro_sync::adapters::library::team_connection;
+    use tablepro_sync::api::team_encryption::{TeamAccess, TeamEncryption};
     use tablepro_sync_host::team_library::published;
 
     use super::*;
+    use crate::library::{ConnectionRecord, OracleEncryptionTag, OracleLoginRecord, OracleRoleTag};
+    use crate::library_contents::library_connection_form;
+    use crate::library_details::{CloudflareAuthTag, CloudflareTunnelRecord, SocksProxyRecord};
 
     fn wire(n: u128) -> String {
         team_id(TeamId(Uuid::from_u128(n)))
@@ -769,6 +797,60 @@ mod tests {
         assert_eq!(refused.unwrap_err().code(), "sync.team_library.malformed");
     }
 
+    // The Mac shares an Oracle connection with its service among the plugin's fields, and an edit here writes it there.
+    #[test]
+    fn a_shared_oracle_row_opens_the_mac_s_service_and_an_edit_moves_it_to_a_sid() {
+        let settings = |database: &str, fields: Value| {
+            json!({"name": "Orders", "host": "db", "port": 1521, "database": database, "username": "app",
+                "type": "Oracle", "additionalFields": fields})
+        };
+        let shared = team_connection(
+            Uuid::from_u128(1),
+            &settings(
+                "",
+                json!({"oracleServiceName": "ORDERS", "oracleNetworkEncryption": "required"}),
+            ),
+            DriverNames::Core,
+        );
+        let record = LibraryConnectionRecord::from(&shared);
+
+        let form = library_connection_form(record.clone());
+        let edited = LibraryConnectionRecord {
+            connection: ConnectionRecord {
+                database: "ORCL".to_owned(),
+                oracle: Some(OracleLoginRecord {
+                    names_sid: true,
+                    role: OracleRoleTag::SysDba,
+                    encryption: OracleEncryptionTag::Rejected,
+                }),
+                ..form.clone()
+            },
+            ..record.clone()
+        };
+
+        assert_eq!(
+            (record.connection.database.as_str(), record.connection.oracle),
+            ("", None)
+        );
+        assert_eq!(form.database, "ORDERS");
+        assert_eq!(
+            form.oracle,
+            Some(OracleLoginRecord {
+                names_sid: false,
+                role: OracleRoleTag::Normal,
+                encryption: OracleEncryptionTag::Required,
+            })
+        );
+        assert_eq!(
+            published(&saved(edited).unwrap(), DriverNames::Core, &[]).settings,
+            settings(
+                "ORCL",
+                json!({"oracleConnectionType": "sid", "oracleSID": "ORCL", "oracleServiceName": "ORDERS",
+                    "oracleRole": "sysdba", "oracleNetworkEncryption": "rejected"})
+            )
+        );
+    }
+
     // A shared DuckDB row names the database an iPhone opens and, beside it, the file a Mac and this app open.
     #[test]
     fn a_shared_duckdb_row_keeps_both_its_files_through_a_rename_and_moves_both_to_another() {
@@ -797,6 +879,115 @@ mod tests {
             edited(|record| "/srv/other.duckdb".clone_into(&mut record.database)),
             settings("Sales", "/srv/other.duckdb", "/srv/other.duckdb")
         );
+    }
+
+    // The team's secrets are sealed for the server the row names, so a rename has to leave each member of it alone.
+    #[test]
+    fn a_shared_libsql_row_keeps_its_server_through_a_rename_and_an_edit_moves_the_url() {
+        let row = |name: &str| {
+            json!({"name": name, "host": "localhost", "port": 0, "database": "", "username": "", "type": "Turso",
+                "additionalFields": {"databaseUrl": "libsql://shop-ada.turso.io"}})
+        };
+        let shared = team_connection(Uuid::from_u128(1), &row("Shop"), DriverNames::Core);
+        let edited = |change: fn(&mut crate::library::ConnectionRecord)| {
+            let mut record = LibraryConnectionRecord::from(&shared);
+            change(&mut record.connection);
+            published(&saved(record).unwrap(), DriverNames::Core, &[]).settings
+        };
+
+        let moved = edited(|record| "db.example.com".clone_into(&mut record.host));
+
+        assert_eq!(edited(|record| "Store".clone_into(&mut record.name)), row("Store"));
+        assert_eq!(
+            moved["additionalFields"],
+            json!({"databaseUrl": "https://db.example.com"})
+        );
+        assert_eq!(moved["type"], json!("Turso"));
+    }
+
+    #[test]
+    fn a_tunnel_on_a_shared_plain_libsql_row_takes_its_url_from_the_team_and_gives_it_back() {
+        let shared = team_connection(
+            Uuid::from_u128(1),
+            &json!({"name": "Shop", "host": "localhost", "port": 0, "database": "", "username": "", "type": "libSQL",
+                "additionalFields": {"databaseUrl": "http://db.example.com:8080"}}),
+            DriverNames::Core,
+        );
+        let tunnelled = team_connection(
+            Uuid::from_u128(2),
+            &json!({"name": "Orders", "host": "db", "port": 5432, "database": "orders", "username": "ro",
+                "type": "PostgreSQL", "sshConfig": {"enabled": true, "host": "bastion", "username": "ops",
+                "authMethod": "Password", "privateKeyPath": "", "agentSocketPath": ""},
+                "tunnelCommand": {"method": "kubectl", "kubernetesResource": "svc/db"}}),
+            DriverNames::Core,
+        );
+        let from = LibraryConnectionRecord::from(&tunnelled);
+        let (ssh, command) = (from.connection.ssh, from.device.tunnel_command);
+        assert!(ssh.is_some() && command.is_some());
+        let turned_on: [&dyn Fn(&mut LibraryConnectionRecord); 4] = [
+            &|record| record.connection.ssh.clone_from(&ssh),
+            &|record| record.device.tunnel_command.clone_from(&command),
+            &|record| {
+                record.device.socks_proxy = Some(SocksProxyRecord {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1080,
+                    username: String::new(),
+                });
+            },
+            &|record| {
+                record.device.cloudflare_tunnel = Some(CloudflareTunnelRecord {
+                    access_hostname: "db.example.com".to_owned(),
+                    local_port: None,
+                    auth_method: CloudflareAuthTag::BrowserSso,
+                    expose_to_lan: false,
+                    binary_path: String::new(),
+                });
+            },
+        ];
+        let settings = |saved: &SavedConnection| published(saved, DriverNames::Core, &[]).settings;
+
+        for (kind, turn_on) in turned_on.into_iter().enumerate() {
+            let mut record = LibraryConnectionRecord::from(&shared);
+            turn_on(&mut record);
+            let on = saved(record).unwrap();
+            let mut record = LibraryConnectionRecord::from(&on);
+            record.connection.ssh = None;
+            record.device.tunnel_command = None;
+            record.device.socks_proxy = None;
+            record.device.cloudflare_tunnel = None;
+            let off = saved(record).unwrap();
+
+            assert_eq!(
+                (on.host.as_str(), on.port, on.tls.mode),
+                ("db.example.com", 8080, TlsMode::Disable),
+                "{kind}"
+            );
+            assert_eq!(settings(&on)["additionalFields"].get("databaseUrl"), None, "{kind}");
+            assert_eq!(
+                settings(&off)["additionalFields"],
+                json!({"databaseUrl": "http://db.example.com:8080"}),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_mariadb_row_opens_on_mysql_and_stays_mariadb_through_an_edit() {
+        let row = |host: &str| {
+            json!({"name": "Shop", "host": host, "port": 3306, "database": "shop", "username": "app",
+                "type": "MariaDB"})
+        };
+        let shared = team_connection(Uuid::from_u128(1), &row("db"), DriverNames::Core);
+        let mut record = LibraryConnectionRecord::from(&shared);
+        "db2".clone_into(&mut record.connection.host);
+
+        let moved = saved(record).unwrap();
+
+        assert_eq!(
+            (shared.driver_id.as_str(), moved.driver_id.as_str()),
+            ("mysql", "mysql")
+        );
+        assert_eq!(published(&moved, DriverNames::Core, &[]).settings, row("db2"));
     }
 
     // The app gets the core's one list for a shared row: a key-less tunnel's agent and default keys, and a SQLite file.
@@ -950,6 +1141,10 @@ mod tests {
                 role: Some(Role::Editor),
                 writable: true,
                 syncs_passwords: true,
+                encryption: Some(TeamEncryption::Sealed),
+                access: Some(TeamAccess::RotationDue),
+                unreadable_items: 2,
+                waiting_items: 3,
                 items: vec![TeamItem {
                     item: TeamLibraryItem {
                         kind: TeamLibraryKind::Folder,
@@ -965,6 +1160,10 @@ mod tests {
 
         assert_eq!(info.team_id, wire(5));
         assert_eq!(info.role, Some(TeamRoleTag::Editor));
+        assert_eq!(info.encryption, Some(TeamEncryptionTag::Sealed));
+        assert_eq!(info.access, Some(TeamAccessTag::RotationDue));
+        assert_eq!(info.unreadable_items, 2);
+        assert_eq!(info.waiting_items, 3);
         assert_eq!(info.items[0].kind, TeamLibraryKindTag::Folder);
         assert_eq!(info.items[0].updated_by.as_deref(), Some("Ada"));
         assert_eq!(info.items[0].updated_at_ms, Some(1_700_000_000_000));

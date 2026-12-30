@@ -11,10 +11,12 @@ use super::sidebar_list::SidebarList;
 use super::sidebar_object::SidebarObject;
 use super::tree_menu::DISCONNECT_SESSION;
 use super::tree_node::{NodeKind, TreeNode};
+use crate::workspace::PendingCatalogKind;
 
 /// The class every connection's icon carries, which its colour's rule
 /// in style.css needs beside the colour's class.
 const CONNECTION_ICON: &str = "tp-connection-icon";
+const COLOR_DOT: &str = "tp-connection-tag";
 
 mod imp {
     use super::*;
@@ -32,11 +34,14 @@ mod imp {
         pub(super) watched: RefCell<Option<(TreeNode, Vec<glib::SignalHandlerId>)>>,
         pub(super) bindings: RefCell<Vec<glib::Binding>>,
         pub(super) expansion: RefCell<Option<(gtk::TreeListRow, glib::SignalHandlerId)>>,
+        /// Follows high contrast while the row shows a connection.
+        pub(super) contrast: RefCell<Option<glib::SignalHandlerId>>,
         pub(super) emptiness: RefCell<Option<(gtk::gio::ListStore, glib::SignalHandlerId)>>,
         // A new list changes the count of a kind's group whose row stays bound.
         pub(super) counted: RefCell<Option<(SidebarList, glib::SignalHandlerId)>>,
         // The expander still says open or folded from an earlier row, which GTK leaves on it.
         pub(super) stated: Cell<bool>,
+        pub(super) pending: Cell<Option<PendingCatalogKind>>,
     }
 
     // A widget's accessible role is fixed once it is made, so the parts a
@@ -59,9 +64,11 @@ mod imp {
                 watched: RefCell::new(None),
                 bindings: RefCell::new(Vec::new()),
                 expansion: RefCell::new(None),
+                contrast: RefCell::new(None),
                 emptiness: RefCell::new(None),
                 counted: RefCell::new(None),
                 stated: Cell::new(false),
+                pending: Cell::new(None),
             }
         }
     }
@@ -82,10 +89,24 @@ mod imp {
             // position, and a search binds two hundred rows at once.
             row.set_has_tooltip(true);
             row.connect_query_tooltip(|row, _, _, _, tooltip| {
-                let Some(object) = row.shown().and_downcast::<SidebarObject>() else {
+                let shown = row.shown();
+                // A database's row is indented, so a long name is cut off.
+                let database = shown
+                    .and_downcast_ref::<TreeNode>()
+                    .filter(|node| node.kind() == NodeKind::Database);
+                if let Some(node) = database {
+                    tooltip.set_text(Some(&node.title()));
+                    return true;
+                }
+                let Some(object) = shown.and_downcast::<SidebarObject>() else {
                     return false;
                 };
-                tooltip.set_text(Some(&object.qualified_name()));
+                let name = object.qualified_name();
+                let text = match row.imp().pending.get() {
+                    Some(pending) => when_saved(&name, pending),
+                    None => name,
+                };
+                tooltip.set_text(Some(&text));
                 true
             });
             row.append(&self.icon);
@@ -101,6 +122,9 @@ mod imp {
 /// most rows show tables, and opening a schema makes two hundred rows at
 /// once.
 pub(super) struct Status {
+    /// The connection's color in high contrast, where the icon is in the
+    /// text's color.
+    pub(super) dot: gtk::Box,
     pub(super) spinner: adw::Spinner,
     /// Disconnects an open connection, as GNOME Files ejects a mount.
     pub(super) eject: gtk::Button,
@@ -121,6 +145,7 @@ impl Status {
         eject.set_action_target_value(Some(&String::new().to_variant()));
         eject.set_action_name(Some(DISCONNECT_SESSION));
         Self {
+            dot: crate::ui::connection_appearance::color_dot(None),
             spinner: adw::Spinner::builder().visible(false).build(),
             eject,
             problem: gtk::Image::builder()
@@ -181,6 +206,7 @@ impl TreeRow {
     pub(super) fn status(&self) -> &Status {
         self.imp().status.get_or_init(|| {
             let status = Status::new();
+            self.append(&status.dot);
             self.append(&status.spinner);
             self.append(&status.eject);
             self.append(&status.problem);
@@ -212,6 +238,13 @@ impl TreeRow {
                 node.disconnect(watch);
             }
         }
+        if let Some(watch) = imp.contrast.take() {
+            adw::StyleManager::default().disconnect(watch);
+        }
+        // The next thing the row shows may have no color.
+        if let Some(status) = imp.status.get() {
+            status.dot.set_visible(false);
+        }
         if let Some((row, watch)) = imp.expansion.take() {
             row.disconnect(watch);
         }
@@ -220,6 +253,34 @@ impl TreeRow {
         }
         if let Some((rows, watch)) = imp.counted.take() {
             rows.disconnect(watch);
+        }
+        if imp.pending.replace(None).is_some() {
+            set_classes(&imp.name, &[]);
+        }
+    }
+
+    /// Mark the table or the schema the row shows as waiting for Save, or
+    /// take the mark off.
+    pub(super) fn set_pending(&self, pending: Option<PendingCatalogKind>) {
+        let imp = self.imp();
+        let Some(kind) = self.shown().as_ref().and_then(markable_kind) else {
+            return;
+        };
+        if imp.pending.replace(pending) == pending {
+            return;
+        }
+        let classes: &[&str] = match pending {
+            Some(PendingCatalogKind::Drop) => &["tp-pending-drop"],
+            Some(PendingCatalogKind::Truncate) => &["tp-pending-truncate"],
+            None => &[],
+        };
+        set_classes(&imp.name, classes);
+        let description = match pending {
+            Some(pending) => when_saved(&kind, pending),
+            None => kind,
+        };
+        if let Some(item) = imp.item.upgrade() {
+            describe(&item, &description);
         }
     }
 
@@ -313,6 +374,7 @@ impl TreeRow {
             NodeKind::ObjectGroup => self.show_object_group(item, node),
             NodeKind::Placeholder => self.show_plain(item, crate::ui::icons::VIEW_GRID, ""),
             NodeKind::Connection => self.show_connection(node),
+            NodeKind::Database => self.show_database(item, node),
         }
     }
 
@@ -366,17 +428,93 @@ impl TreeRow {
             }));
         }
         imp.watched.replace(Some((node.clone(), watches)));
+        let (row, shown) = (self.downgrade(), node.downgrade());
+        imp.contrast
+            .replace(Some(adw::StyleManager::default().connect_high_contrast_notify(
+                move |style| {
+                    if let (Some(row), Some(node)) = (row.upgrade(), shown.upgrade()) {
+                        row.show_color(&node.color_class(), style.is_high_contrast());
+                    }
+                },
+            )));
         self.follow(node);
+    }
+
+    /// A database, and what its session is doing, which follow the node
+    /// while the row shows it. The connection's own says it is active, and
+    /// its connection's row says how the session does.
+    fn show_database(&self, item: &gtk::ListItem, node: &TreeNode) {
+        self.show_plain(item, crate::ui::icons::DRIVE_HARDDISK, "");
+        if node.is_active_database() {
+            let label = self.kind();
+            // Translators: the database a connection opened, among the server's databases.
+            label.set_label(&crate::i18n::gettext("Active"));
+            label.set_visible(true);
+            describe(item, &crate::i18n::gettext("Database, active"));
+            return;
+        }
+        if let Some(key) = node.key() {
+            self.status()
+                .eject
+                .set_action_target_value(Some(&crate::ui::session_target::to_variant(&key)));
+        }
+        let mut watches = Vec::new();
+        for property in ["open", "busy", "problem", "system"] {
+            let row = self.downgrade();
+            watches.push(node.connect_notify_local(Some(property), move |node, _| {
+                if let Some(row) = row.upgrade() {
+                    row.follow_database(node);
+                }
+            }));
+        }
+        self.imp().watched.replace(Some((node.clone(), watches)));
+        self.follow_database(node);
+    }
+
+    fn follow_database(&self, node: &TreeNode) {
+        let problem = node.problem();
+        let (open, busy, failed) = (node.open(), node.busy(), !problem.is_empty());
+        self.show_suffix(busy, open && !busy && !failed, !busy && failed);
+        let shown = &self.status().problem;
+        if failed && shown.tooltip_text().as_deref() != Some(problem.as_str()) {
+            shown.set_tooltip_text(Some(&problem));
+        }
+        let description = if busy && !open {
+            crate::i18n::gettext("Database, opening")
+        } else if open && failed {
+            crate::i18n::gettext_f("Database, connected. {problem}", &[("problem", &problem)])
+        } else if open {
+            crate::i18n::gettext("Database, connected")
+        } else if node.system() {
+            // Translators: a database the server keeps for itself, such as postgres or master.
+            crate::i18n::gettext("System database")
+        } else {
+            crate::i18n::gettext("Database")
+        };
+        if let Some(item) = self.imp().item.upgrade() {
+            describe(&item, &description);
+        }
+    }
+
+    /// The connection's color, on its icon or, in high contrast, on the
+    /// dot after its name.
+    pub(super) fn show_color(&self, color: &str, high_contrast: bool) {
+        let classes: &[&str] = if color.is_empty() {
+            &[]
+        } else {
+            &[CONNECTION_ICON, color]
+        };
+        set_classes(&self.imp().icon, classes);
+        let dot = &self.status().dot;
+        if !color.is_empty() {
+            set_classes(dot, &[COLOR_DOT, color]);
+        }
+        dot.set_visible(high_contrast && !color.is_empty());
     }
 
     fn follow(&self, node: &TreeNode) {
         let imp = self.imp();
-        let color = node.color_class();
-        if color.is_empty() {
-            set_classes(&imp.icon, &[]);
-        } else {
-            set_classes(&imp.icon, &[CONNECTION_ICON, color.as_str()]);
-        }
+        self.show_color(&node.color_class(), adw::StyleManager::default().is_high_contrast());
         let problem = node.problem();
         let (open, busy, failed) = (node.open(), node.busy(), !problem.is_empty());
         self.show_suffix(busy, open && !busy && !failed, !busy && failed);
@@ -415,6 +553,26 @@ impl TreeRow {
         if let Some(kind) = self.imp().kind.get() {
             kind.set_visible(false);
         }
+    }
+}
+
+/// What a screen reader calls a row that can wait for Save: a table or a
+/// schema.
+fn markable_kind(shown: &glib::Object) -> Option<String> {
+    if let Some(object) = shown.downcast_ref::<SidebarObject>() {
+        return Some(object.kind_name());
+    }
+    let node = shown.downcast_ref::<TreeNode>()?;
+    (node.kind() == NodeKind::Schema).then(|| crate::i18n::gettext("Schema"))
+}
+
+fn when_saved(what: &str, pending: PendingCatalogKind) -> String {
+    let args = [("what", what)];
+    match pending {
+        // Translators: a table's or a schema's name, or its kind, in a row whose drop waits for Save.
+        PendingCatalogKind::Drop => crate::i18n::gettext_f("{what}, dropped when you save", &args),
+        // Translators: a table's name, or its kind, in a row whose truncate waits for Save.
+        PendingCatalogKind::Truncate => crate::i18n::gettext_f("{what}, emptied when you save", &args),
     }
 }
 

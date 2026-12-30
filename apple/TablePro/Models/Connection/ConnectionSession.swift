@@ -48,6 +48,8 @@ struct ConnectionSession: Identifiable {
 
     // Never persisted.
     var cachedPassword: String?
+    // A link carried it, so it stays with this session and its server.
+    var cachesLinkPassword = false
 
     var resolvedBrowseDatabase: String {
         browseDatabase ?? connection.database
@@ -134,7 +136,7 @@ struct ConnectionSession: Identifiable {
             && status == other.status
             && liveness == other.liveness
             && recovery == other.recovery
-            && connection == other.connection
+            && connection.isSameRecord(as: other.connection)
             && pendingTruncates == other.pendingTruncates
             && pendingDeletes == other.pendingDeletes
             && tableOperationOptions == other.tableOperationOptions

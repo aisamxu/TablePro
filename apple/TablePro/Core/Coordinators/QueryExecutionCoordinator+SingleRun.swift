@@ -98,6 +98,7 @@ extension QueryExecutionCoordinator {
         let safeModeIsReadOnly = parent.runsAtReadOnly
         let held = parent.manualCommitRun(skipped: isTableTab || isAutoLoad)
         let bound = request.bound
+        let expectsFloats = parent.tableReadExpectsFloats(for: tab, sql: sql)
         let failureOutput = ServerOutputBox()
 
         run.launch { [weak self] run in
@@ -146,12 +147,13 @@ extension QueryExecutionCoordinator {
                             return try await queryExecutor.executeQuery(
                                 driver: driver,
                                 sql: sent.sql,
-                                parameters: bound?.values ?? keyValues?.map { $0 as Any? },
+                                parameters: bound?.values ?? keyValues?.map { $0 as Any? } ?? (expectsFloats ? [] : nil),
                                 rowCap: sent.rowCap,
                                 safeModeIsReadOnly: safeModeIsReadOnly,
                                 // The sink path is byte-identical only where no post-fetch pass rewrites the rows: it
                                 // carries no `[[PluginCellValue]]` for an unloaded-value fold or a backward page to walk.
                                 allowsColumnSink: isTableTab && unloadedLayout == nil && !reversesRows,
+                                filling: isTableTab ? tabId : nil,
                                 capturingOutputInto: isTableTab ? nil : failureOutput
                             )
                         }
@@ -238,6 +240,8 @@ extension QueryExecutionCoordinator {
                     absentCells: fetchResult.absentCells,
                     unloadedCells: fetchResult.unloadedCells,
                     columnOrigins: fetchResult.columnOrigins,
+                    valueTypes: fetchResult.valueTypes,
+                    unreadableColumn: fetchResult.unreadableColumn,
                     store: fetchResult.store,
                     prepared: prepared,
                     trigger: trigger
@@ -283,7 +287,8 @@ extension QueryExecutionCoordinator {
                     isAutoLoad: isAutoLoad,
                     trigger: trigger,
                     traceToken: traceToken,
-                    serverOutput: failureOutput.output
+                    serverOutput: failureOutput.output,
+                    origin: isTableTab ? .tableLoad : .statement(request.anchor)
                 )
                 if isShown, judgesFailure {
                     parent.settleCatalogPage(catalogCheck, confirmed: confirmedColumns, installed: false)

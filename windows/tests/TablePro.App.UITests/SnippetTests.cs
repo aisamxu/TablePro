@@ -47,7 +47,7 @@ public sealed partial class ShellTests
         // Past the last field the caret goes to the end, and the statement runs as written.
         app.Chord(() => SelectedText(app, "Query 1").Length == 0, VirtualKeyShort.TAB);
         app.Chord(
-            () => app.Find("QueryStatus").Name.StartsWith("Rows:", StringComparison.Ordinal),
+            () => AppSession.TextOf(app.Find("QueryStatus")).StartsWith("Rows:", StringComparison.Ordinal),
             VirtualKeyShort.CONTROL,
             VirtualKeyShort.ENTER);
     }
@@ -90,8 +90,8 @@ public sealed partial class ShellTests
 
         // The pane's Insert in editor gives a blank tab the query with its first field selected.
         app.Chord(() => Opened("Query 3"), VirtualKeyShort.CONTROL, VirtualKeyShort.KEY_T);
-        app.Click(app.Find("ViewMenu"), () => app.TryFindMenuItem("Show saved queries") is not null);
-        app.Click(app.FindMenuItem("Show saved queries"), () => app.TryFind("SavedQueriesTree") is { IsOffscreen: false });
+        app.Click(app.Find("ViewMenu"), () => app.TryFindMenuItem("Saved queries") is not null);
+        app.Click(app.FindMenuItem("Saved queries"), () => app.TryFind("SavedQueriesTree") is { IsOffscreen: false });
         InsertSaved(app, () => app.FindByNamePrefix("Tracks ranked,", app.Find("SavedQueriesTree")), "Query 3");
         Assert.Equal("SELECT * FROM Track ORDER BY 1 ASC;", TabLines(app, "Query 3"));
         Assert.True(Retry.WhileFalse(
@@ -99,6 +99,43 @@ public sealed partial class ShellTests
             AppSession.Wait,
             throwOnTimeout: false).Success, SelectedText(app, "Query 3"));
         app.Screenshot("377-snippet-from-saved-queries");
+    }
+
+    [Theory]
+    [MemberData(nameof(Themes))]
+    public void EditingASavedQueryKeepsEveryLine(string theme)
+    {
+        const string sql = "SELECT *\nFROM table_name\nWHERE condition;";
+        using var app = AppSession.Launch(theme);
+        OpenSample(app);
+
+        app.TypeInto("Query 1", "sel");
+        app.FindByNamePrefix("sel, SELECT", app.Find("CompletionList"));
+        app.Chord(() => TabLines(app, "Query 1") == sql, VirtualKeyShort.TAB);
+        app.Click(app.Find("QueryMenu"), () => app.TryFindMenuItem("Save query...") is { IsEnabled: true });
+        app.Click(app.FindMenuItem("Save query..."), () => app.TryFind("SavedQueryNameBox") is not null);
+        app.Find("SavedQueryNameBox").AsTextBox().Text = "Three lines";
+        app.PressDialogButton();
+        Assert.True(Retry.WhileTrue(() => app.TryFind("SavedQueryNameBox") is not null, AppSession.Wait, throwOnTimeout: false).Success);
+
+        app.Click(app.Find("ViewMenu"), () => app.TryFindMenuItem("Saved queries") is not null);
+        app.Click(app.FindMenuItem("Saved queries"), () => app.TryFind("SavedQueriesTree") is { IsOffscreen: false });
+        AutomationElement Saved(string name) => app.FindByNamePrefix(name + ",", app.Find("SavedQueriesTree"));
+        app.RightClick(() => Saved("Three lines"), () => app.TryFindMenuItem("Edit...") is not null);
+        app.Click(app.FindMenuItem("Edit..."), () => app.TryFind("SavedQuerySqlBox") is not null);
+        var shown = app.Find("SavedQuerySqlBox").AsTextBox().Text;
+        Assert.Equal(sql, shown.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n'));
+        app.Screenshot("448-edit-saved-query-lines");
+        app.Find("SavedQueryNameBox").AsTextBox().Text = "Renamed";
+        app.PressDialogButton();
+        Assert.True(Retry.WhileTrue(() => app.TryFind("SavedQuerySqlBox") is not null, AppSession.Wait, throwOnTimeout: false).Success);
+
+        app.Chord(
+            () => app.Find("Tabs").FindFirstDescendant(condition => condition.ByName("Query 2")) is not null,
+            VirtualKeyShort.CONTROL,
+            VirtualKeyShort.KEY_T);
+        InsertSaved(app, () => Saved("Renamed"), "Query 2");
+        Assert.Equal(sql, TabLines(app, "Query 2"));
     }
 
     // The text pattern's line breaks are the document's own, which the tests compare as '\n'.

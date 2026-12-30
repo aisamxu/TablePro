@@ -30,6 +30,10 @@ struct QueryFetchResult {
     var unloadedCells: [Int: [Int: Int]] = [:]
     // See `PluginQueryResult.columnOrigins`.
     var columnOrigins: [PluginColumnOrigin?]?
+    // See `PluginQueryResult.valueTypes`.
+    var valueTypes: [Int: [String?]] = [:]
+    // See `PluginQueryResult.unreadableColumn`.
+    var unreadableColumn: String?
 
     // The column-batch sink (#4523) filled this store directly, so `rows` is empty. nil on the `[[PluginCellValue]]` path.
     var store: StoredResult?
@@ -117,31 +121,34 @@ final class QueryExecutor {
         rowCap: Int?,
         safeModeIsReadOnly: Bool = false,
         allowsColumnSink: Bool = false,
+        filling browse: UUID? = nil,
         capturingOutputInto failureOutput: ServerOutputBox?
     ) async throws -> QueryFetchResult {
         guard let failureOutput else {
             return try await executeQuery(
                 driver: driver, sql: sql, parameters: parameters, rowCap: rowCap,
-                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink
+                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink, filling: browse
             )
         }
         return try await ServerOutputCapture.running(on: driver, failureOutput: failureOutput) {
             try await executeQuery(
                 driver: driver, sql: sql, parameters: parameters, rowCap: rowCap,
-                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink
+                safeModeIsReadOnly: safeModeIsReadOnly, allowsColumnSink: allowsColumnSink, filling: browse
             )
         }
     }
 
+    // `browse` is the grid tab the rows fill, set on that tab's own reads only.
     func executeQuery(
         driver: DatabaseDriver,
         sql: String,
         parameters: [Any?]? = nil,
         rowCap: Int?,
         safeModeIsReadOnly: Bool = false,
-        allowsColumnSink: Bool = false
+        allowsColumnSink: Bool = false,
+        filling browse: UUID? = nil
     ) async throws -> QueryFetchResult {
-        let context = driver.readOnlyRunContext(safeModeIsReadOnly: safeModeIsReadOnly)
+        let context = driver.runContext(safeModeIsReadOnly: safeModeIsReadOnly, filling: browse)
         if let parameters {
             return try await Self.fetchQueryDataParameterized(
                 driver: driver,
@@ -204,7 +211,9 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
         )
     }
 
@@ -228,7 +237,8 @@ final class QueryExecutor {
         )
     }
 
-    // A non-nil context is Read-Only's, which the bounded read and its fallback both carry.
+    // A non-nil context is what the run carries (Read-Only's, the grid tab it fills), which the bounded read and its
+    // fallback both carry.
     @concurrent
     nonisolated static func fetchQueryData(
         driver: DatabaseDriver,
@@ -266,7 +276,9 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
         )
     }
 
@@ -306,7 +318,9 @@ final class QueryExecutor {
             rowLocators: result.rowLocators,
             exportDocuments: result.exportDocuments,
             absentCells: result.absentCells,
-            columnOrigins: result.columnOrigins
+            columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
+            unreadableColumn: result.unreadableColumn
         )
     }
 
@@ -342,6 +356,7 @@ final class QueryExecutor {
             resultColumnMeta: result.columnMeta,
             timing: result.timing,
             columnOrigins: result.columnOrigins,
+            valueTypes: result.valueTypes,
             store: stored
         )
     }
@@ -448,7 +463,8 @@ final class QueryExecutor {
     static func parseSchemaMetadata(
         _ schema: FetchedTableSchema,
         rowMatchExcludedTypePrefixes: [String] = [],
-        rowMatchTextTypePrefixes: [String] = []
+        rowMatchTextTypePrefixes: [String] = [],
+        readsWholeFloats: Bool = false
     ) -> ParsedSchemaMetadata {
         var defaults: [String: String?] = [:]
         var nullable: [String: Bool] = [:]
@@ -460,14 +476,7 @@ final class QueryExecutor {
             identity[col.name] = col.identityKind
             declaredTypes[col.name] = col.dataType
         }
-        var fks: [String: ForeignKeyInfo]?
-        if let foreignKeys = schema.foreignKeys {
-            var byColumn: [String: ForeignKeyInfo] = [:]
-            for fk in foreignKeys {
-                byColumn[fk.column] = fk
-            }
-            fks = byColumn
-        }
+        let fks = schema.foreignKeys.map(ForeignKeyConstraintSpan.byColumn)
         let viewTarget = schema.viewRowEditing?.writeTarget
         if let viewTarget {
             overlayBaseColumns(of: viewTarget, defaults: &defaults, nullable: &nullable, identity: &identity)
@@ -484,6 +493,9 @@ final class QueryExecutor {
                 comments[col.name] = comment
             }
         }
+        let floatColumns = readsWholeFloats
+            ? Set(schema.columns.filter { MySQLServerValues.isFloatWithoutDecimals($0.dataType) }.map(\.name))
+            : []
         return ParsedSchemaMetadata(
             columnDefaults: defaults,
             columnForeignKeys: fks,
@@ -500,7 +512,8 @@ final class QueryExecutor {
             isAuthoritative: true,
             rowMatchPolicy: RowMatchPolicy(
                 excludedColumns: columns(in: schema.columns, typedAnyOf: rowMatchExcludedTypePrefixes),
-                textColumns: columns(in: schema.columns, typedAnyOf: rowMatchTextTypePrefixes)
+                textColumns: columns(in: schema.columns, typedAnyOf: rowMatchTextTypePrefixes).subtracting(floatColumns),
+                floatColumns: floatColumns
             ),
             columnDeclaredTypes: declaredTypes,
             viewRowEditing: schema.viewRowEditing

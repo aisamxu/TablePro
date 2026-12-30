@@ -1,39 +1,44 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tablepro_core::column::{ColumnDefault, ColumnInfo, ColumnKind, ResultColumn, TemporalZone};
+use tablepro_core::browse::exact_key_position;
+use tablepro_core::column::{ColumnInfo, ColumnKind, ResultColumn, TemporalZone};
 use tablepro_core::dialect::SqlDialect;
 use tablepro_core::edit::{
-    CellInput, EditContext, EditParseError, ResultLock, new_draft_cell, parse_edit_text, read_only_reason,
-    result_source, result_target, value_for_column,
+    CellInput, EditContext, EditParseError, ResultLock, new_draft_cell, read_only_reason, result_source, result_target,
+    value_for_column,
 };
 use tablepro_core::edits::{
-    RowKey, RowState, SaveOutcome, SaveSnapshot, StatementSource, TabChangeTracker, TrackedChanges, TrackerEdit,
-    TrackerRejection, UnknownCause, pk_identity,
+    RowKey, RowState, SaveOutcome, StatementSource, TabChangeTracker, TrackedChanges, TrackerEdit, TrackerRejection,
+    UnknownCause, pk_identity,
 };
-use tablepro_core::export::value_to_text;
 use tablepro_core::meta::{RowIdentity, TableRef};
-use tablepro_core::save::{ChangeSet, SavePlan, plan_save};
-use tablepro_core::sql_syntax::StatementAccess;
-use tablepro_core::statement::Statement;
-use tablepro_core::value::same_value;
-use tablepro_core::{
-    CommitResolution, DriverError, ErrorCategory, SafeModeLevel, Value, WriteGate, WriteKind, WriteReport,
-};
+use tablepro_core::save::{SavePlan, plan_save};
+use tablepro_core::{CommitResolution, DriverError, ErrorCategory, Value, WriteReport};
 use tablepro_session::runtime::Tasks;
-use tablepro_session::{OperationError, OperationKind, Session};
+use tablepro_session::{OperationError, Session};
 
 use crate::cancel_token::{CancelToken, token};
 use crate::catalog::TableName;
-use crate::error::{BoxedErrorInfo, CoreError};
+use crate::error::{CoreError, ErrorInfo};
 use crate::results::{ResultSet, ResultStore, ValueKind};
 use crate::runtime::on_runtime;
 use crate::ui_model::ChangeSummaryInfo;
 
 mod copy;
+#[cfg(all(test, feature = "engines"))]
+mod exact_key_tests;
 mod paste;
+mod save;
+mod values;
 
 pub use paste::{PasteRead, PasteSource, PastedRows, paste_byte_limit};
+use save::planned;
+pub(crate) use save::{resolve_commit, save_gate};
+use values::{
+    cell_input, copied_back, copied_value, copies_exactly, editable, editable_in_new_row, filled_by_server, key_value,
+    not_copyable, pending_cell, takes_default, typed_read, unread_original, unwritable,
+};
 
 // Tells one editor's pasted rows from another's.
 static NEXT_EDITOR: AtomicU64 = AtomicU64::new(1);
@@ -45,6 +50,12 @@ pub enum CellEdit {
     Null,
     // The server's value: an insert leaves the column out, an update sets it to DEFAULT.
     Default,
+    // The double this text names, where `PendingCell::float` marks one: there typed text binds as text, so a REAL put
+    // back as typed would come back as TEXT. Any other column parses it as typed.
+    Float { value: String },
+    // The value a toggle picked: a boolean whatever the cell holds, where the text would stay text over text in a
+    // document store's sampled column.
+    Toggle { value: bool },
 }
 
 // Why no row of the table, of the page or of the query result can be changed.
@@ -125,6 +136,10 @@ pub struct PendingCell {
     pub kind: PendingKind,
     // The whole value as text, empty for NULL and DEFAULT.
     pub text: String,
+    // A double where `keeps_float_storage` holds, which its text would put back as TEXT: `CellEdit::Float` keeps it.
+    pub float: bool,
+    // A boolean in a boolean column, which its text would put back as text over text: `CellEdit::Toggle` keeps it.
+    pub toggle: bool,
 }
 
 // One pending cell of a data row, by its place in the result set.
@@ -195,9 +210,9 @@ pub struct SavePreview {
 pub enum RowSaveOutcome {
     Saved { rows: Option<u64> },
     // Nothing was written. `row` is the place of the row the save stopped at, when the engine said.
-    RolledBack { error: BoxedErrorInfo, row: Option<u64> },
+    RolledBack { error: Box<ErrorInfo>, row: Option<u64> },
     // The save may have landed in part or in full; saving again could write it twice.
-    Unknown { error: BoxedErrorInfo, row: Option<u64> },
+    Unknown { error: Box<ErrorInfo>, row: Option<u64> },
 }
 
 // Why the tracker refused a save before anything was sent. The app words it.
@@ -421,7 +436,7 @@ impl TableEditor {
     fn key(&self, rows: &ResultSet, read: &[ResultColumn], row: u64) -> Result<Vec<Value>, CoreError> {
         let mut key = Vec::new();
         for (index, column) in self.columns.iter().enumerate().filter(|(_, column)| column.primary_key) {
-            let value = key_value(rows, read, row, index, column).ok_or_else(|| {
+            let value = self.key_cell(rows, read, row, index, column).ok_or_else(|| {
                 CoreError::failed(
                     "edit.key_unreadable",
                     format!(
@@ -433,6 +448,22 @@ impl TableEditor {
             key.push(value);
         }
         Ok(key)
+    }
+
+    // The value that names `row` in the key column at `index`. A page reads it beside a cell that can show two values
+    // alike, such as a ClickHouse time in the hour a clock change repeats.
+    fn key_cell(
+        &self,
+        rows: &ResultSet,
+        read: &[ResultColumn],
+        row: u64,
+        index: usize,
+        column: &ColumnInfo,
+    ) -> Option<Value> {
+        match exact_key_position(read, self.columns.len(), index) {
+            Some(position) => rows.stored_value(row, position).filter(|value| !value.is_null()),
+            None => key_value(rows, read, row, index, column),
+        }
     }
 
     // The stable key of a data row, read from its primary key so the edit survives a later sort, filter or page.
@@ -447,24 +478,8 @@ impl TableEditor {
             .iter()
             .enumerate()
             .filter(|(_, column)| column.primary_key)
-            .find(|(index, column)| key_value(rows, read, row, *index, column).is_none())
+            .find(|(index, column)| self.key_cell(rows, read, row, *index, column).is_none())
             .map(|(_, column)| column.name.clone())
-    }
-
-    fn input(
-        &self,
-        column: &ColumnInfo,
-        edit: &CellEdit,
-        context: EditContext,
-        read: Option<&Value>,
-    ) -> Result<CellInput, CoreError> {
-        let input = match edit {
-            CellEdit::Text { text } => parse_edit_text(text, column, context, read).map_err(parse_error)?,
-            CellEdit::Null if column.nullable => CellInput::Value(Value::Null),
-            CellEdit::Null => return Err(parse_error(EditParseError::Required)),
-            CellEdit::Default => CellInput::Default,
-        };
-        Ok(input)
     }
 
     fn check_cell(
@@ -494,7 +509,7 @@ impl TableEditor {
             true => EditContext::InsertDraft,
             false => EditContext::UpdateRow,
         };
-        self.input(column, edit, context, read)
+        cell_input(column, edit, context, read).map_err(parse_error)
     }
 
     // The value the row holds in `column` now, read as the catalog's type where the server text is exact.
@@ -509,25 +524,33 @@ impl TableEditor {
         self.columns.iter().map(new_draft_cell).collect()
     }
 
-    // A copy of `row`: its key and the columns the server computes start as a new row's; the rest copy its value or
-    // its pending edit.
-    fn duplicate_cells(&self, rows: &ResultSet, read: &[ResultColumn], key: &RowKey) -> Vec<CellInput> {
+    // A copy of the data row at `row`, or of a new row: its key and the columns the server computes start as a new
+    // row's; the rest copy its pending edit or its value, and a value no copy names exactly refuses the whole copy.
+    fn duplicate_cells(
+        &self,
+        rows: &ResultSet,
+        read: &[ResultColumn],
+        row: Option<u64>,
+        key: &RowKey,
+    ) -> Result<Vec<CellInput>, CoreError> {
+        let dialect = self.session.current_dialect();
         let tracker = self.tracker();
-        let row = self.position_of(rows, read, key);
         self.columns
             .iter()
             .enumerate()
             .map(|(index, column)| {
-                if column.primary_key || !editable_in_new_row(column) {
-                    return new_draft_cell(column);
+                if column.primary_key || filled_by_server(column) {
+                    return Ok(new_draft_cell(column));
                 }
                 if let Some(input) = tracker.pending_input(key, index) {
-                    return input;
+                    return Ok(input);
                 }
-                match row.and_then(|row| self.stored(rows, read, row, index)) {
-                    Some(value) => CellInput::Value(value),
-                    None => new_draft_cell(column),
-                }
+                let Some(row) = row else {
+                    return Ok(new_draft_cell(column));
+                };
+                copied_value(dialect.as_deref(), read, &self.columns, rows, row, index)
+                    .map(CellInput::Value)
+                    .ok_or_else(|| not_copyable(&column.name, row))
             })
             .collect()
     }
@@ -642,13 +665,19 @@ impl TableEditor {
         }
     }
 
-    // Whether a copy of the row holds its values exactly. PostgreSQL's server text for a float, a time or money may not
-    // name the stored value (core ADR 0015), so such a query result row is not duplicated; a table page's are typed.
+    // Whether a copy of the row holds its values exactly, as `duplicate_rows` refuses one that does not. PostgreSQL's
+    // server text for a float, a time or money may not name the stored value (core ADR 0015), and a value the driver
+    // could not decode names none, on a table page as in a query result; a pending edit is copied instead.
     pub fn copies_exactly(&self, rows: Arc<ResultSet>, row: u64) -> bool {
-        match &self.layout {
-            Layout::Page => true,
-            Layout::Result { read, .. } => copies_exactly(read, &self.columns, &rows, row),
-        }
+        let read = rows.result_columns();
+        // A row whose key cannot be read holds no edit, and `duplicate_rows` refuses it for its key.
+        let key = self.row_key(&rows, &read, row).ok();
+        let dialect = self.session.current_dialect();
+        let tracker = self.tracker();
+        copies_exactly(dialect.as_deref(), &read, &self.columns, &rows, row, |index| {
+            key.as_ref()
+                .is_some_and(|key| tracker.pending_input(key, index).is_some())
+        })
     }
 
     // The table a save writes, as the result's driver named it; None while a query result is locked.
@@ -754,7 +783,11 @@ impl TableEditor {
             .into_iter()
             .filter_map(|id| tracker.draft_inputs(id))
             .map(|cells| OverlayRow {
-                cells: cells.iter().map(pending_cell).collect(),
+                cells: cells
+                    .iter()
+                    .enumerate()
+                    .map(|(index, input)| pending_cell(input, self.columns.get(index)))
+                    .collect(),
             })
             .collect();
         let read = rows.result_columns();
@@ -781,7 +814,7 @@ impl TableEditor {
                     cells.push(OverlayCell {
                         row,
                         column: column as u32,
-                        cell: pending_cell(&input),
+                        cell: pending_cell(&input, self.columns.get(column)),
                     });
                 }
             }
@@ -811,18 +844,23 @@ impl TableEditor {
         let tracker_edit = if row < data_rows {
             self.check_layout(&rows, &read)?;
             let original = self.stored(&rows, &read, row, index);
-            let value = self.check_cell(dialect.as_deref(), info, &edit, false, original.as_ref())?;
+            let typed = typed_read(&rows, row, index).or_else(|| original.clone());
+            let value = self.check_cell(dialect.as_deref(), info, &edit, false, typed.as_ref())?;
             let row_key = self.row_key(&rows, &read, row)?;
             TrackerEdit::Cell {
                 row_key,
                 col: index,
-                original: original.unwrap_or(Value::Null),
+                original: original
+                    .unwrap_or_else(|| unread_original(dialect.as_deref(), &read, &self.columns, &rows, row, index)),
                 value,
             }
         } else {
             let draft_id = draft_at(&draft_ids(&self.tracker()), row - data_rows)
                 .ok_or_else(|| CoreError::failed("edit.out_of_range", format!("no new row at {row}")))?;
-            let input = self.check_cell(dialect.as_deref(), info, &edit, true, None)?;
+            let input = match copied_back(dialect.as_deref(), info, &edit) {
+                Some(input) => input,
+                None => self.check_cell(dialect.as_deref(), info, &edit, true, None)?,
+            };
             TrackerEdit::DraftCell {
                 draft_id,
                 col: index,
@@ -851,16 +889,16 @@ impl TableEditor {
         let order = draft_ids(&self.tracker());
         let mut drafts = Vec::new();
         for place in places {
-            let key = if place < data_rows {
+            let (row, key) = if place < data_rows {
                 self.check_layout(&rows, &read)?;
-                self.row_key(&rows, &read, place)?
+                (Some(place), self.row_key(&rows, &read, place)?)
             } else {
                 match draft_at(&order, place - data_rows) {
-                    Some(id) => RowKey::Draft(id),
+                    Some(id) => (None, RowKey::Draft(id)),
                     None => continue,
                 }
             };
-            drafts.push(self.duplicate_cells(&rows, &read, &key));
+            drafts.push(self.duplicate_cells(&rows, &read, row, &key)?);
         }
         let mut tracker = self.tracker();
         let _ = tracker.apply(TrackerEdit::InsertDrafts { rows: drafts });
@@ -1027,119 +1065,6 @@ impl TableEditor {
     }
 }
 
-type RanBatch = (
-    Result<WriteReport, OperationError>,
-    Option<Result<CommitResolution, OperationError>>,
-);
-
-impl TableEditor {
-    // Runs the plan on the writing lease, planning it again there so a connection replaced since cannot save other SQL
-    // than the user was shown. An `Err` here was refused before anything was sent.
-    async fn run_batch(
-        &self,
-        plan: &SavePlan,
-        table: &TableRef,
-        columns: &[ColumnInfo],
-        change_set: &ChangeSet,
-        planned_gate: SaveGate,
-        cancel: Option<Arc<CancelToken>>,
-    ) -> Result<RanBatch, CoreError> {
-        let session = self.session.clone();
-        let cancel = token(cancel);
-        let shown = plan.clone();
-        let identity = self.identity.clone();
-        let table = table.clone();
-        let columns = columns.to_vec();
-        let change_set = change_set.clone();
-        on_runtime(&self.tasks, async move {
-            let gated = session.clone();
-            let written = session
-                .run_cancellable(
-                    OperationKind::Save(WriteKind::RowChanges),
-                    &cancel,
-                    move |lease, options| {
-                        let (table, columns, identity, change_set, shown, gated) = (
-                            table.clone(),
-                            columns.clone(),
-                            identity.clone(),
-                            change_set.clone(),
-                            shown.clone(),
-                            gated.clone(),
-                        );
-                        async move {
-                            if save_gate(gated.safe_mode()) != planned_gate {
-                                return Ok(Err(safe_mode_changed()));
-                            }
-                            let plan = plan_save(&*lease.dialect(), &table, &columns, &identity, &change_set)?;
-                            if !same_plan(&plan, &shown) {
-                                return Ok(Err(CoreError::failed(
-                                    "edit.not_as_planned",
-                                    "the connection would save other statements than the ones planned",
-                                )));
-                            }
-                            Ok(Ok(lease.write_batch(&plan.batch, options).await?))
-                        }
-                    },
-                )
-                .await;
-            let written: Result<WriteReport, OperationError> = match written {
-                Ok(Err(refused)) => return Err(refused),
-                Ok(Ok(report)) => Ok(report),
-                Err(error) => Err(error),
-            };
-            let resolution = resolve_commit(&session, &written).await;
-            Ok((written, resolution))
-        })
-        .await
-    }
-
-    // Settles the tracker on what the save left in the database and words the outcome for the app, with the place of
-    // the row the save stopped at so the grid can scroll to it.
-    fn finish_save(
-        &self,
-        rows: &ResultSet,
-        written: Result<WriteReport, OperationError>,
-        resolution: Option<Result<CommitResolution, OperationError>>,
-        plan: &SavePlan,
-        changes: &TrackedChanges,
-        snapshot: SaveSnapshot,
-    ) -> RowSaveOutcome {
-        let read = rows.result_columns();
-        let (outcome, error, step) = self.classify(written, resolution);
-        let failed = self.failed_row(rows, &read, plan, changes, step);
-        let _ = self.tracker().settle_save(&outcome, snapshot);
-        if let Some(row) = failed
-            && !matches!(outcome, SaveOutcome::Committed { .. })
-            && let Ok(key) = self.row_key(rows, &read, row)
-        {
-            let _ = self.tracker().mark_error_row(key);
-        }
-        match outcome {
-            SaveOutcome::Committed { rows } => RowSaveOutcome::Saved { rows },
-            SaveOutcome::RolledBack => RowSaveOutcome::RolledBack {
-                error: error
-                    .unwrap_or_else(|| CoreError::failed("edit.rolled_back", "the save rolled back"))
-                    .into_info(),
-                row: failed,
-            },
-            SaveOutcome::Unknown(_) => RowSaveOutcome::Unknown {
-                error: error
-                    .unwrap_or_else(|| CoreError::failed("edit.outcome_unknown", "the save outcome is unknown"))
-                    .into_info(),
-                row: failed,
-            },
-        }
-    }
-}
-
-pub(crate) fn save_gate(level: SafeModeLevel) -> SaveGate {
-    match level.gate(StatementAccess::Write) {
-        WriteGate::Run => SaveGate::Run,
-        WriteGate::Confirm => SaveGate::Confirm,
-        WriteGate::Refuse => SaveGate::Refuse,
-    }
-}
-
 // New rows in the order they were made, a batch in its own: the tracker keeps them bottom up for a grid that shows the
 // newest on top, and this one shows them after the data rows, the oldest first (core ADR 0093).
 fn draft_ids(tracker: &TabChangeTracker) -> Vec<u64> {
@@ -1151,146 +1076,6 @@ fn draft_ids(tracker: &TabChangeTracker) -> Vec<u64> {
 // The new row at `index` after the data rows, in the order `draft_ids` gives.
 fn draft_at(order: &[u64], index: u64) -> Option<u64> {
     order.get(usize::try_from(index).ok()?).copied()
-}
-
-fn pending_cell(input: &CellInput) -> PendingCell {
-    match input {
-        CellInput::Value(Value::Null) => PendingCell {
-            kind: PendingKind::Null,
-            text: String::new(),
-        },
-        CellInput::Value(value) => PendingCell {
-            kind: PendingKind::Value,
-            text: value_to_text(value).unwrap_or_default(),
-        },
-        CellInput::Default | CellInput::Expression(_) => PendingCell {
-            kind: PendingKind::Default,
-            text: String::new(),
-        },
-    }
-}
-
-// The values a copy takes, as Duplicate copies them: every column but the key and what the server fills.
-fn copies_exactly(read: &[ResultColumn], columns: &[ColumnInfo], rows: &ResultSet, row: u64) -> bool {
-    columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| !column.primary_key && editable_in_new_row(column))
-        .all(|(index, column)| match rows.stored_value(row, index) {
-            None | Some(Value::Null) => true,
-            Some(value) => read
-                .get(index)
-                .is_some_and(|read| value_for_column(&value, &read.column_type, &column.column_type).is_some()),
-        })
-}
-
-// A NUL cannot be in an identifier, so no key lookup by name ever lands on this column, and no statement names it.
-fn unwritable(index: usize, column: &ResultColumn) -> ColumnInfo {
-    ColumnInfo {
-        name: format!("\0{index}"),
-        column_type: column.column_type.clone(),
-        nullable: true,
-        primary_key: false,
-        is_auto_increment: false,
-        is_generated: true,
-        partition_scoped: false,
-        default: ColumnDefault::None,
-        comment: None,
-    }
-}
-
-fn editable(column: &ColumnInfo) -> bool {
-    !column.primary_key && editable_in_new_row(column)
-}
-
-fn editable_in_new_row(column: &ColumnInfo) -> bool {
-    !column.is_generated && !column.is_auto_increment && read_only_reason(&column.column_type.kind).is_none()
-}
-
-// SQLite and a ClickHouse mutation have no `SET c = DEFAULT`, so only a dialect that parses it offers one.
-fn takes_default(column: &ColumnInfo, dialect: Option<&dyn SqlDialect>) -> bool {
-    !column.default.is_none() && !column.is_generated && dialect.is_some_and(SqlDialect::update_sets_default)
-}
-
-fn key_value(rows: &ResultSet, read: &[ResultColumn], row: u64, index: usize, column: &ColumnInfo) -> Option<Value> {
-    rows.stored_value(row, index)
-        .and_then(|value| value_for_column(&value, &read.get(index)?.column_type, &column.column_type))
-        .filter(|value| !matches!(value, Value::Null))
-}
-
-fn safe_mode_changed() -> CoreError {
-    CoreError::failed(
-        "edit.safe_mode_changed",
-        "the connection's Safe Mode changed after the save was planned",
-    )
-}
-
-fn planned(statement: &Statement) -> PlannedStatement {
-    PlannedStatement {
-        sql: statement.sql().to_owned(),
-        values: statement
-            .params()
-            .iter()
-            .map(|param| shown_value(param.value()))
-            .collect(),
-    }
-}
-
-// A bound value as the user would write it, on one line.
-fn shown_value(value: &Value) -> String {
-    let Some(text) = value_to_text(value) else {
-        return "NULL".to_owned();
-    };
-    let text = text.replace(['\n', '\r'], " ");
-    match value {
-        Value::Bool(_)
-        | Value::Int(_)
-        | Value::UInt(_)
-        | Value::WideInt(_)
-        | Value::Float32(_)
-        | Value::Float64(_)
-        | Value::Decimal(_) => text,
-        _ => format!("'{}'", text.replace('\'', "''")),
-    }
-}
-
-// Statement by statement, the same SQL binding the same values. A NaN is the same NaN, which `==` on floats denies.
-fn same_plan(left: &SavePlan, right: &SavePlan) -> bool {
-    left.batch.steps.len() == right.batch.steps.len()
-        && left.batch.steps.iter().zip(&right.batch.steps).all(|(left, right)| {
-            let (left, right) = (&left.statement, &right.statement);
-            left.sql() == right.sql()
-                && left.params().len() == right.params().len()
-                && left.params().iter().zip(right.params()).all(|(left, right)| {
-                    left.param_type() == right.param_type() && same_value(left.value(), right.value())
-                })
-        })
-}
-
-// Ask the server what became of a commit whose acknowledgement was lost, where the engine left a way to ask.
-pub(crate) async fn resolve_commit(
-    session: &Session,
-    written: &Result<WriteReport, OperationError>,
-) -> Option<Result<CommitResolution, OperationError>> {
-    let Err(OperationError::Driver(DriverError::CommitOutcomeUnknown { token: Some(token), .. })) = written else {
-        return None;
-    };
-    let token = token.clone();
-    let resolved = session
-        .run(OperationKind::Metadata, move |lease, options| {
-            let token = token.clone();
-            async move {
-                lease
-                    .resolve_commit(&token, options)
-                    .await
-                    .map_err(OperationError::from)
-            }
-        })
-        .await;
-    if let Err(error) = &resolved {
-        tracing::warn!(%error, "could not ask the server whether a save landed");
-    }
-    Some(resolved)
 }
 
 fn lock_error(lock: &EditLock) -> CoreError {
@@ -1327,69 +1112,4 @@ fn parse_error(error: EditParseError) -> CoreError {
 
 fn build_error(error: tablepro_core::dml::BuildSqlError) -> CoreError {
     CoreError::failed(error.code(), error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use tablepro_core::column::{ColumnKind, ColumnType, FloatWidth, IntegerKind, IntegerWidth, ReadForm};
-
-    use super::*;
-    use crate::results::ResultStore;
-
-    fn catalog(name: &str, kind: ColumnKind) -> ColumnInfo {
-        ColumnInfo {
-            name: name.to_owned(),
-            column_type: ColumnType {
-                name: name.to_owned(),
-                kind,
-                catalog: None,
-                dynamic_storage: false,
-                read_form: ReadForm::Native,
-            },
-            nullable: true,
-            primary_key: false,
-            is_auto_increment: false,
-            is_generated: false,
-            partition_scoped: false,
-            default: ColumnDefault::None,
-            comment: None,
-        }
-    }
-
-    #[test]
-    fn pending_cell_keeps_default_and_null_apart() {
-        assert_eq!(pending_cell(&CellInput::Value(Value::Null)).kind, PendingKind::Null);
-        assert_eq!(pending_cell(&CellInput::Default).kind, PendingKind::Default);
-        let value = pending_cell(&CellInput::Value(Value::Int(7)));
-        assert_eq!(value.kind, PendingKind::Value);
-        assert_eq!(value.text, "7");
-    }
-
-    #[test]
-    fn server_text_for_a_float_does_not_copy_and_an_integer_s_does() {
-        let read: Arc<[ResultColumn]> = vec![
-            ResultColumn::new("amount", ColumnType::untyped_text("float8")),
-            ResultColumn::new("count", ColumnType::untyped_text("int4")),
-        ]
-        .into();
-        let columns = [
-            catalog("amount", ColumnKind::Float(FloatWidth::F64)),
-            catalog(
-                "count",
-                ColumnKind::Integer(IntegerKind {
-                    width: IntegerWidth::W32,
-                    signed: true,
-                }),
-            ),
-        ];
-        let store = Arc::new(ResultStore::new(read.clone()));
-        store.append_rows(vec![
-            vec![Value::Text("0.1".to_owned()), Value::Text("7".to_owned())],
-            vec![Value::Null, Value::Text("8".to_owned())],
-        ]);
-        let rows = ResultSet::new(0, store);
-
-        assert!(!copies_exactly(&read, &columns, &rows, 0));
-        assert!(copies_exactly(&read, &columns, &rows, 1));
-    }
 }

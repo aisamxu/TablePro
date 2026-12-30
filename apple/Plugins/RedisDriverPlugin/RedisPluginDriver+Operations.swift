@@ -54,6 +54,10 @@ extension RedisPluginDriver {
         connection conn: any RedisCommandChannel,
         startTime: Date
     ) async throws -> PluginQueryResult {
+        if let bounds = RedisReadBounds.current,
+           let read = try await readInPieces(operation, within: bounds, connection: conn, startTime: startTime) {
+            return read
+        }
         switch operation {
         case .get, .set, .del, .keys, .scan, .type, .ttl, .pttl, .expire, .persist, .rename, .exists:
             return try await executeKeyOperation(operation, connection: conn, startTime: startTime)
@@ -121,11 +125,10 @@ extension RedisPluginDriver {
         switch operation {
         case .get(let key):
             let result = try await conn.run(["GET", key])
-            let value = result.stringValue
             return PluginQueryResult(
                 columns: ["Key", "Value"],
                 columnTypeNames: ["String", "String"],
-                rows: [[key, value].asCells],
+                rows: [[.text(key), stringCell(from: result)]],
                 rowsAffected: 0,
                 executionTime: Date().timeIntervalSince(startTime)
             )
@@ -256,11 +259,10 @@ extension RedisPluginDriver {
         switch operation {
         case .hget(let key, let field):
             let result = try await conn.run(["HGET", key, field])
-            let value = result.stringValue
             return PluginQueryResult(
                 columns: ["Field", "Value"],
                 columnTypeNames: ["String", "String"],
-                rows: [[field, value].asCells],
+                rows: [[.text(field), stringCell(from: result)]],
                 rowsAffected: 0,
                 executionTime: Date().timeIntervalSince(startTime)
             )

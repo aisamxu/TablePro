@@ -79,6 +79,63 @@ public sealed class LibraryTreeTests
         Assert.Empty(LibraryTree.Build(snapshot, "mysql", EngineName));
     }
 
+    [Theory]
+    [InlineData("fw", "firewall")]
+    [InlineData("pdb", "Production DB")]
+    [InlineData("prdn", "Production DB")]
+    [InlineData("pg", "Production DB")]
+    [InlineData("ch", "analytics")]
+    [InlineData("work pdb", "Production DB")]
+    [InlineData("bill", "analytics")]
+    [InlineData("blg", "analytics")]
+    [InlineData("rw", null)]
+    [InlineData("bdp", null)]
+    [InlineData("wk", null)]
+    [InlineData("exl", null)]
+    public void WordsNothingContainsAreReadAsAbbreviationsOfNamesEnginesAndTags(string query, string? expected)
+    {
+        var billing = new ConnectionTag(Guid.NewGuid(), "billing", "red");
+        var snapshot = new LibrarySnapshot(
+            [
+                Connection("firewall", "one.example.com", engine: "sqlite"),
+                Connection("Production DB", "two.example.com", Work, engine: "postgres"),
+                Connection("analytics", "three.example.com", engine: "clickhouse") with { Tags = [billing.Id] },
+            ],
+            [new ConnectionGroup(Work, "Work", null, 0, null)],
+            [],
+            []) with
+        {
+            Tags = [billing],
+        };
+        string Engine(string id) => id switch
+        {
+            "postgres" => "PostgreSQL",
+            "clickhouse" => "ClickHouse",
+            _ => "SQLite",
+        };
+
+        var found = Flatten(LibraryTree.Build(snapshot, query, Engine))
+            .Where(node => node.Kind == LibraryNodeKind.Connection)
+            .Select(node => node.Title);
+
+        string[] names = expected is null ? [] : [expected];
+        Assert.Equal(names, found);
+    }
+
+    [Fact]
+    public void AnAbbreviationGivesWayToAConnectionThatContainsTheText()
+    {
+        var analytics = Connection("Prod Analytics", "one.example.com");
+        var payments = Connection("payments-dev", "two.example.com");
+        IEnumerable<Guid?> Find(params SavedConnection[] connections) =>
+            Flatten(LibraryTree.Build(new LibrarySnapshot(connections, [], [], []), "pay", EngineName))
+                .Where(node => node.Kind == LibraryNodeKind.Connection)
+                .Select(node => node.Id);
+
+        Assert.Equal([payments.Id], Find(analytics, payments));
+        Assert.Equal([analytics.Id], Find(analytics));
+    }
+
     [Fact]
     public void AnEmptyLibraryStillHasItsConnectionsSection()
     {
@@ -232,6 +289,33 @@ public sealed class LibraryTreeTests
     }
 
     [Fact]
+    public void ATeamsConnectionsAreCheckedApartFromThisComputers()
+    {
+        var (snapshot, local, _, _) = Library();
+        TeamConnectionRow[] team =
+        [
+            new("team", "0191a1b2-0000-7000-8000-0000000000a1", TeamCopies.Copy("0191a1b2-0000-7000-8000-0000000000a1", "payroll"), true, null, null),
+            new("team", "0191a1b2-0000-7000-8000-0000000000a2", TeamCopies.Copy("0191a1b2-0000-7000-8000-0000000000a2", "billing"), true, null, null),
+        ];
+        var roots = LibraryTree.Build(snapshot, null, EngineName, team);
+        var payroll = Flatten(roots).Single(node => node.TeamConnection == team[0]);
+        var selection = new LibrarySelection();
+
+        selection.Apply([payroll, Flatten(roots).First(node => node.Id == local.Id)], []);
+
+        Assert.True(selection.IsChecked(payroll));
+        Assert.True(selection.IsMixed);
+        Assert.Equal([team[0]], selection.TeamRows(team));
+        Assert.Equal(local.Id, Assert.Single(selection.Connections(snapshot)).Id);
+
+        selection.Retain(LibraryTree.Build(snapshot, null, EngineName, [team[1]]));
+
+        Assert.False(selection.IsMixed);
+        Assert.Empty(selection.TeamRows(team));
+        Assert.Single(selection.Connections(snapshot));
+    }
+
+    [Fact]
     public void AConnectionARebuildNoLongerShowsIsNoLongerChecked()
     {
         var (snapshot, local, _, stage) = Library();
@@ -289,6 +373,21 @@ public sealed class LibraryTreeTests
         Assert.Equal(string.Empty, hiding.Query);
         Assert.Equal(Row(snapshot, stage).Key, hiding.First);
         Assert.Equal("staging", showing.Query);
+    }
+
+    [Fact]
+    public void AnImportFoundByAbbreviationClearsASearchATeamsCopyContains()
+    {
+        var imported = Connection("Prod Analytics", "one.example.com");
+        var snapshot = new LibrarySnapshot([imported], [], [], []);
+        var id = Guid.NewGuid().ToString();
+        TeamConnectionRow[] team = [new("team", id, TeamCopies.Copy(id, "payroll"), true, null, null)];
+
+        var alone = LibraryTree.Reveal(snapshot, "pay", [], [imported.Id!.Value], EngineName);
+        var beside = LibraryTree.Reveal(snapshot, "pay", [], [imported.Id!.Value], EngineName, team);
+
+        Assert.Equal("pay", alone.Query);
+        Assert.Equal(string.Empty, beside.Query);
     }
 
     private static HashSet<string> Keys(LibrarySnapshot snapshot, params LibraryNodeKind[] kinds) =>

@@ -265,6 +265,8 @@ mod tests {
                     cell: PendingCell {
                         kind: PendingKind::Value,
                         text: "plum".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                 },
                 OverlayCell {
@@ -273,6 +275,8 @@ mod tests {
                     cell: PendingCell {
                         kind: PendingKind::Value,
                         text: "crab apple".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                 },
             ],
@@ -283,10 +287,14 @@ mod tests {
                     PendingCell {
                         kind: PendingKind::Default,
                         text: String::new(),
+                        float: false,
+                        toggle: false,
                     },
                     PendingCell {
                         kind: PendingKind::Value,
                         text: "apple".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                 ],
             }],

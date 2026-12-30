@@ -41,6 +41,7 @@ impl ImportReview {
         Self {
             app: collected.app,
             passwords: collected.passwords,
+            connections_missing: collected.connections_missing,
             connections,
             queries,
             library: inputs.library,
@@ -55,7 +56,7 @@ fn row(
     inputs: &ReviewInputs<'_>,
 ) -> ConnectionRow {
     let settings = &collected.settings;
-    let driver = mapping::driver_id(&settings.engine).and_then(|id| inputs.drivers.get(id));
+    let driver = mapping::driver_id(settings).and_then(|id| inputs.drivers.get(id));
     let mapped = driver
         .as_ref()
         .map(|driver| mapping::map(settings, collected.credentials.as_ref(), driver.as_ref(), inputs.dirs));
@@ -105,10 +106,12 @@ fn row(
         reference: collected.reference.clone(),
         name: settings.name.clone(),
         engine: settings.engine.clone(),
-        // A connection whose TLS could not be read waits for the user, since importing it turns TLS off.
+        // The TLS given to a connection whose own could not be read may be stricter than the server allows.
         selected_by_default: duplicate.is_none()
             && connection.is_some()
-            && !row_notes.contains(&RowNote::TlsSettingsNotRead),
+            && !row_notes
+                .iter()
+                .any(|note| matches!(note, RowNote::TlsSettingsNotRead { .. })),
         connection,
         group_path: group_path(&collected.group_path),
         duplicate,
@@ -150,7 +153,13 @@ fn library_key(saved: &SavedConnection, drivers: &DriverRegistry) -> MatchKey {
 }
 
 fn connection_key(saved: &SavedConnection, key_value: bool) -> MatchKey {
-    MatchKey::new(&saved.host, saved.port, &saved.database, &saved.username, key_value)
+    // A SID and a service of one name may be two databases.
+    let kind = match saved.oracle_login().names_sid {
+        true => "sid:",
+        false => "",
+    };
+    let database = format!("{kind}{}", saved.database_to_open());
+    MatchKey::new(&saved.host, saved.port, &database, &saved.username, key_value)
 }
 
 fn group_path(path: &[String]) -> Vec<String> {

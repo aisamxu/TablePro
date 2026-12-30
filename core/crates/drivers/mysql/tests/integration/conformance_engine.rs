@@ -14,7 +14,7 @@ use tablepro_test_fixtures::{MysqlFixture, MysqlFlavour, MysqlOptions};
 use tablepro_test_support::FaultTransport;
 use tablepro_test_support::conformance::{
     BoundedDdlEngine, ConformanceDdlEngine, ConformanceEngine, ConformanceFailure, EditorTransactionEngine,
-    LargeTableEngine, NetworkConformanceEngine, PooledConformanceEngine, ServerStopEngine, TypedConformanceEngine,
+    LargeTableEngine, NetworkConformanceEngine, PooledConformanceEngine, StatementListEngine, TypedConformanceEngine,
     UnsupportedTypeCase,
 };
 
@@ -145,7 +145,7 @@ impl<S: Server> NetworkConformanceEngine for MySqlEngine<S> {
     }
 }
 
-impl<S: Server> ServerStopEngine for MySqlEngine<S> {
+impl<S: Server> StatementListEngine for MySqlEngine<S> {
     fn running_statement_count_sql(&self, marker: &str) -> String {
         format!(
             "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
@@ -223,6 +223,10 @@ impl BoundedDdlEngine for MySqlEngine<MariadbServer> {
 /// One spelling for both servers: MySQL has no row generator, and its
 /// recursive CTE stops at 1,000 levels unless a hint lifts the limit.
 impl<S: Server> LargeTableEngine for MySqlEngine<S> {
+    fn pool_stall_target(&self) -> Option<&'static str> {
+        Some(tablepro_driver_mysql::POOL_STALL_TARGET)
+    }
+
     fn fill_scratch_table_sql(&self, table: &TableRef, rows: u64, label_width: usize) -> Vec<String> {
         let digits = (0..10)
             .map(|digit| format!("SELECT {digit} AS d"))

@@ -7,16 +7,18 @@ use tablepro_core::browse::{
 };
 use tablepro_core::dialect::DatabaseLayout;
 use tablepro_core::filter::FilterSet;
-use tablepro_core::meta::{ObjectInfo, ObjectScope, PagePosition, RowCountEstimate, RowIdentity, TableRef};
+use tablepro_core::meta::{ObjectInfo, ObjectScope, PagePosition, RowCountEstimate, RowIdentity, TableInfo, TableRef};
 use tablepro_core::sql_syntax::completion::CatalogAnswer;
 use tablepro_core::sql_syntax::{SortReference, sort_reference, with_order_by};
 use tablepro_core::{
-    ByteLimit, ByteLimitSink, CallOptions, ColumnInfo, DriverError, EditorSession, EditorSessionOptions, FileEndpoint,
-    LossPhase, ResultEvent, ResultSink, ServerInfo, SinkFlow,
+    ByteLimit, ByteLimitSink, CallOptions, ColumnInfo, ConnectionWarning, DriverError, EditorSession,
+    EditorSessionOptions, FileEndpoint, LossPhase, ResultEvent, ResultSink, ServerInfo, SinkFlow,
 };
 use tablepro_session::completion::read_catalog;
 use tablepro_session::runtime::{Tasks, catch_panic};
-use tablepro_session::{FailureCause, MonitorSignal, OperationError, OperationKind, Session, SessionHealth};
+use tablepro_session::{
+    FailureCause, MonitorSignal, OperationError, OperationKind, Reachability, Session, SessionHealth,
+};
 use tablepro_storage::SavedQueries;
 use tablepro_storage::saved_queries::{SavedQuery, offered_snippets};
 use tokio_util::sync::CancellationToken;
@@ -26,10 +28,11 @@ use crate::catalog::{ColumnEntry, ObjectEntry, ObjectKindTag, ObjectScopeArg, Sc
 use crate::completion::{CompletionList, CompletionRequest, catalog_home};
 use crate::definition::ObjectSource;
 use crate::editor::QueryEditor;
-use crate::error::{BoxedErrorInfo, CoreError};
+use crate::error::{CoreError, ErrorInfo};
 use crate::filter::{self, FilterChoices, TableFilterArg};
 use crate::key_read::KeyReader;
 use crate::library::SafeModeTag;
+use crate::plan::ExplainVariantInfo;
 use crate::results::{GridCopy, ResultSet, copy_as_insert, copy_as_values, copy_in_clause};
 use crate::row_edits::TableEditor;
 use crate::run::{QueryRun, RunListener, RunOutcome, RunSink, RunState, TransactionStateTag};
@@ -119,6 +122,26 @@ impl From<DatabaseLayout> for DatabaseLayoutTag {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ConnectionWarningTag {
+    // The file is not encrypted, so the key given for it protects nothing.
+    EncryptionKeyNotUsed,
+    // The server took the connection without TLS, which the mode allows.
+    TlsNotUsed,
+    // None where the server gave no number.
+    PasswordExpires { days: Option<u32> },
+}
+
+impl From<ConnectionWarning> for ConnectionWarningTag {
+    fn from(warning: ConnectionWarning) -> Self {
+        match warning {
+            ConnectionWarning::EncryptionKeyNotUsed => Self::EncryptionKeyNotUsed,
+            ConnectionWarning::TlsNotUsed => Self::TlsNotUsed,
+            ConnectionWarning::PasswordExpires { days } => Self::PasswordExpires { days },
+        }
+    }
+}
+
 impl std::fmt::Debug for TablePageRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TablePageRead")
@@ -145,6 +168,18 @@ pub struct TableInfoRecord {
     pub data_bytes: Option<u64>,
     pub index_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+}
+
+impl TableInfoRecord {
+    pub(crate) fn new(rows: RowCountEstimate, info: TableInfo) -> Self {
+        Self {
+            rows: rows.into(),
+            comment: info.comment,
+            data_bytes: info.data_bytes,
+            index_bytes: info.index_bytes,
+            total_bytes: info.total_bytes,
+        }
+    }
 }
 
 impl From<RowCountEstimate> for RowEstimate {
@@ -199,7 +234,7 @@ pub enum SessionHealthTag {
     Offline,
     Failed {
         cause: FailureCauseTag,
-        reason: Option<BoxedErrorInfo>,
+        reason: Option<Box<ErrorInfo>>,
     },
 }
 
@@ -452,13 +487,7 @@ impl DatabaseSession {
                     }
                 })
                 .await?;
-            Ok(TableInfoRecord {
-                rows: RowEstimate::from(estimate),
-                comment: info.comment,
-                data_bytes: info.data_bytes,
-                index_bytes: info.index_bytes,
-                total_bytes: info.total_bytes,
-            })
+            Ok(TableInfoRecord::new(estimate, info))
         })
         .await
     }
@@ -550,9 +579,26 @@ impl DatabaseSession {
         .await
     }
 
-    // Connects again now, which is also the only way out of a failed health.
+    // Connects again now, which is also the only way out of a failed health. An open transaction is lost.
     pub fn reconnect(&self) {
         self.session.signal(MonitorSignal::RetryNow);
+    }
+
+    // For an app that comes back or changes networks: a connection that answers is left alone with its open
+    // transaction, and one that is gone is dialled again. What it finds comes through `health_change`. A server that
+    // suspends when idle is not woken for it: its next statement finds a lost connection.
+    pub fn check_connection(&self) {
+        self.session.check_connection();
+    }
+
+    // Whether the device has a network. Without one a lost session waits instead of dialling, and dials at once when
+    // it is back; one still up stays up. A server on this device is never offline.
+    pub fn reachability(&self, reachable: bool) {
+        self.session.report_reachability(if reachable {
+            Reachability::Reachable
+        } else {
+            Reachability::Unreachable
+        });
     }
 
     // None when the statement cannot run again or the engine can order by neither name nor position.
@@ -582,10 +628,22 @@ impl DatabaseSession {
         safe_mode_gate::gate(&sql, self.session.grammar(), self.session.safe_mode())
     }
 
+    /// The plans the connected server gives, in menu order. Empty for an
+    /// engine without query-plan support.
+    pub fn explain_variants(&self) -> Vec<ExplainVariantInfo> {
+        self.session
+            .explain_variants()
+            .iter()
+            .map(ExplainVariantInfo::from)
+            .collect()
+    }
+
     // What Safe Mode does to the plan `QueryEditor::explain` makes of `statement` with the engine's variant `variant_id`.
     pub fn gate_explain(&self, statement: String, variant_id: String) -> RunGate {
-        let variant = crate::editor::explain_variant(&self.session.metadata().driver_id, &variant_id);
-        safe_mode_gate::gate_explain(&statement, variant, self.session.grammar(), self.session.safe_mode())
+        let variant = crate::editor::variant_of(self.session.explain_variants(), &variant_id);
+        let grammar = self.session.grammar();
+        let statement = crate::editor::explained_text(&statement, variant, grammar);
+        safe_mode_gate::gate_explain(statement, variant, grammar, self.session.safe_mode())
     }
 
     // The batches Run All sends with `QueryEditor::run_script`, each judged by Safe Mode at the session's level now.
@@ -731,8 +789,8 @@ impl DatabaseSession {
         let cancel = token(cancel);
         on_runtime(&self.tasks, async move {
             let editor = editor_in(&session, database, &cancel).await?;
-            let engine = session.metadata().driver_id.clone();
-            Ok(Arc::new(QueryEditor::new(editor, tasks, engine)))
+            let variants = session.explain_variants();
+            Ok(Arc::new(QueryEditor::new(editor, tasks, variants, session.grammar())))
         })
         .await
     }
@@ -747,6 +805,16 @@ impl DatabaseSession {
     // The current connection's server, read again by a reconnect; None once the session closed.
     pub fn server(&self) -> Option<ServerIdentity> {
         self.session.server_info().as_ref().map(ServerIdentity::from)
+    }
+
+    // What to tell the user about how the connection opened. Read it once the session is there, and again after a
+    // reconnect.
+    pub fn warnings(&self) -> Vec<ConnectionWarningTag> {
+        self.session
+            .warnings()
+            .into_iter()
+            .map(ConnectionWarningTag::from)
+            .collect()
     }
 
     // The database the connection was asked to open, as the user named it. None for a file or a login that named none.

@@ -451,6 +451,32 @@ struct PluginDriverAdapterReadOnlyModeTests {
         #expect(older.readOnlyRunContext(safeModeIsReadOnly: true) == nil)
     }
 
+    @Test("A grid tab's own read carries the tab it fills beside Read-Only, and no other read carries one")
+    func gridReadCarriesItsTab() {
+        let enforcing = adapter(ContextRecordingDriver(capabilities: .enforcesReadOnlyMode))
+        let tab = UUID()
+
+        let both = enforcing.runContext(safeModeIsReadOnly: true, filling: tab)
+        #expect(both?.browse == tab)
+        #expect(both?.enforcesReadOnly == true)
+        #expect(enforcing.runContext(safeModeIsReadOnly: false, filling: tab)?.browse == tab)
+        #expect(enforcing.runContext(safeModeIsReadOnly: false, filling: nil) == nil)
+    }
+
+    @Test("The tab a read fills reaches the driver")
+    @MainActor
+    func filledTabReachesTheDriver() async throws {
+        let driver = ContextRecordingDriver()
+        let adapter = adapter(driver)
+        let executor = QueryExecutor(connection: DatabaseConnection(name: "Test", type: .postgresql))
+        let tab = UUID()
+
+        _ = try await executor.executeQuery(driver: adapter, sql: "SELECT 1", rowCap: nil, filling: tab)
+        _ = try await executor.executeQuery(driver: adapter, sql: "SELECT 1", rowCap: nil)
+
+        #expect(driver.contexts.map(\.browse) == [tab, nil])
+    }
+
     @Test("Every entry point that takes a context forwards the field to the driver")
     func everyEntryPointForwardsTheField() async throws {
         let driver = ContextRecordingDriver(capabilities: .enforcesReadOnlyMode)
@@ -522,6 +548,18 @@ struct PluginDriverAdapterReadOnlyModeTests {
 
         #expect(driver.contexts.count == 2)
         #expect(driver.contexts.allSatisfy { !$0.enforcesReadOnly })
+    }
+
+    @Test("The export of a typed query says the person wrote it, and a table's export doesn't")
+    func typedExportSaysSo() async throws {
+        let driver = ContextRecordingDriver(capabilities: [])
+        let typed = StreamingQueryExportDataSource(query: "SELECT 1", driver: adapter(driver), databaseType: .oracle)
+
+        for try await _ in typed.streamRows(table: "t", databaseName: "") {}
+        for try await _ in typed.streamExportRows(table: "t", databaseName: "") {}
+        for try await _ in adapter(driver).streamRows(query: "SELECT 1") {}
+
+        #expect(driver.contexts.map { $0.isTyped } == [true, true, false])
     }
 
     @Test("A driver without the mode is never told to enforce it, even at Read-Only")

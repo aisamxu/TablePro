@@ -272,6 +272,8 @@ mod tests {
                     cell: PendingCell {
                         kind: PendingKind::Value,
                         text: "error".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                 },
                 OverlayCell {
@@ -280,6 +282,8 @@ mod tests {
                     cell: PendingCell {
                         kind: PendingKind::Default,
                         text: String::new(),
+                        float: false,
+                        toggle: false,
                     },
                 },
             ],
@@ -290,10 +294,14 @@ mod tests {
                     PendingCell {
                         kind: PendingKind::Value,
                         text: "1".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                     PendingCell {
                         kind: PendingKind::Value,
                         text: "Error".to_owned(),
+                        float: false,
+                        toggle: false,
                     },
                 ],
             }],

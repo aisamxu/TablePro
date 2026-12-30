@@ -1,9 +1,11 @@
 use sqlparser::ast::DataType;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
-use super::SqlGrammar;
 use super::errors::TypeSyntaxError;
+use super::script::{LexicalSettings, ScriptPlan, ScriptTokenKind};
+use super::{SqlGrammar, oracle_type};
 
 /// A type the engine's own parser accepted, plus what the app needs to
 /// know about its shape.
@@ -56,11 +58,19 @@ pub fn parse_type(grammar: SqlGrammar, text: &str, max_len: usize) -> Result<Val
     if contains_comment(grammar, text) {
         return Err(TypeSyntaxError::Comment);
     }
+    if grammar == SqlGrammar::Oracle {
+        return oracle_type::parse(text).ok_or(TypeSyntaxError::Invalid);
+    }
 
+    let mut tokens = Tokenizer::new(dialect, text)
+        .tokenize_with_location()
+        .map_err(|_| TypeSyntaxError::Invalid)?;
+    if grammar == SqlGrammar::ClickHouse {
+        replace_datetime_time_zones(&mut tokens);
+    }
     let mut parser = Parser::new(dialect)
         .with_recursion_limit(RECURSION_LIMIT)
-        .try_with_sql(text)
-        .map_err(|_| TypeSyntaxError::Invalid)?;
+        .with_tokens_with_locations(tokens);
     let parsed = parser.parse_data_type().map_err(|_| TypeSyntaxError::Invalid)?;
     // Without this, `INT; DROP TABLE x` parses as INT and the rest is
     // spliced into whatever DDL the caller builds.
@@ -75,10 +85,37 @@ pub fn parse_type(grammar: SqlGrammar, text: &str, max_len: usize) -> Result<Val
 
 pub(crate) const RECURSION_LIMIT: usize = 64;
 
+// ClickHouse writes `DateTime('UTC')`, and the parser reads only a number
+// there. A digit takes the zone's place, so the parser still reads the rest.
+fn replace_datetime_time_zones(tokens: &mut [TokenWithSpan]) {
+    let significant: Vec<usize> = (0..tokens.len())
+        .filter(|&index| !matches!(tokens[index].token, Token::Whitespace(_)))
+        .collect();
+    for window in significant.windows(4) {
+        let &[name, open, zone, close] = window else { continue };
+        if matches!(&tokens[name].token, Token::Word(word) if word.keyword == Keyword::DATETIME)
+            && tokens[open].token == Token::LParen
+            && matches!(tokens[zone].token, Token::SingleQuotedString(_))
+            && tokens[close].token == Token::RParen
+        {
+            tokens[zone].token = Token::Number("0".to_owned(), false);
+        }
+    }
+}
+
 /// A comment, MySQL's `#` included, swallows every clause after it.
 /// Text the tokenizer refuses is left to the parser's message unless it
 /// opens a comment, such as an unterminated `/*`.
 pub(crate) fn contains_comment(grammar: SqlGrammar, text: &str) -> bool {
+    if grammar == SqlGrammar::Oracle {
+        return ScriptPlan::build(text, grammar, LexicalSettings::default_for(grammar))
+            .tokens(0..text.len())
+            .any(|token| {
+                let open = token.kind == ScriptTokenKind::Unterminated;
+                matches!(token.kind, ScriptTokenKind::LineComment | ScriptTokenKind::BlockComment)
+                    || (open && text.get(token.range).is_some_and(|text| text.starts_with("/*")))
+            });
+    }
     let Some(dialect) = grammar.parser_dialect() else {
         return false;
     };
@@ -165,6 +202,10 @@ mod tests {
             (SqlGrammar::MsSql, "nvarchar(max)"),
             (SqlGrammar::ClickHouse, "Nullable(Int64)"),
             (SqlGrammar::ClickHouse, "DateTime64(3, 'UTC')"),
+            (SqlGrammar::ClickHouse, "DateTime('UTC')"),
+            (SqlGrammar::ClickHouse, "DateTime ( 'UTC' )"),
+            (SqlGrammar::ClickHouse, "Nullable(DateTime('UTC'))"),
+            (SqlGrammar::ClickHouse, "Array(DateTime('Europe/Berlin'))"),
         ];
 
         for (grammar, text) in cases {
@@ -223,11 +264,122 @@ mod tests {
     }
 
     #[test]
+    fn oracle_types_oracle_declares() {
+        for text in [
+            "VARCHAR2(10 CHAR)",
+            "varchar2(10 byte)",
+            "NVARCHAR2(5)",
+            "CHAR",
+            "NATIONAL CHARACTER VARYING(5)",
+            "CHARACTER VARYING(10)",
+            "NUMBER",
+            "NUMBER(*)",
+            "NUMBER(*,2)",
+            "NUMBER(5,-2)",
+            "FLOAT(126)",
+            "DOUBLE PRECISION",
+            "RAW(16)",
+            "LONG",
+            "LONG RAW",
+            "TIMESTAMP",
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "TIMESTAMP(6) WITH LOCAL TIME ZONE",
+            "INTERVAL DAY(2) TO SECOND(6)",
+            "INTERVAL DAY TO SECOND",
+            "INTERVAL YEAR(2) TO MONTH",
+            "UROWID(100)",
+            "JSON(OBJECT, ARRAY)",
+            "JSON(ARRAY(NUMBER, 5))",
+            "VECTOR(3, FLOAT32)",
+            "VECTOR(*, *, SPARSE)",
+        ] {
+            let parsed = parse(SqlGrammar::Oracle, text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(parsed.shape, TypeShape::Named { unsigned: false }, "{text}");
+            assert_eq!(parsed.text, text);
+        }
+        for text in [
+            "\"SHOP\".\"POINT\"",
+            "shop.point",
+            "\"DATE\"",
+            "REF point",
+            "REF \"SHOP\".\"POINT\"",
+            "SDO_GEOMETRY",
+            "MDSYS.SDO_GEOMETRY",
+            "XMLTYPE",
+        ] {
+            let parsed = parse(SqlGrammar::Oracle, text).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(parsed.shape, TypeShape::Custom, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_oracle_type_holds_no_other_clause() {
+        for text in [
+            "NUMBER; DROP TABLE x",
+            "NUMBER\n/\nDROP TABLE x",
+            "NUMBER)",
+            "NUMBER(5",
+            "NUMBER(5))",
+            "NUMBER(5) (6)",
+            "NUMBER('5')",
+            "NUMBER(5); ",
+            "NUMBER DEFAULT 1",
+            "NUMBER NOT NULL",
+            "NUMBER, b NUMBER",
+            "NUMBER\u{ff09} TABLESPACE x",
+            "VARCHAR2(10) COLLATE BINARY_CI",
+            "INTERVAL DAY",
+            "TIMESTAMP WITH ZONE",
+            "TIMESTAMP WITHOUT TIME ZONE",
+            "DATE.x.y",
+            "shop.",
+            ".point",
+            "REF",
+            "SELECT",
+            "'NUMBER'",
+            "5",
+            "t.a%TYPE",
+        ] {
+            assert_eq!(parse(SqlGrammar::Oracle, text), Err(TypeSyntaxError::Invalid), "{text}");
+        }
+        for text in ["NUMBER -- x", "NUMBER /* x */", "NUMBER /* x", "NUMBER\u{ff0d}- x"] {
+            assert_eq!(parse(SqlGrammar::Oracle, text), Err(TypeSyntaxError::Comment), "{text}");
+        }
+    }
+
+    #[test]
     fn parse_type_rejects_trailing_tokens() {
         for text in ["INT; DROP TABLE x", "int)"] {
             let error = parse(SqlGrammar::PostgreSql, text).expect_err(text);
             assert_eq!(error, TypeSyntaxError::Invalid, "{text}");
         }
+    }
+
+    #[test]
+    fn a_clickhouse_datetime_time_zone_holds_no_other_clause() {
+        for text in [
+            "DateTime('UTC'); DROP TABLE x",
+            "DateTime('UTC') DEFAULT now()",
+            "DateTime('UTC'",
+            "DateTime('UTC', 'x')",
+            "DateTime('UTC')(3)",
+            "DateTime('UTC')('UTC')",
+            "DateTime(x)",
+        ] {
+            assert_eq!(
+                parse(SqlGrammar::ClickHouse, text),
+                Err(TypeSyntaxError::Invalid),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_clickhouse_takes_a_datetime_time_zone() {
+        assert_eq!(
+            parse(SqlGrammar::MySql, "DATETIME('UTC')"),
+            Err(TypeSyntaxError::Invalid)
+        );
     }
 
     #[test]

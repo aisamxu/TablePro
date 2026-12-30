@@ -40,6 +40,8 @@ internal struct ImportFileEffect: Equatable, Sendable {
     internal var admittedWrite = false
     internal var failedWrite = false
     internal var deletedRows = false
+    // Set while the table is emptied before its file's turn, and cleared once the file starts to fill it.
+    internal var emptiedAhead = false
 }
 
 internal struct ImportPreparationEffect: Equatable, Sendable {
@@ -69,6 +71,9 @@ internal struct ImportLedger: Equatable, Sendable {
     internal var uncertainHistory = false
     internal var unseenStatements = false
     internal var ending: Ending?
+    // From the first key cleared in a circle until its last table is emptied. A commit in between would keep the rows
+    // without the keys they had.
+    internal var clearsKeys = false
     internal var effects: [Int: ImportFileEffect] = [:]
     internal var preparations: [UUID: ImportPreparationEffect] = [:]
     internal var errors: [String] = []
@@ -100,9 +105,17 @@ internal struct ImportLedger: Equatable, Sendable {
         if !cleanupErrors.contains(description) { cleanupErrors.append(description) }
     }
 
+    // Emptied for a file that has not started to fill them, so a commit now would lose their old rows for nothing.
+    internal var tablesLeftEmpty: [String] {
+        let emptied = effects.values.filter { $0.deletedRows }
+        let filled = Set(emptied.filter { !$0.emptiedAhead }.compactMap { $0.table.map { CatalogName($0) } })
+        let waiting = emptied.compactMap(\.table).filter { !filled.contains(CatalogName($0)) }
+        return Set(waiting).sorted()
+    }
+
     internal var canChooseCommit: Bool {
         hasWrites && holder == .owned && currentState == .open && ending == nil
-            && !uncertainHistory && !unseenStatements
+            && !uncertainHistory && !unseenStatements && !clearsKeys
             && !hasUncertainEffects
     }
 
@@ -122,20 +135,25 @@ internal struct ImportLedger: Equatable, Sendable {
         }
         if uncertainHistory || unseenStatements || currentState == .unknown
             || hasUncertainEffects {
-            return String(localized: "Anything already imported may stay.") + openTransactionNote
+            return String(localized: "Anything already imported may stay.") + openTransactionNote + stayEmptyNote
         }
         if holder != .owned, currentState.holdsTransaction {
             return (currentState == .aborted
                 ? String(localized: "The open transaction failed. Roll it back yourself.")
-                : String(localized: "The changes are in an open transaction on this connection. Commit or roll it back yourself."))
+                : String(localized: "The changes are in an open transaction on this connection. Commit or roll it back yourself.")
+                    + leftEmptyNote)
                 + nontransactionalNote
         }
         if currentState == .aborted {
             return String(localized: "The import's transaction failed and can only be rolled back.") + nontransactionalNote
         }
+        if clearsKeys, holder == .owned, ending == nil {
+            return String(localized: "The import is emptying tables whose rows point at each other, so it can only be rolled back.")
+                + nontransactionalNote
+        }
         if canChooseCommit {
             return String(localized: "Choose whether to roll back or commit the import's open transaction.")
-                + transactionalNote + nontransactionalNote + secondaryEffectsNote
+                + transactionalNote + leftEmptyNote + nontransactionalNote + secondaryEffectsNote
         }
         switch ending {
         case .committed:
@@ -146,7 +164,7 @@ internal struct ImportLedger: Equatable, Sendable {
             return String(localized: "Anything already imported may stay.") + openTransactionNote
         case nil:
             return String(localized: "The statements already ran outside an import transaction. Their changes stay.")
-                + secondaryEffectsNote
+                + stayEmptyNote + secondaryEffectsNote
         }
     }
 
@@ -180,6 +198,24 @@ internal struct ImportLedger: Equatable, Sendable {
         let tables = tableNames(for: .transactional)
         guard !tables.isEmpty else { return "" }
         return "\n\n" + String(format: String(localized: "Direct changes to %@ are in that transaction."), tables)
+    }
+
+    private var leftEmptyNote: String {
+        let tables = tablesLeftEmpty
+        guard !tables.isEmpty else { return "" }
+        return "\n\n" + String(
+            format: String(localized: "These tables were emptied and have no new rows yet, so a commit leaves them empty: %@."),
+            ListFormatter.localizedString(byJoining: tables)
+        )
+    }
+
+    private var stayEmptyNote: String {
+        let tables = tablesLeftEmpty
+        guard holder == .none, !tables.isEmpty else { return "" }
+        return "\n\n" + String(
+            format: String(localized: "These tables were emptied and have no new rows yet, so stopping now leaves them empty: %@."),
+            ListFormatter.localizedString(byJoining: tables)
+        )
     }
 
     private var nontransactionalNote: String {
@@ -256,10 +292,10 @@ internal struct ImportStopResult: Equatable, Sendable {
         let count: String
         if effect.table == nil {
             count = effect.statements == 1 ? String(localized: "1 statement completed.")
-                : String(format: String(localized: "%lld statements completed."), Int64(effect.statements))
+                : String.localizedStringWithFormat(String(localized: "%lld statements completed."), Int64(effect.statements))
         } else {
             count = effect.submittedRows == 1 ? String(localized: "1 row submitted in a completed write.")
-                : String(format: String(localized: "%lld rows submitted in completed writes."), Int64(effect.submittedRows))
+                : String.localizedStringWithFormat(String(localized: "%lld rows submitted in completed writes."), Int64(effect.submittedRows))
         }
         let fate = fate(for: index)
         let outcome: String

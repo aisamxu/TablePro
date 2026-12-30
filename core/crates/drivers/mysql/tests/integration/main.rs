@@ -13,6 +13,7 @@ mod ddl;
 mod decode;
 mod dump;
 mod editor_session;
+mod filter;
 mod flavour_suite;
 mod lenient_server;
 #[cfg(unix)]
@@ -22,6 +23,7 @@ mod non_transactional;
 mod read_only;
 mod round_trip;
 mod row_limit;
+mod schema_sync;
 mod script_run;
 mod server_time_zone;
 mod support;

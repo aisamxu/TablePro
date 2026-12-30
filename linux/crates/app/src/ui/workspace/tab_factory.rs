@@ -30,6 +30,7 @@ use crate::ui::browse_tab::{BrowseTab, BrowseTabInit, TableFilter};
 use crate::ui::diagram::{DiagramTab, DiagramTabInit};
 use crate::ui::editor::{SqlEditor, SqlEditorInit};
 use crate::ui::key_tab::{KeyTab, KeyTabEvent, KeyTabInit};
+use crate::ui::processes_tab::{ProcessesTab, ProcessesTabEvent, ProcessesTabInit};
 use crate::ui::structure_tab::{StructureMode, StructureTab, StructureTabInit};
 use crate::ui::tab_load::FirstLoad;
 use crate::workspace::{DraftWriter, EditorFileRecord};
@@ -136,6 +137,7 @@ impl TabFactory {
                 },
             )?,
             TabSpec::Key { key } => self.key(id, key, first_load)?,
+            TabSpec::Processes => self.processes(id)?,
             TabSpec::Terminal { open } => self.terminal(id, open)?,
         };
         Some(self.insert(id, slot))
@@ -191,6 +193,9 @@ impl TabFactory {
         } = opening;
         // Such a tab shows the editor's sample query, which names nothing, and a restored one shows it again.
         let opened_empty = initial_query.is_none() || untitled;
+        let explain_variant = parts.context.active.get().and_then(|session| {
+            crate::ui::editor::query_plan::explain_variant(&session.metadata().driver_id, session.explain_variants())
+        });
         let editor = SqlEditor::new(SqlEditorInit {
             initial_query,
             settings: parts.settings.clone(),
@@ -200,6 +205,7 @@ impl TabFactory {
             hold: parts.context.hold.clone(),
             close_timeout: parts.context.close_timeout(),
             snippets: parts.snippets.clone(),
+            explain_variant,
         });
         let moved = database.is_some();
         if let Some(database) = database {
@@ -392,6 +398,26 @@ impl TabFactory {
             KeyTabEvent::Export(offer) => input.deliver(WorkspaceInput::ExportResults { tab: id, offer }),
         });
         Some(WorkspaceTab::Key(KeyTabSlot { page, tab }))
+    }
+
+    fn processes(&self, id: Uuid) -> Option<WorkspaceTab> {
+        let parts = &self.parts;
+        let session = parts.context.active.get()?;
+        let tab = ProcessesTab::new(ProcessesTabInit {
+            session,
+            connection_name: parts.label.name(),
+            tasks: parts.context.tasks.clone(),
+        });
+        let page = self.append(tab.widget(), id, None);
+        tab.set_selected(page.is_selected());
+        let shown = tab.clone();
+        page.connect_selected_notify(move |page| shown.set_selected(page.is_selected()));
+        let input = parts.input.clone();
+        tab.connect_events(move |event| match event {
+            ProcessesTabEvent::Toast(text) => input.deliver(WorkspaceInput::ShowToast(text)),
+            ProcessesTabEvent::Alert { title, body } => input.deliver(WorkspaceInput::ShowAlert { title, body }),
+        });
+        Some(WorkspaceTab::Processes(super::ProcessesTabSlot { page, tab }))
     }
 
     #[cfg(feature = "terminal")]
@@ -691,7 +717,7 @@ pub(super) fn connect_editor(
             return;
         };
         let toast = crate::ui::plain_toast(&title);
-        toast.set_button_label(Some(&crate::i18n::gettext("Undo")));
+        toast.set_button_label(Some(&crate::i18n::gettext("_Undo")));
         let editor = editor.downgrade();
         toast.connect_button_clicked(move |_| {
             if let Some(editor) = editor.upgrade() {
@@ -742,6 +768,7 @@ mod tests {
             hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
             close_timeout: std::time::Duration::from_secs(5),
             snippets: crate::test_support::builtin_snippets_only(),
+            explain_variant: None,
         });
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&editor));

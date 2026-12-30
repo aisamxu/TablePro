@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
 use libadwaita::prelude::*;
 use tablepro_core::WriteReport;
 use tablepro_session::SessionKey;
@@ -181,7 +182,7 @@ fn read_only_reopens_the_other_databases_at_the_new_level() {
 }
 
 /// A reconnect for Read-Only that fails keeps the connection's other
-/// databases with its failure, and Retry opens them beside it again.
+/// databases with its failure, and Try Again opens them beside it again.
 #[gtk4::test]
 fn a_failed_reconnect_reopens_the_other_databases_on_retry() {
     let test = network_window("OtherDatabaseRetry", vec![answering(), answering(), refused()]);
@@ -344,6 +345,33 @@ fn dropping_window(name: &str, close: CloseBehaviour, later: Vec<FakeEstablish>)
     )
 }
 
+/// The connection's own session, which drops its other databases while
+/// one of them can be in front.
+fn root(test: &TestWindow) -> crate::ui::workspace::Workspace {
+    test.window
+        .workspaces()
+        .into_iter()
+        .find(|workspace| workspace.key().as_ref() == Some(&test.key()))
+        .expect("the connection's workspace")
+}
+
+/// Confirm the drop as `confirm_dropping_analytics` does, and save it from
+/// the connection's bar, which shows over the tabs of the database too.
+fn save_dropping_analytics(test: &TestWindow, edited: bool) -> SessionKey {
+    let sibling = confirm_dropping_analytics(test, edited);
+    save_waiting_drop(test);
+    sibling
+}
+
+fn save_waiting_drop(test: &TestWindow) {
+    let root = root(test);
+    let handle = root.handle().expect("the connection's handle");
+    wait_until(WAIT, || handle.catalog_titles() == ["Drop database analytics"]).expect("the drop to wait");
+    let bar = root.imp().pending_bar.get();
+    wait_until(WAIT, || bar.imp().revealer.reveals_child()).expect("the bar");
+    bar.imp().save_button.emit_clicked();
+}
+
 /// Open `ANALYTICS` beside the connection, with an unsaved edit in it
 /// when `edited`, then confirm Drop Database on its row.
 fn confirm_dropping_analytics(test: &TestWindow, edited: bool) -> SessionKey {
@@ -392,7 +420,7 @@ fn dropping_another_database_closes_it_through_its_prompts_first() {
         CloseBehaviour::Delay(Duration::from_millis(300)),
         Vec::new(),
     );
-    let sibling = confirm_dropping_analytics(&test, true);
+    let sibling = save_dropping_analytics(&test, true);
     wait_for_alert(&test, "Save Changes?");
     let connections = test.connector.connections();
     let (connection, database) = (connections[0].clone(), connections[1].clone());
@@ -408,10 +436,50 @@ fn dropping_another_database_closes_it_through_its_prompts_first() {
     assert_eq!(test.services.sessions.window_for(&sibling), None);
 }
 
+/// Confirming the drop closes nothing: the database stays open, and
+/// closing its connection asks about the drop with the rest.
+#[gtk4::test]
+fn a_waiting_drop_leaves_the_database_open_until_save() {
+    let test = dropping_window("DropOtherDatabaseWaits", CloseBehaviour::Immediate, Vec::new());
+    let sibling = confirm_dropping_analytics(&test, false);
+    let handle = root(&test).handle().expect("the connection's handle");
+    wait_until(WAIT, || !handle.catalog_titles().is_empty()).expect("the drop to wait");
+    drain_main_context();
+
+    assert!(
+        test.window.held_session(&sibling).is_some(),
+        "the database closed before Save"
+    );
+    let connection = test.connector.connections()[0].clone();
+    test.window.send(SessionWindowInput::DisconnectSession(test.key()));
+    wait_for_alert(&test, "Save Changes?");
+    assert!(answer(&test.window, "discard"));
+    test.wait_for_page("picker");
+    assert!(!sent_drop(&connection), "a discarded drop ran");
+}
+
+/// The close prompt's Save drops the database through its session's
+/// close, without a second prompt that would wait for the first.
+#[gtk4::test]
+fn save_in_the_close_prompt_drops_a_database_that_is_open() {
+    let test = dropping_window("DropOtherDatabaseOnClose", CloseBehaviour::Immediate, Vec::new());
+    confirm_dropping_analytics(&test, false);
+    let handle = root(&test).handle().expect("the connection's handle");
+    wait_until(WAIT, || !handle.catalog_titles().is_empty()).expect("the drop to wait");
+    let connection = test.connector.connections()[0].clone();
+
+    test.window.send(SessionWindowInput::DisconnectSession(test.key()));
+    wait_for_alert(&test, "Save Changes?");
+    assert!(answer(&test.window, "save"));
+
+    test.wait_for_page("picker");
+    assert!(sent_drop(&connection), "the connection closed without the drop");
+}
+
 #[gtk4::test]
 fn a_cancelled_prompt_drops_nothing() {
     let test = dropping_window("DropOtherDatabaseCancelled", CloseBehaviour::Immediate, Vec::new());
-    let sibling = confirm_dropping_analytics(&test, true);
+    let sibling = save_dropping_analytics(&test, true);
     wait_for_alert(&test, "Save Changes?");
 
     assert!(answer(&test.window, "cancel"));
@@ -424,23 +492,34 @@ fn a_cancelled_prompt_drops_nothing() {
         test.window.held_session(&sibling).is_some(),
         "a cancelled prompt closed the database"
     );
+    let handle = root(&test).handle().expect("the connection's handle");
+    wait_until(WAIT, || handle.ledger().in_flight() == 0).expect("the save to end");
+    assert_eq!(
+        handle.catalog_titles(),
+        ["Drop database analytics"],
+        "a cancelled prompt lost the drop"
+    );
 }
 
 /// The connection disconnected and connected again while the database
-/// was closing: the new session, perhaps to another server by now, was
-/// never asked to drop anything.
+/// was closing: Stop Saving ends the drop's save, and the new session,
+/// perhaps to another server by now, was never asked to drop anything.
 #[gtk4::test]
 fn a_drop_never_runs_on_a_session_opened_again_under_the_same_key() {
     let test = dropping_window(
         "DropAfterReconnect",
-        CloseBehaviour::Delay(Duration::from_secs(3)),
+        CloseBehaviour::Delay(Duration::from_secs(6)),
         vec![FakeEstablish::Connect(writing_postgres())],
     );
-    confirm_dropping_analytics(&test, false);
+    save_dropping_analytics(&test, false);
     let database = test.connector.connections()[1].clone();
     wait_until(WAIT, || database.is_closed()).expect("the database to start closing");
 
     test.window.send(SessionWindowInput::DisconnectSession(test.key()));
+    wait_for_alert(&test, "Saving Changes");
+    assert!(answer(&test.window, "stop"));
+    wait_for_alert(&test, "Save Changes?");
+    assert!(answer(&test.window, "discard"));
     test.wait_for_page("picker");
     connect(&test);
     assert!(
@@ -469,10 +548,17 @@ fn a_database_on_its_way_to_a_drop_does_not_open_again() {
         CloseBehaviour::Delay(Duration::from_secs(2)),
         vec![FakeEstablish::Connect(reopened)],
     );
-    let sibling = confirm_dropping_analytics(&test, false);
+    let sibling = save_dropping_analytics(&test, false);
     wait_until(WAIT, || test.window.held_session(&sibling).is_none()).expect("the database to close");
     let connection = test.connector.connections()[0].clone();
     let connects = test.connector.calls().len();
+    let refused = || {
+        test.window
+            .toast_titles()
+            .iter()
+            .any(|title| title == "“analytics” is being dropped, so it cannot open")
+    };
+    assert!(!refused());
 
     test.window.open_database(test.saved.id, ANALYTICS.to_owned());
     drain_main_context();
@@ -482,6 +568,7 @@ fn a_database_on_its_way_to_a_drop_does_not_open_again() {
         connects,
         "the database opened while it was being dropped"
     );
+    assert!(refused(), "nothing says why the database does not open");
     assert_eq!(test.services.sessions.window_for(&sibling), None);
     wait_until(WAIT, || sent_drop(&connection)).expect("the drop");
     wait_until(WAIT, || {
@@ -529,6 +616,119 @@ fn a_drop_offers_neither_the_connections_database_nor_the_servers_own() {
 
 fn selected_session(test: &TestWindow) -> Option<SessionKey> {
     test.window.shell()?.tree()?.selected_session()
+}
+
+fn database_state(test: &TestWindow, key: &SessionKey) -> Option<(bool, bool)> {
+    test.window.shell()?.tree()?.database_state(key)
+}
+
+fn analytics_row(test: &TestWindow, state: Option<(bool, bool)>) -> bool {
+    database_state(test, &analytics(test)) == state
+}
+
+/// The action a closed database's row fires, and what the row says until
+/// the database is open.
+#[gtk4::test]
+fn a_databases_row_opens_it_beside_the_connection() {
+    let mut script = answering_script();
+    script.dialect = postgres();
+    script.list_databases.always(FakeReply::ok(server_databases()));
+    let test = network_window_with(
+        "SidebarDatabaseRow",
+        Script {
+            establish: vec![
+                FakeEstablish::Connect(script.clone()),
+                FakeEstablish::Late {
+                    after: Duration::from_millis(250),
+                    script: script.clone(),
+                },
+            ],
+            connection: script,
+            ..Script::default()
+        },
+    );
+    connect(&test);
+    wait_until(WAIT, || analytics_row(&test, Some((false, false)))).expect("the closed database's row");
+    let sibling = analytics(&test);
+    assert_eq!(test.connector.calls().len(), 1, "listing a database opened it");
+
+    WidgetExt::activate_action(
+        &test.window,
+        "win.open-database",
+        Some(&crate::ui::session_target::to_variant(&sibling)),
+    )
+    .expect("win.open-database");
+
+    wait_until(WAIT, || analytics_row(&test, Some((false, true)))).expect("the row to say it opens");
+    wait_until(WAIT, || analytics_row(&test, Some((true, false)))).expect("the row to say it is open");
+    assert!(test.window.held_session(&sibling).is_some());
+
+    test.window.send(SessionWindowInput::DisconnectSession(sibling));
+    wait_until(WAIT, || analytics_row(&test, Some((false, false)))).expect("the row to stay, closed");
+}
+
+/// Its row is the connection's, whose own session reads the list.
+#[gtk4::test]
+fn refreshing_another_database_lists_the_servers_databases_again() {
+    let mut script = answering_script();
+    script.dialect = postgres();
+    script.list_databases.always(FakeReply::ok(server_databases()));
+    let test = network_window_with(
+        "SidebarRefreshSibling",
+        Script {
+            connection: script,
+            ..Script::default()
+        },
+    );
+    connect(&test);
+    let sibling = analytics(&test);
+    test.window.open_database(test.saved.id, ANALYTICS.to_owned());
+    wait_until(WAIT, || test.window.held_session(&sibling).is_some()).expect("the sibling");
+    let listed = |at: usize| CallCounters::get(&test.connector.connections()[at].counters().list_databases);
+    wait_until(WAIT, || listed(0) == 1).expect("the first list");
+
+    test.window.send(SessionWindowInput::RefreshIn(sibling));
+
+    wait_until(WAIT, || listed(0) == 2).expect("the connection to list them again");
+    assert_eq!(listed(1), 0, "the other database's session listed them too");
+}
+
+/// Save drops a database that is still opening once its open has
+/// stopped, and its row stops saying it opens.
+#[gtk4::test]
+fn a_database_dropped_while_it_opens_stops_saying_so() {
+    let test = network_window_with(
+        "SidebarDropOpening",
+        Script {
+            establish: vec![
+                FakeEstablish::Connect(writing_postgres()),
+                FakeEstablish::UntilCancelled,
+            ],
+            ..Script::default()
+        },
+    );
+    connect(&test);
+    test.window.open_database(test.saved.id, ANALYTICS.to_owned());
+    wait_until(WAIT, || analytics_row(&test, Some((false, true)))).expect("the row to say it opens");
+    let connection = test.connector.connections()[0].clone();
+
+    test.window.send(SessionWindowInput::DropDatabaseIn(analytics(&test)));
+    wait_for_alert(&test, "Drop Database “analytics”?");
+    assert!(answer(&test.window, "drop"));
+    save_waiting_drop(&test);
+
+    wait_until(WAIT, || sent_drop(&connection)).expect("the drop");
+    assert!(!analytics_row(&test, Some((false, true))), "the row still opens");
+}
+
+fn server_databases() -> Vec<tablepro_core::meta::SchemaInfo> {
+    let mut databases = default_database();
+    databases.push(tablepro_core::meta::SchemaInfo {
+        name: ANALYTICS.to_owned(),
+        is_default: false,
+        is_system: false,
+    });
+    databases
 }
 
 fn query_in(test: &TestWindow, key: &SessionKey) -> (libadwaita::TabPage, crate::ui::editor::SqlEditor) {
@@ -648,6 +848,11 @@ fn a_failed_database_open_keeps_the_moved_tabs_owner_selected() {
     })
     .expect("the failed open to release its claim");
     assert_eq!(selected_session(&test), Some(test.key()));
+    assert_ne!(
+        database_state(&test, &analytics(&test)),
+        Some((false, true)),
+        "the row still says the database opens"
+    );
 }
 
 #[gtk4::test]
@@ -669,10 +874,10 @@ fn closing_and_reopening_a_moved_tabs_database_refreshes_the_selected_row() {
     wait_until(WAIT, || selected_session(&test) == Some(analytics(&test))).expect("the reopened database row");
 }
 
-fn unnamed_root(name: &str, reply: FakeReply<Vec<tablepro_core::meta::SchemaInfo>>) -> TestWindow {
+fn unnamed_root(name: &str, setup: impl FnOnce(&mut ConnectionScript)) -> TestWindow {
     let mut root = answering_script();
     root.dialect = postgres();
-    root.list_databases.always(reply);
+    setup(&mut root);
     let mut sibling = answering_script();
     sibling.dialect = postgres();
     sibling.list_databases.always(FakeReply::ok(Vec::new()));
@@ -706,7 +911,9 @@ fn default_database() -> Vec<tablepro_core::meta::SchemaInfo> {
 
 #[gtk4::test]
 fn a_sibling_tab_returns_to_the_unnamed_roots_default_database_without_another_connection() {
-    let test = unnamed_root("SidebarServerDefault", FakeReply::ok(default_database()));
+    let test = unnamed_root("SidebarServerDefault", |root| {
+        root.list_databases.always(FakeReply::ok(default_database()));
+    });
     let root = test.window.held_session(&test.key()).expect("the root session");
     assert!(root.database().is_none_or(str::is_empty));
     let (_, editor) = query_in(&test, &analytics(&test));
@@ -730,19 +937,22 @@ fn a_sibling_tab_returns_to_the_unnamed_roots_default_database_without_another_c
 #[gtk4::test]
 fn a_default_database_lookup_cannot_open_a_sibling_after_its_connection_closes() {
     let release = tokio_util::sync::CancellationToken::new();
-    let test = unnamed_root(
-        "SidebarDefaultAfterClose",
-        FakeReply::UntilReleased {
-            release: release.clone(),
+    let gate = release.clone();
+    let test = unnamed_root("SidebarDefaultAfterClose", move |root| {
+        // The first is for the connection's row; the lookup under test waits.
+        root.list_databases.once(FakeReply::ok(default_database()));
+        root.list_databases.always(FakeReply::UntilReleased {
+            release: gate,
             outcome: Ok(default_database()),
-        },
-    );
+        });
+    });
     let root = test.window.held_session(&test.key()).expect("the root session");
     let old = std::sync::Arc::downgrade(&root);
     let counters = test.connector.connections()[0].counters();
+    wait_until(WAIT, || CallCounters::get(&counters.list_databases) == 1).expect("the initial sidebar database list");
     let (_, editor) = query_in(&test, &analytics(&test));
     editor.move_to_database("reports");
-    wait_until(WAIT, || CallCounters::get(&counters.list_databases) == 1).expect("the root metadata lookup to start");
+    wait_until(WAIT, || CallCounters::get(&counters.list_databases) == 2).expect("the root metadata lookup to start");
     drop(root);
 
     test.window.send(SessionWindowInput::DisconnectSession(test.key()));

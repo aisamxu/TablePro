@@ -102,10 +102,10 @@ final class RowDetailViewModel {
 
     private var rowIdentity: RowIdentity { RowLocator.identity(of: openedSession?.driver) }
 
-    private var currentLocator: RowLocator? {
+    var currentLocator: RowLocator? {
         RowLocator.locate(
             cells: cells(at: currentIndex), columns: columns, columnDetails: columnDetails, identity: rowIdentity,
-            documentLocator: documentLocator(at: currentIndex)
+            databaseType: databaseType, documentLocator: documentLocator(at: currentIndex)
         )
     }
 
@@ -114,13 +114,17 @@ final class RowDetailViewModel {
     }
 
     private func primaryKeyValues(at rowIndex: Int) -> [(column: String, value: String)]? {
-        Self.primaryKeyValues(cells: cells(at: rowIndex), columns: columns, columnDetails: columnDetails)
+        Self.primaryKeyValues(
+            cells: cells(at: rowIndex), columns: columns, columnDetails: columnDetails, databaseType: databaseType
+        )
     }
 
     static func primaryKeyValues(
-        cells: [Cell], columns: [ColumnInfo], columnDetails: [ColumnInfo]
+        cells: [Cell], columns: [ColumnInfo], columnDetails: [ColumnInfo], databaseType: DatabaseType
     ) -> [(column: String, value: String)]? {
-        RowLocator.locate(cells: cells, columns: columns, columnDetails: columnDetails, identity: .keyColumns)?.keyValues
+        RowLocator.locate(
+            cells: cells, columns: columns, columnDetails: columnDetails, identity: .keyColumns, databaseType: databaseType
+        )?.keyValues
     }
 
     var supportsLazyLoading: Bool { loadFullValueProvider != nil }
@@ -387,7 +391,9 @@ final class RowDetailViewModel {
         isSaving = true
         defer { isSaving = false }
 
-        guard RowLocator.canLocate(identity: rowIdentity, columns: columns, columnDetails: columnDetails) else {
+        guard RowLocator.canLocate(
+            identity: rowIdentity, columns: columns, columnDetails: columnDetails, databaseType: databaseType
+        ) else {
             operationError = AppError(
                 category: .config,
                 title: String(localized: "Cannot Save"),
@@ -439,13 +445,6 @@ final class RowDetailViewModel {
             columns: columnDetails, type: databaseType, driver: session.driver
         ) {
             operationError = shared
-            return false
-        }
-        if let writer = session.driver as? any DriverRowWriting, let identical = await SharedRowKey.identicalRowsError(
-            writer: writer, table: table.name, schema: schema, locator: locator,
-            columns: locator.columnNames(of: columns), type: databaseType, isUpdate: true
-        ) {
-            operationError = identical
             return false
         }
         guard isEditing else { return false }
@@ -576,6 +575,7 @@ final class RowDetailViewModel {
         do {
             return try ClipboardExporter.exportRow(
                 columns: columns, cells: completeCells(at: currentIndex),
+                valueTypes: rows.indices.contains(currentIndex) ? rows[currentIndex].valueTypes : [:],
                 format: format, tableName: table?.name,
                 databaseType: databaseType, driver: openedSession?.driver,
                 columnDetails: columnDetails
@@ -596,7 +596,7 @@ final class RowDetailViewModel {
         let cells = rows[rowIndex].cells.enumerated().map { index, cell in
             savedCells[index] ?? cell
         }
-        rows[rowIndex] = Row(cells: cells, locator: rows[rowIndex].locator)
+        rows[rowIndex] = Row(cells: cells, locator: rows[rowIndex].locator, valueTypes: rows[rowIndex].valueTypes)
         let overrides = (fullValueOverrides[rowIndex] ?? [:]).filter { savedCells[$0.key] == nil }
         fullValueOverrides[rowIndex] = overrides.isEmpty ? nil : overrides
     }

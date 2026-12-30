@@ -251,6 +251,35 @@ struct JSONRowInspectorViewModelTests {
         #expect(gate.callCount == 1, "A cycle is refused before it costs a query")
     }
 
+    // MARK: - Copy menu
+
+    @Test("The … menu lists each key on screen once, and each link in full")
+    func visibleKeysAndLinks() {
+        let model = makeModel(gate: FetchGate())
+        #expect(model.visibleKeys.isEmpty)
+        #expect(model.visibleLinks.isEmpty)
+
+        model.update(snapshot: JSONRowSnapshot(
+            rowIdentity: "tab\u{001F}existing(0)",
+            columns: ["id", "site", "meta"],
+            columnTypes: [.integer(rawType: "INT"), .text(rawType: "TEXT"), .json(rawType: "JSON")],
+            values: [
+                .text("7"),
+                .text("https://example.com/docs"),
+                .text("{\"id\": 1, \"home\": \"https://example.com/docs\"}")
+            ],
+            foreignKeys: [:],
+            scope: DatabaseScope(connectionId: Self.connectionId, database: "main", schema: nil),
+            databaseType: .sqlite
+        ))
+
+        #expect(model.visibleKeys == ["id", "site", "meta", "home"])
+        #expect(model.visibleLinks == ["https://example.com/docs"])
+
+        model.filterText = "home"
+        #expect(model.visibleKeys == ["meta", "home"])
+    }
+
     // MARK: - Under a filter
 
     @Test("A click under a filter closes the line it was made on and leaves the stored expansion alone")
@@ -406,6 +435,34 @@ struct JSONRowInspectorViewModelTests {
         await settle()
 
         #expect(keys(in: model) == ["ArtistId", "ArtistId", "Name"])
+    }
+
+    private static func tenantReference(_ tenant: PluginCellValue?) -> JSONForeignKeyRef {
+        JSONForeignKeyRef(
+            column: "ArtistId", referencedTable: "Artist", referencedSchema: nil, referencedColumn: "ArtistId",
+            siblings: [.init(column: "TenantId", referencedColumn: "TenantId", columnTypeName: "INT", value: tenant)]
+        )
+    }
+
+    @Test("A key with a column the result lacks says why instead of showing a row")
+    func missingKeyColumnIsExplained() async throws {
+        let missing = ForeignKeyRowFetcher.FetchFailure.missingKeyColumn("TenantId")
+        let model = JSONRowInspectorViewModel { _, _, _, _ in throw missing }
+        model.update(snapshot: Self.snapshot(foreignKeys: ["ArtistId": Self.tenantReference(.none)]))
+        let row = try foreignKeyRow(in: model)
+
+        model.toggle(row: row)
+        await settle()
+
+        #expect(model.states.failures[row.path] == .failed(try #require(missing.errorDescription)))
+        #expect(model.states.fetched.isEmpty)
+    }
+
+    @Test("A key with a NULL in another of its columns is a plain value")
+    func nullKeyColumnReferencesNothing() {
+        let model = makeModel(gate: FetchGate())
+        model.update(snapshot: Self.snapshot(foreignKeys: ["ArtistId": Self.tenantReference(.some(.null))]))
+        #expect(model.displayRows.allSatisfy { $0.foreignKey == nil })
     }
 }
 

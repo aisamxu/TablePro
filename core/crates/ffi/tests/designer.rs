@@ -92,6 +92,7 @@ async fn open(dir: &Path) -> (Arc<Core>, Arc<DatabaseSession>) {
         driver_id: None,
         read_only: false,
         create: true,
+        key: None,
     };
     let session = core.open_file(request, None).await.unwrap();
     (core, session)
@@ -407,6 +408,10 @@ async fn the_abilities_follow_the_engine_and_each_typed_value() {
     assert!(!abilities.table_options);
     assert_eq!(abilities.next_auto_increment_maximum, None);
     assert!(!abilities.type_suggestions.is_empty());
+    assert_eq!(
+        abilities.update_actions, abilities.referential_actions,
+        "SQLite takes the same actions on both"
+    );
 }
 
 #[tokio::test]
@@ -470,6 +475,28 @@ async fn an_index_kept_as_read_is_no_change_and_survives_an_unrelated_edit() {
         "{:?}",
         added.statements
     );
+}
+
+/// The record says neither that the key has no name nor when it is
+/// checked, and a key taken for another one rebuilds the table.
+#[tokio::test]
+async fn a_foreign_key_kept_as_read_is_no_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_core, session) = open(dir.path()).await;
+    run(&session, "CREATE TABLE rooms (id INTEGER PRIMARY KEY)").await;
+    run(
+        &session,
+        "CREATE TABLE beds (id INTEGER PRIMARY KEY, room_id INTEGER REFERENCES rooms (id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    let designer = session
+        .open_table_designer(Some(table("beds")), None, None)
+        .await
+        .unwrap();
+
+    let untouched = designer.plan(designer.starting_draft().unwrap()).unwrap();
+
+    assert!(!untouched.has_changes, "{:?}", untouched.statements);
 }
 
 #[tokio::test]

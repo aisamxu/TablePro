@@ -8,6 +8,7 @@ mod build;
 mod chain;
 mod envelopes;
 mod facts;
+mod records;
 mod restart;
 mod roster;
 mod secrets;
@@ -25,14 +26,15 @@ use tablepro_keys::encoding::{AccountId, KeyPurpose, TeamId, Version};
 use tablepro_keys::envelope::EnvelopeId;
 use tablepro_keys::keys::Ed25519Public;
 use tablepro_keys::record_id::{KeyKind, KeyRecordId};
-use tablepro_keys::scope_key::KeyRef;
+use tablepro_keys::scope_key::{KeyRef, Start};
 
 pub(crate) use self::apply::{RefusedRotation, TeamJudged};
 use self::book::TeamBook;
 use crate::api::error::SyncError;
 use crate::api::ids::ScopeName;
 use crate::api::key_flows::{
-    HeldEnvelope, HeldRestart, KeyApplied, KeyArrival, OpenedEnvelope, Roster, TeamFlows, TeamKeys,
+    HeldEnvelope, HeldRestart, KeyApplied, KeyArrival, OpenedEnvelope, OpenedRecords, RecordToOpen, RecordToSeal,
+    Roster, SealedOut, TeamFlows, TeamKeys,
 };
 use crate::api::state::{
     KeyPendingRow, KeyVersionRow, KeyVersionState, PendingFlow, Row, RowKey, RowRange, ScopeRow, StateTxn,
@@ -83,6 +85,11 @@ impl TeamFlows for KeyService {
     async fn held_restart(&self, team: TeamId) -> Result<Option<HeldRestart>, SyncError> {
         let _serial = self.serialized().await;
         self.held_team_restart(team).await
+    }
+
+    async fn version_behind_key_change(&self, team: TeamId) -> Result<Option<Start>, SyncError> {
+        let _serial = self.serialized().await;
+        self.held_behind_key_change(team).await
     }
 
     async fn accept_restart(&self, team: TeamId, signer_ik: Ed25519Public) -> Result<(), SyncError> {
@@ -151,11 +158,49 @@ impl TeamFlows for KeyService {
         let _serial = self.serialized().await;
         self.open_team_held(team, &envelope, &fields).await
     }
+
+    async fn seal_team_records(
+        &self,
+        team: TeamId,
+        kv: Version,
+        records: Vec<RecordToSeal>,
+    ) -> Result<Vec<SealedOut>, SyncError> {
+        let _serial = self.serialized().await;
+        self.seal_items(team, kv, &records).await
+    }
+
+    async fn team_restarted_at(&self, team: TeamId) -> Result<Option<Version>, SyncError> {
+        let _serial = self.serialized().await;
+        let mut txn = self.begin().await?;
+        Ok(self.load_team(&mut *txn, team).await?.restarted_at())
+    }
+
+    async fn team_opens(&self, team: TeamId) -> Result<bool, SyncError> {
+        let _serial = self.serialized().await;
+        self.holds_newest(team).await
+    }
+
+    async fn team_needs_update(&self, team: TeamId) -> Result<bool, SyncError> {
+        let _serial = self.serialized().await;
+        let mut txn = self.begin().await?;
+        self.needs_newer_suite(&mut *txn, team).await
+    }
+
+    async fn team_rotation_blocked(&self, team: TeamId) -> Result<bool, SyncError> {
+        let _serial = self.serialized().await;
+        let mut txn = self.begin().await?;
+        self.rotation_needs_update(&mut *txn, team).await
+    }
+
+    async fn open_team_records(&self, team: TeamId, records: Vec<RecordToOpen>) -> Result<OpenedRecords, SyncError> {
+        let _serial = self.serialized().await;
+        self.open_items(team, &records).await
+    }
 }
 
 impl KeyService {
     // The team's version row and every version record, ring and wrap the key tables hold for it.
-    async fn load_team(&self, txn: &mut dyn StateTxn, team: TeamId) -> Result<TeamBook, SyncError> {
+    pub(crate) async fn load_team(&self, txn: &mut dyn StateTxn, team: TeamId) -> Result<TeamBook, SyncError> {
         let scope = ScopeName::Team(team);
         let row = match txn.get(&RowKey::KeyVersion(scope, KeyPurpose::Team)).await? {
             Some(Row::KeyVersion(row)) => Some(row),
@@ -349,8 +394,25 @@ impl KeyService {
         Ok(())
     }
 
-    // Moves the team's row and, when a stop it reported clears or ends, queues the report's withdrawal in the same
-    // commit, which the stop flow sends until the server answers (0054, `key_pending`).
+    // Whether this device cannot open the team key this account holds (0100). A Sign Out under way hides every key and
+    // says nothing.
+    pub(crate) async fn team_key_out_of_reach(&self, txn: &mut dyn StateTxn, team: TeamId) -> Result<bool, SyncError> {
+        if self.signing_out().await?.is_some() {
+            return Ok(false);
+        }
+        let book = self.load_team(&mut *txn, team).await?;
+        let mut cache = service_facts::FactsCache::default();
+        let mut facts = service_facts::ServiceFacts {
+            service: self,
+            txn,
+            scope: ScopeName::Team(team),
+            cache: &mut cache,
+        };
+        secrets::out_of_reach(self, &book, &mut facts).await
+    }
+
+    // Moves the team's row and, when what this device reported of it clears or ends, queues the report's withdrawal in
+    // the same commit, which the stop flow sends until the server answers (0054, `key_pending`).
     async fn put_team_row(
         &self,
         txn: &mut dyn StateTxn,
@@ -365,11 +427,20 @@ impl KeyService {
                 what: "keep a team row outside a team",
             });
         };
-        // Only a catch-up stop is reported, so only its end has a report to withdraw (0062).
-        let reported = before.is_some_and(|before| {
-            before.state == KeyVersionState::Stopped && before.stopped_cause == Some(StoppedCause::CatchUp)
-        });
+        // Only a catch-up stop and a version out of this device's reach are reported (0062, 0100). A withdrawal of a
+        // report that never went is harmless, so one this device cannot tell now goes too.
         let still_reported = row.state == KeyVersionState::Stopped && row.stopped_cause == Some(StoppedCause::CatchUp);
+        let reported = match before {
+            Some(before) if before.state == KeyVersionState::Stopped => {
+                before.stopped_cause == Some(StoppedCause::CatchUp)
+            }
+            Some(before) if before.state == KeyVersionState::Ok => {
+                !still_reported
+                    && (row.version != before.version || row.state != KeyVersionState::Ok)
+                    && self.team_key_out_of_reach(&mut *txn, team).await.unwrap_or(true)
+            }
+            _ => false,
+        };
         if reported && !still_reported {
             txn.put(Row::KeyPending(KeyPendingRow {
                 flow: PendingFlow::StopWithdrawal { team },

@@ -21,9 +21,19 @@ pub enum ServerCode {
     ClickHouse {
         code: i32,
     },
+    /// The number after `ORA-`.
+    Oracle {
+        number: u32,
+    },
     Sqlite {
         primary: i32,
         extended: i32,
+    },
+    /// The word a libSQL server names an error by, such as
+    /// `SQLITE_CONSTRAINT`, or the HTTP status of an answer without one,
+    /// as `HTTP_429`.
+    LibSql {
+        code: String,
     },
     /// The error code of a CQL ERROR frame, which the native protocol
     /// spec writes in hex: `0x2200` is Invalid.
@@ -65,7 +75,9 @@ impl fmt::Display for ServerCode {
             Self::MySql { number, .. } => write!(f, "{number}"),
             Self::Tds { number, .. } => write!(f, "{number}"),
             Self::ClickHouse { code } => write!(f, "{code}"),
+            Self::Oracle { number } => write!(f, "ORA-{number:05}"),
             Self::Sqlite { extended, .. } => write!(f, "{extended}"),
+            Self::LibSql { code } => f.write_str(code),
             Self::DuckDb { error_type } => f.write_str(error_type),
             Self::Cql { code } => write!(f, "{code:#06x}"),
             Self::Redis { prefix } => f.write_str(prefix),

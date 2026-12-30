@@ -442,7 +442,9 @@ final class RedisPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         }
         guard let index = RedisDatabaseIndex.parse(table) else { return nil }
 
-        let scope = RedisQueryBuilder().browseScope(filters: filters)
+        let builder = RedisQueryBuilder()
+        guard builder.honors(filters, logicMode: logicMode) else { return nil }
+        let scope = builder.browseScope(filters: filters)
         guard scope.pattern != nil || scope.typeScope != nil else {
             return try await conn.keyCount(inDatabase: index)
         }
@@ -751,6 +753,7 @@ final class RedisPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         offset: Int
     ) -> String? {
         let builder = RedisQueryBuilder()
+        guard builder.honors(filters, logicMode: logicMode) else { return nil }
         return builder.buildFilteredQuery(
             namespace: "", database: RedisDatabaseIndex.parse(table), filters: filters,
             logicMode: logicMode, limit: limit, offset: offset
@@ -767,6 +770,7 @@ final class RedisPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         deletedRowIndices: Set<Int>,
         insertedRowIndices: Set<Int>
     ) throws -> [PluginRowWrite]? {
+        let changes = changes.map { Self.leavingLengthToTheServer($0, columns: columns) }
         if let refusal = PluginRowWriteRefusal.columnDefaultsUnsupported(in: changes) { throw refusal }
         let partitioned = redisConnection?.partitionsKeyspace == true
         let generator = RedisStatementGenerator(
@@ -775,7 +779,8 @@ final class RedisPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             deleteBatching: partitioned ? .perHashSlot : .singleCommand,
             keepsTTLOnSet: RedisStatementGenerator.serverKeepsTTLOnSet(version: redisConnection?.serverVersion()),
             partitionsKeyspace: partitioned,
-            stagingToken: { [weak self] in self?.issueStagingToken() ?? UUID().uuidString.lowercased() }
+            stagingToken: { [weak self] in self?.issueStagingToken() ?? UUID().uuidString.lowercased() },
+            shownLoss: { RedisShownValues.shared.loss(of: $0, typeName: $1) }
         )
         let writes = try generator.generateRowWrites(
             from: changes, insertedRowData: insertedRowData,
@@ -788,5 +793,13 @@ final class RedisPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             from: conn.homeDatabase(),
             insideTransaction: conn.supportsTransactions
         )
+    }
+
+    // The app leaves a new row's Length to the server as a default, and Redis works it out from the value.
+    private static func leavingLengthToTheServer(_ change: PluginRowChange, columns: [String]) -> PluginRowChange {
+        guard change.type == .insert, let index = columns.firstIndex(of: "Length") else { return change }
+        var written = change
+        written.defaultColumns?.remove(index)
+        return written
     }
 }

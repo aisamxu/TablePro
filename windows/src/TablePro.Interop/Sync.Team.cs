@@ -41,7 +41,7 @@ public sealed class TeamConnectionCopy
     internal TeamConnectionCopy(Native.LibraryConnectionRecord record, string fieldsJson)
     {
         Record = record;
-        Connection = Mapping.Connection(record.Connection);
+        Connection = Mapping.Connection(Native.CoreMethods.LibraryConnectionForm(record));
         _fields = fieldsJson;
     }
 
@@ -91,14 +91,21 @@ public sealed record TeamSecretChange(SecretKind Kind, string? Value)
 public sealed record TeamLibraryOwner(string ApiOrigin, string AccountId);
 
 // Role is null until the first scopes answer this run; a team's name comes from the profile. SyncsPasswords is false
-// while the team's password sync is off, so a publish carries no password.
+// while the team's password sync is off, so a publish carries no password. Until those scopes, so offline too,
+// Encryption is null for a team this computer doesn't know as encrypted, and Access for one whose items it lists: null
+// never means Ready. UnreadableItems counts, for the owner after a key restart, what no one can open.
+// WaitingItems counts, for every role, what this computer holds back until the owner's has encrypted it.
 public sealed record TeamLibraryTeam(
     string TeamId,
     string? Name,
     TeamRole? Role,
     bool CanWrite,
     IReadOnlyList<TeamItem> Items,
-    bool SyncsPasswords = true);
+    bool SyncsPasswords = true,
+    TeamEncryption? Encryption = null,
+    TeamAccess? Access = null,
+    int UnreadableItems = 0,
+    int WaitingItems = 0);
 
 public sealed record TeamFolderEdit(string Id, string Name, string? ParentId, long SortOrder);
 
@@ -176,15 +183,20 @@ public enum MemberKeyStatus
     AwaitingConfirmation,
     Holder,
     Alert,
+
+    // The member's keys are ones only a newer TablePro reads.
+    UpdateNeeded,
 }
 
+// Holder is whether the member holds the current key, which UpdateNeeded does not say.
 public sealed record MemberKeys(
     string Account,
     string? Name,
     string? Email,
     bool IsSelf,
     TeamRole Role,
-    MemberKeyStatus Status);
+    MemberKeyStatus Status,
+    bool Holder);
 
 // A device a team stopped on, which an owner or admin confirms again by rotating when CanReconfirm.
 public sealed record StoppedDevice(
@@ -215,6 +227,9 @@ public sealed record TeamKeys(
 
     // False until a pass read the team's roster, as right after the web portal made the team (core ADR 0120).
     public bool RosterKnown { get; init; } = true;
+
+    // A newer key of the team, or of this account, is one only a newer TablePro reads (core ADR 0051, Key suites).
+    public bool NeedsUpdate { get; init; }
 }
 
 // A secret a member or device that left could read before it left, to change on the server it signs in to (core

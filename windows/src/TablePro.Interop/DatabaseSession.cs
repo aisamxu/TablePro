@@ -2,6 +2,23 @@ using Native = TablePro.Interop.Native;
 
 namespace TablePro.Interop;
 
+// What to tell the user about how a connection opened.
+public abstract record ConnectionWarning
+{
+    private ConnectionWarning()
+    {
+    }
+
+    // A key was given for a file that isn't encrypted.
+    public sealed record EncryptionKeyNotUsed : ConnectionWarning;
+
+    // TLS was preferred, and the engine can't ask whether the server has it.
+    public sealed record TlsNotUsed : ConnectionWarning;
+
+    // Days is null where the server only says it's soon.
+    public sealed record PasswordExpires(int? Days) : ConnectionWarning;
+}
+
 // Each catalog level is read when first asked for and shared by every caller.
 public sealed partial class DatabaseSession : IAsyncDisposable
 {
@@ -42,6 +59,9 @@ public sealed partial class DatabaseSession : IAsyncDisposable
 
     // The current connection's server, which a reconnect reads again; null once the session is closed.
     public ServerIdentity? Server => _session.Server() is { } server ? Mapping.Server(server) : null;
+
+    // Of the current connection; empty once the session is closed.
+    public IReadOnlyList<ConnectionWarning> Warnings => Mapping.Warnings(_session.Warnings());
 
     internal Native.DatabaseSession Handle => _session;
 
@@ -226,6 +246,9 @@ public sealed partial class DatabaseSession : IAsyncDisposable
         var gate = _session.GateRun(sql);
         return new RunGate(gate.Refused, [.. gate.Confirm], gate.Destructive);
     }
+
+    // The plans the connected server gives, in menu order. Empty for an engine without query-plan support.
+    public IReadOnlyList<ExplainVariant> ExplainVariants() => [.. _session.ExplainVariants().Select(QueryPlans.Variant)];
 
     // A plan that runs the statement asks as the statement would; one that only plans it reads (core ADR 0095).
     public RunGate GateExplain(string statement, ExplainVariant variant)

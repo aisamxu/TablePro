@@ -118,12 +118,21 @@ pub(crate) fn check_may_seal(roster: Option<&Roster>, scope_due: bool) -> Result
 
 impl KeyService {
     // The team's book and the version a seal writes under, refused as a seal is.
-    async fn sealing_book(&self, txn: &mut dyn StateTxn, team: TeamId) -> Result<(TeamBook, Version), SyncError> {
+    pub(super) async fn sealing_book(
+        &self,
+        txn: &mut dyn StateTxn,
+        team: TeamId,
+    ) -> Result<(TeamBook, Version), SyncError> {
         self.may_handle_secrets()?;
         let scope = ScopeName::Team(team);
         if self.own_account(&mut *txn).await?.is_none() {
             return Err(SyncError::NotAllowed {
                 what: "seal a team secret before this device holds the account's keys",
+            });
+        }
+        if self.needs_newer_suite(&mut *txn, team).await? {
+            return Err(SyncError::NotAllowed {
+                what: "seal under a team key a version of a newer suite replaced",
             });
         }
         let due = self.scope_row(&mut *txn, scope).await?.rotation_due;

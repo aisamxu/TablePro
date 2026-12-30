@@ -46,6 +46,7 @@ internal sealed class ImportFromAppPanel : IDisposable
     private readonly TextBlock _readingText = new() { TextWrapping = TextWrapping.Wrap };
 
     private readonly StackPanel _reviewPage = new() { Spacing = 12 };
+    private readonly InfoBar _missingNotice = new() { IsClosable = false, Severity = InfoBarSeverity.Warning };
     private readonly InfoBar _passwordNotice = new() { IsClosable = false, Severity = InfoBarSeverity.Warning };
     private readonly ListView _connectionList = new() { SelectionMode = ListViewSelectionMode.None };
     private readonly TextBlock _queriesHeader = new() { Style = Strong };
@@ -281,7 +282,10 @@ internal sealed class ImportFromAppPanel : IDisposable
             "ImportAppNote_TlsModeChanged",
             SslName(changed.From),
             Strings.Get("TlsMode_" + changed.To)),
-        ForeignRowNote.TlsSettingsNotRead => Strings.Get("ImportAppNote_TlsSettingsNotRead"),
+        ForeignRowNote.TlsSettingsNotRead { Mode: TlsMode.Disable } =>
+            Strings.Get("ImportAppNote_TlsSettingsNotReadWithoutTls"),
+        ForeignRowNote.TlsSettingsNotRead unread =>
+            Strings.Format("ImportAppNote_TlsSettingsNotRead", Strings.Get("TlsMode_" + unread.Mode)),
         ForeignRowNote.TlsFromDriverDefault from =>
             Strings.Format("ImportAppNote_TlsFromDriverDefault", SslName(from.Mode)),
         ForeignRowNote.TlsNotKept dropped => Strings.Format("ImportAppNote_TlsNotKept", SslName(dropped.From)),
@@ -298,6 +302,8 @@ internal sealed class ImportFromAppPanel : IDisposable
             Strings.Format("ImportAppNote_JumpHostKeyNotKept", dropped.Host, dropped.Path),
         ForeignRowNote.FieldsNotKept dropped =>
             Strings.Format("ImportAppNote_FieldsNotKept", Strings.List(dropped.Fields)),
+        ForeignRowNote.SshConfigFileNotKept dropped =>
+            Strings.Format("ImportAppNote_SshConfigFileNotKept", dropped.Path),
         _ => string.Empty,
     };
 
@@ -435,6 +441,7 @@ internal sealed class ImportFromAppPanel : IDisposable
 
     private void LayOutReview()
     {
+        _reviewPage.Children.Add(Named(_missingNotice, "ImportAppMissingNotice"));
         _reviewPage.Children.Add(Named(_passwordNotice, "ImportAppPasswordNotice"));
         var connections = Strings.Get("ImportAppConnectionsHeader");
         _reviewPage.Children.Add(new TextBlock { Text = connections, Style = Strong });
@@ -763,6 +770,9 @@ internal sealed class ImportFromAppPanel : IDisposable
         var queries = _form.SavedQueries.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         _queriesHeader.Visibility = queries;
         _queryList.Visibility = queries;
+        ShowMessage(
+            _missingNotice,
+            _form.ConnectionsMissing ? Strings.Format("ImportAppConnectionsMissing", AppName) : null);
         ShowMessage(_passwordNotice, _form.PasswordOutcome switch
         {
             ForeignPasswordOutcome.LeftBehind => Strings.Format("ImportAppPasswordsLeftBehind", AppName),

@@ -5,6 +5,7 @@ use serde::Serialize;
 use tablepro_core::{ExternalAccess, SafeModeLevel};
 use tablepro_session::Session;
 use tablepro_storage::SavedConnection;
+use tokio_util::sync::CancellationToken;
 
 use crate::mcp_host::OpenOutcome;
 use crate::tool_args::{ConnectionArgs, NoArgs};
@@ -60,10 +61,10 @@ pub async fn list_connections(context: &ToolContext, _args: NoArgs) -> Result<St
             let session = open.get(&connection.id);
             ListedConnection {
                 id: connection.id.to_string(),
+                database: connection.database_to_open().to_owned(),
                 port: (!connection.host.is_empty()).then_some(connection.port),
                 host: connection.host,
                 driver: connection.driver_id,
-                database: connection.database,
                 group: connection.group_id.and_then(|group| groups.label(group)),
                 is_open: session.is_some(),
                 external_access: connection.external_access,
@@ -85,8 +86,12 @@ struct ConnectAnswer<'a> {
     message: Option<&'a str>,
 }
 
-pub async fn connect(context: &ToolContext, args: ConnectionArgs) -> Result<String, ToolError> {
-    let connection = context.connection(&args.connection_id)?;
+pub async fn connect(
+    context: &ToolContext,
+    args: ConnectionArgs,
+    cancel: CancellationToken,
+) -> Result<String, ToolError> {
+    let connection = context.connection(&args.connection_id, &cancel).await?;
     if let Some(session) = context.host.session(connection.id).await
         && !session.is_shut_down()
     {

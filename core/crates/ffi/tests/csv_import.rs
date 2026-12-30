@@ -102,6 +102,7 @@ async fn open(core: &Core, path: &Path) -> Arc<DatabaseSession> {
         driver_id: None,
         read_only: false,
         create: !path.exists(),
+        key: None,
     };
     core.open_file(request, None).await.unwrap()
 }
@@ -359,6 +360,7 @@ async fn confirm_writes_asks_first_and_read_only_refuses() {
         connect_timeout_secs: None,
         allows_file_access: None,
         edited_from: None,
+        oracle: None,
     };
     let saved = library.save(record, ConnectionSecrets::default()).await.unwrap();
     let session = core
@@ -385,6 +387,7 @@ async fn confirm_writes_asks_first_and_read_only_refuses() {
                 driver_id: None,
                 read_only: true,
                 create: false,
+                key: None,
             },
             None,
         )

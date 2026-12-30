@@ -77,7 +77,7 @@ public final class SQLCompletionProvider: Sendable {
         }
 
         // A suppressed request never reads the catalog: at a statement start that is every table.
-        if context.isInsideString || context.isInsideComment || Task.isCancelled
+        if context.isInsideString || context.isInsideComment || context.isInsideUserVariable || Task.isCancelled
             || suppressesEmptyPrefix && SQLCompletionTriggerPolicy.suppressesEmptyPrefix(context, isManualTrigger: false) {
             return SQLCompletionSession(items: [], candidates: [], context: context, candidatesTruncated: false)
         }
@@ -154,10 +154,20 @@ public final class SQLCompletionProvider: Sendable {
                     }
                 }
                 if let tableName = await catalog.resolveAlias(dotPrefix, in: context.tableReferences) {
-                    let schema = context.tableReferences.first {
-                        $0.tableName.caseInsensitiveCompare(tableName) == .orderedSame
-                    }?.schema
-                    items = await catalog.columnCompletionItems(for: tableName, schema: schema)
+                    // The reference the alias names, as the catalog resolved it, so `FROM archive.order a JOIN
+                    // live.order b` reads `b.` from live; then the table no alias renames, then any of that name.
+                    let named = { (reference: TableReference) in
+                        reference.tableName.caseInsensitiveCompare(tableName) == .orderedSame
+                    }
+                    let reference = context.tableReferences.first {
+                        $0.alias?.caseInsensitiveCompare(dotPrefix) == .orderedSame
+                    } ?? context.tableReferences.first {
+                        named($0) && $0.alias == nil
+                    } ?? context.tableReferences.first(where: named)
+                    // The reference's own spelling, since `archive."Orders"` and `live.orders` differ on PostgreSQL.
+                    items = await catalog.columnCompletionItems(
+                        for: reference?.tableName ?? tableName, schema: reference?.schema
+                    )
                 }
             }
             if items.isEmpty {
@@ -724,7 +734,8 @@ public final class SQLCompletionProvider: Sendable {
     // MARK: - Filtering
 
     public func filterAndRank(_ items: [SQLCompletionItem], prefix: String, context: SQLContext) -> [SQLCompletionItem] {
-        Self.rankResults(Self.filterByPrefix(items, prefix: prefix), prefix: prefix, context: context)
+        let matches = Self.filterByPrefix(items, prefix: prefix, startsOnly: Self.isNumber(prefix, in: context))
+        return Self.rankResults(matches, prefix: prefix, context: context)
     }
 
     public func filterByPrefix(_ items: [SQLCompletionItem], prefix: String) -> [SQLCompletionItem] {
@@ -733,7 +744,11 @@ public final class SQLCompletionProvider: Sendable {
 
     // Resolves `matchedRanges` and the fuzzy-only `fuzzyPenalty` once per candidate, so ranking never matches again.
     // Both are assigned rather than accumulated, so filtering a filtered list is idempotent.
-    static func filterByPrefix(_ items: [SQLCompletionItem], prefix: String) -> [SQLCompletionItem] {
+    static func filterByPrefix(
+        _ items: [SQLCompletionItem],
+        prefix: String,
+        startsOnly: Bool = false
+    ) -> [SQLCompletionItem] {
         guard !prefix.isEmpty else {
             var reset = items
             for i in reset.indices {
@@ -755,6 +770,8 @@ public final class SQLCompletionProvider: Sendable {
             if nsFilterText.range(of: lowerPrefix, options: .anchored).location != NSNotFound {
                 item.matchedRanges = [0..<nsPrefix.length]
                 item.fuzzyPenalty = 0
+            } else if startsOnly {
+                continue
             } else if let containsRange = optionalRange(of: lowerPrefix, in: nsFilterText) {
                 item.matchedRanges = [containsRange]
                 item.fuzzyPenalty = 0
@@ -769,6 +786,14 @@ public final class SQLCompletionProvider: Sendable {
         }
 
         return kept
+    }
+
+    // `LIMIT 1` offered LOG10 and SHA1, and Return would have written one over the number. A name that starts with the
+    // digits, as a `2019` column does, still completes, and a table slot takes no number.
+    static func isNumber(_ prefix: String, in context: SQLContext) -> Bool {
+        guard !prefix.isEmpty, prefix.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else { return false }
+        return context.quotedName == nil && context.dotPrefix == nil
+            && !context.expectsObjectName && context.clauseType != .dropObject
     }
 
     private static func optionalRange(of substring: String, in target: NSString) -> Range<Int>? {

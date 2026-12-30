@@ -49,6 +49,8 @@ public struct PluginColumnDefinition: Sendable {
     public let columnCheck: String?
     // Nil on an identity column leaves the seed and increment to the driver.
     public let identity: PluginIdentityOptions?
+    // Restated by a driver whose server makes the column visible again on a `MODIFY` that leaves it out.
+    public var isInvisible = false
 
     /// The signature published before generated-column detail existed. Kept byte-identical and
     /// disfavoured so already-built plugins keep resolving their own mangled symbol.
@@ -330,6 +332,12 @@ public struct PluginIndexDefinition: Sendable {
     /// `whereClause` as a `CREATE INDEX` on another schema has to write it, or nil to write
     /// `whereClause`.
     public let ddlWhereClause: String?
+    // See `PluginIndexInfo.descendingColumns`.
+    public let descendingColumns: [String]?
+    // See `PluginIndexInfo.isConstraint`.
+    public let isConstraint: Bool
+    // See `PluginIndexInfo.schema`.
+    public let schema: String?
 
     /// The signature published before key expressions, `INCLUDE` columns and the DDL spellings
     /// existed, kept byte-identical and disfavoured for the same reason as `PluginIndexInfo`'s.
@@ -352,8 +360,12 @@ public struct PluginIndexDefinition: Sendable {
         self.includedColumns = nil
         self.ddlMethodAndKeys = nil
         self.ddlWhereClause = nil
+        self.descendingColumns = nil
+        self.isConstraint = false
+        self.schema = nil
     }
 
+    @_disfavoredOverload
     public init(
         name: String,
         columns: [String],
@@ -376,6 +388,39 @@ public struct PluginIndexDefinition: Sendable {
         self.includedColumns = includedColumns
         self.ddlMethodAndKeys = ddlMethodAndKeys
         self.ddlWhereClause = ddlWhereClause
+        self.descendingColumns = nil
+        self.isConstraint = false
+        self.schema = nil
+    }
+
+    public init(
+        name: String,
+        columns: [String],
+        isUnique: Bool = false,
+        indexType: String? = nil,
+        columnPrefixes: [String: Int]? = nil,
+        whereClause: String? = nil,
+        expressions: [String]?,
+        includedColumns: [String]?,
+        ddlMethodAndKeys: String?,
+        ddlWhereClause: String?,
+        descendingColumns: [String]?,
+        isConstraint: Bool,
+        schema: String? = nil
+    ) {
+        self.name = name
+        self.columns = columns
+        self.isUnique = isUnique
+        self.indexType = indexType
+        self.columnPrefixes = columnPrefixes
+        self.whereClause = whereClause
+        self.expressions = expressions
+        self.includedColumns = includedColumns
+        self.ddlMethodAndKeys = ddlMethodAndKeys
+        self.ddlWhereClause = ddlWhereClause
+        self.descendingColumns = descendingColumns
+        self.isConstraint = isConstraint
+        self.schema = schema
     }
 }
 

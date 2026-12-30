@@ -144,8 +144,8 @@ struct ExportTreeBuilderTests {
         reader: FakeReader,
         database: String = "app",
         supportedObjectKinds: Set<PluginExportObjectKind> = [.table, .view],
-        schemaFilter: Set<String> = [],
-        pinnedSchemas: Set<String> = []
+        schemaFilter: Set<CatalogName> = [],
+        pinnedSchemas: Set<CatalogName> = []
     ) -> ExportTreeBuilder {
         registerTypes()
         var connection = TestFixtures.makeConnection(database: database)
@@ -453,6 +453,48 @@ struct ExportTreeBuilderTests {
         #expect(reporting.objects.first { $0.name == "orders" }?.isSelected == true)
     }
 
+    @Test("Same-named tables picked in two schemas are ticked there, and nowhere else")
+    func sameNamedTablesOfTwoSchemas() async throws {
+        let orders = [Self.makeTable("orders")]
+        let builder = Self.builder(
+            typeId: Self.schemaTypeId,
+            preselection: .tables(PreselectedTables(Set(["sales", "audit"].map {
+                PreselectedTable(name: "orders", scope: .schema(database: "app", schema: $0))
+            }))),
+            reader: FakeReader(
+                schemas: ["public", "sales", "audit", "archive"],
+                tablesBySchema: ["public": orders, "sales": orders, "audit": orders, "archive": orders]
+            )
+        )
+
+        let items = try await builder.build(priorRows: [:])
+        let ticked = items.filter { $0.objects.contains(where: \.isSelected) }
+
+        #expect(ticked.map(\.name) == ["audit", "sales"])
+        #expect(ticked.allSatisfy { $0.isExpanded })
+    }
+
+    @Test("Same-named tables picked in two databases are ticked there, and nowhere else")
+    func sameNamedTablesOfTwoDatabases() async throws {
+        let orders = [Self.makeTable("orders")]
+        let builder = Self.builder(
+            typeId: Self.databaseTypeId,
+            preselection: .tables(PreselectedTables(Set(["staging", "archive"].map {
+                PreselectedTable(name: "orders", scope: .database($0))
+            }))),
+            reader: FakeReader(
+                databases: ["app", "staging", "archive"],
+                tablesBySchema: ["app": orders, "staging": orders, "archive": orders]
+            )
+        )
+
+        let items = try await builder.build(priorRows: [:])
+        let ticked = items.filter { $0.objects.contains(where: \.isSelected) }
+
+        #expect(ticked.map(\.name) == ["archive", "staging"])
+        #expect(ticked.allSatisfy { $0.isExpanded })
+    }
+
     @Test("The default schema sorts first whatever the server returned")
     func defaultSchemaSortsFirst() async throws {
         let reader = FakeReader(
@@ -565,6 +607,37 @@ struct ExportTreeBuilderTests {
 
         #expect(try Self.section(Self.composedSchema, in: second).objects.map(\.isSelected) == [true])
         #expect(try Self.section(Self.decomposedSchema, in: second).objects.map(\.isSelected) == [false])
+    }
+
+    @Test("Two saved schemas whose names differ only in Unicode form both stay listed under a filter that hides them")
+    func pinnedTwinSchemasBothSurviveTheFilter() async throws {
+        let builder = Self.builder(
+            typeId: Self.schemaTypeId,
+            preselection: .tables(names: [], scope: nil),
+            reader: Self.twinSchemaReader(composed: "v", decomposed: "w"),
+            schemaFilter: ["reporting"],
+            pinnedSchemas: Set([Self.composedSchema, Self.decomposedSchema].map { CatalogName($0) })
+        )
+
+        let items = try await builder.build(priorRows: [:])
+
+        #expect(items.count == 2)
+        #expect(try Self.section(Self.composedSchema, in: items).objects.map(\.name) == ["v"])
+        #expect(try Self.section(Self.decomposedSchema, in: items).objects.map(\.name) == ["w"])
+    }
+
+    @Test("A schema filter that keeps one twin schema hides the other")
+    func schemaFilterKeepsOnlyItsSpelling() async throws {
+        let builder = Self.builder(
+            typeId: Self.schemaTypeId,
+            preselection: .tables(names: [], scope: nil),
+            reader: Self.twinSchemaReader(composed: "v", decomposed: "w"),
+            schemaFilter: [CatalogName(Self.composedSchema)]
+        )
+
+        let items = try await builder.build(priorRows: [:])
+
+        #expect(items.map { Array($0.name.utf8) } == [Array(Self.composedSchema.utf8)])
     }
 
     @Test("A database-grouped catalog read keeps twin databases apart")

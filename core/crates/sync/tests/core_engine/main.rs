@@ -22,10 +22,18 @@ mod harness;
 mod stores;
 
 mod approval;
+mod crash;
 mod device;
+mod envelope_life;
 mod key_state;
+mod newer_suite;
+mod password_review;
 mod personal_secrets;
 mod push_back;
 mod replay;
+mod team_encryption;
 mod team_keys;
+mod team_library_sealed;
+mod team_rejoin;
+mod team_scopes;
 mod team_secrets;

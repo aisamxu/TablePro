@@ -2,7 +2,11 @@
 
 mod account;
 mod ai;
+#[cfg(target_os = "android")]
+mod android;
 mod app_link;
+mod app_ssh_key;
+mod backup;
 pub mod batch_sink;
 mod cancel_token;
 mod catalog;
@@ -23,7 +27,8 @@ mod diagram;
 mod drivers;
 mod dump;
 mod editor;
-mod editor_read;
+mod editor_drafts;
+mod engine;
 mod error;
 mod export;
 mod favourites;
@@ -38,6 +43,7 @@ mod host_env;
 mod host_key;
 mod host_result;
 mod host_stores;
+mod hosted_server;
 mod import;
 mod key_read;
 mod keymap;
@@ -45,6 +51,7 @@ mod library;
 mod library_contents;
 mod library_details;
 mod library_writes;
+mod login_answers;
 mod maintenance;
 mod masking;
 mod mcp;
@@ -65,6 +72,7 @@ mod saved_query_database;
 mod script;
 mod server_settings;
 mod session;
+mod session_loss;
 mod snippet;
 mod sql_import;
 mod statement_at;
@@ -93,11 +101,13 @@ pub use account::{
     support_purchase_signed_out, support_referrer_code,
 };
 pub use ai::{
-    AiActionTag, AiApprover, AiAssistant, AiChatArg, AiConversationArg, AiConversationStart, AiFailureInfo,
-    AiMessageArg, AiModelInfo, AiProviderInfo, AiProviderTag, AiReply, AiReplyEvent, AiReplyListener, AiRoleTag,
-    AiSettingsArg, AiStopTag, AiWriteRequest, ai_action_message, ai_address_is_valid, ai_host_of, ai_providers,
+    AiActionTag, AiApprover, AiAssistant, AiChatArg, AiConnectionRequest, AiConversationArg, AiConversationStart,
+    AiFailureInfo, AiMessageArg, AiModelInfo, AiProviderInfo, AiProviderTag, AiReply, AiReplyEvent, AiReplyListener,
+    AiRoleTag, AiSettingsArg, AiStopTag, AiWriteRequest, ai_action_message, ai_address_is_valid, ai_host_of,
+    ai_providers,
 };
 pub use app_link::{AppLinkInfo, parse_app_link};
+pub use app_ssh_key::{AppSshKey, app_ssh_key};
 pub use cancel_token::CancelToken;
 pub use catalog::{ColumnEntry, ObjectEntry, ObjectKindTag, ObjectScopeArg, SchemaEntry, TableName};
 pub use catalog_change::{
@@ -112,7 +122,7 @@ pub use completion::{
 pub use connection_url::{ParsedConnectionUrl, parse_connection_url};
 pub use core_handle::{Core, FileOpenRequest};
 pub use core_log::{CoreLogField, CoreLogLevel, CoreLogLine, CoreLogSink, set_core_log_sink};
-pub use definition::ObjectSource;
+pub use definition::{EditorRefusalTag, ObjectSource};
 pub use designer::{
     CharacterSetRecord, ColumnAbilities, DesignerAbilities, DestructiveChangeTag, DraftColumnInput, ForeignKeyInput,
     IndexInput, IndexKeyInput, ReferentialActionTag, RefusalTag, SaveBlockerTag, SyntaxProblemTag, TableDesigner,
@@ -132,9 +142,29 @@ pub use dump::{
     DumpSkipRecord,
 };
 pub use editor::{QueryEditor, RunSettings};
+pub use editor_drafts::{EditorDraftInfo, EditorDraftStore};
+pub use engine::{
+    EngineBrowse, EngineCell, EngineCellEdit, EngineColumn, EngineColumnDefinition, EngineColumnKind,
+    EngineColumnReorder, EngineConnectBackFailure, EngineDebugArgument, EngineDebugArgumentValue,
+    EngineDebugBreakpoint, EngineDebugCommand, EngineDebugEntryPoint, EngineDebugError, EngineDebugFailure,
+    EngineDebugFrame, EngineDebugLocation, EngineDebugMechanism, EngineDebugMechanismReason, EngineDebugMember,
+    EngineDebugNotice, EngineDebugOption, EngineDebugOptionRule, EngineDebugParameter, EngineDebugParameterMode,
+    EngineDebugPlan, EngineDebugPreparation, EngineDebugPreparationReason, EngineDebugRequest, EngineDebugResultValue,
+    EngineDebugServerSession, EngineDebugSession, EngineDebugStop, EngineDebugStopOutcome, EngineDebugUnit,
+    EngineDebugUnitKind, EngineDebugValue, EngineDebugVariable, EngineDebugVariableKind, EngineDefaultOnNull,
+    EngineFilterOp, EngineFilterRule, EngineForwardReply, EngineForwarder, EngineGrant, EngineGrantsOf,
+    EngineHeldState, EngineIdentity, EngineIndex, EngineOptions, EngineParameter, EnginePartition, EnginePlan,
+    EnginePrincipal, EnginePrincipalChange, EnginePrincipalDatabase, EnginePrincipalPlan, EnginePrincipalRef,
+    EnginePrincipalRefusal, EnginePrincipalStatement, EnginePrivilege, EnginePrivilegeCatalog, EnginePrivilegeCategory,
+    EnginePrivilegeScope, EngineProgramKind, EngineRelationKind, EngineRoleMembership, EngineRoutineSummary,
+    EngineRowChange, EngineRowRefusal, EngineRowStream, EngineRowWrite, EngineSchemaSummary, EngineScript,
+    EngineScriptStatement, EngineSession, EngineSort, EngineStreamPart, EngineTableChange, EngineTableColumns,
+    EngineTableForeignKeys, EngineTableScript, EngineTableSummary, EngineTriggerScope, EngineTriggerSummary,
+    EngineTriggerTarget, EngineTriggerTiming, EngineValue, EngineValueKind, connect_engine,
+};
 pub use error::{
-    BoxedErrorInfo, CertificateFileInfo, CoreError, ErrorCategoryTag, ErrorInfo, FileIoErrorTag, HostKeyFailure,
-    RecoveryTag, ServerMessage, TlsFailureTag,
+    CertificateFileInfo, CoreError, ErrorCategoryTag, ErrorInfo, FileIoErrorTag, HostKeyFailure, NetworkAddress,
+    RecoveryTag, ServerMessage, TimeoutPhaseTag, TlsFailureTag,
 };
 pub use export::{
     CsvExportDecimal, CsvExportDelimiter, CsvExportLineBreak, CsvExportOptions, CsvExportQuote, ExportFormatTag,
@@ -189,19 +219,21 @@ pub use keymap::{
 };
 pub use library::{
     AiPolicyTag, ConnectionLibrary, ConnectionRecord, ConnectionSecrets, ExternalAccessTag, GroupRecord, ImportSummary,
-    LibraryIconRecord, LibrarySnapshot, ProjectRecord, RemoteFileAccessTag, SafeModeTag, SshAuthTag, SshJumpAuthTag,
-    SshJumpHostRecord, SshOptionsRecord, SshSettings, SshTotpAlgorithmTag, SshTotpModeTag, SshTotpRecord, TagRecord,
-    TlsModeTag, TlsSettings, check_jump_hosts, jump_hosts_text, parse_jump_hosts,
+    LibraryIconRecord, LibrarySnapshot, OracleEncryptionTag, OracleLoginRecord, OracleRoleTag, ProjectRecord,
+    RemoteFileAccessTag, SafeModeTag, SshAuthTag, SshJumpAuthTag, SshJumpHostRecord, SshOptionsRecord, SshSettings,
+    SshTotpAlgorithmTag, SshTotpModeTag, SshTotpRecord, TagRecord, TlsModeTag, TlsSettings, check_jump_hosts,
+    jump_hosts_text, parse_jump_hosts,
 };
 pub use library_contents::{
-    LibraryConnectionRecord, LibraryContents, LibraryWriteRecord, library_icon_for_symbol, library_icon_symbol,
+    LibraryConnectionRecord, LibraryContents, LibraryWriteRecord, library_connection_form, library_icon_for_symbol,
+    library_icon_symbol,
 };
 pub use library_details::{
     AwsTargetKindTag, CloudSqlAuthTag, CloudSqlProxyRecord, CloudflareAuthTag, CloudflareTunnelRecord,
     ConnectionDetailsRecord, CredentialPasswordRecord, CredentialProfileRecord, CredentialReferenceRecord,
-    DeviceSettingsRecord, LocalPasswordSourceRecord, SocksProxyRecord, SshProfileRecord, SshRouteHopRecord,
-    SshRouteRecord, SshRouteTargetRecord, TunnelCommandMethodTag, TunnelCommandRecord, VaultAuthRecord,
-    connection_details_with_connect_timeout,
+    DeviceSettingsRecord, LocalPasswordSourceRecord, RecordedServerRecord, SocksProxyRecord, SshProfileRecord,
+    SshRouteHopRecord, SshRouteRecord, SshRouteTargetRecord, TunnelCommandMethodTag, TunnelCommandRecord,
+    VaultAuthRecord, connection_details_with_connect_timeout,
 };
 pub use library_writes::LibraryWriteReport;
 pub use maintenance::{
@@ -232,7 +264,7 @@ pub use row_edits::{
     PastedRows, PendingCell, PendingKind, PendingSummary, PlannedStatement, RowSaveOutcome, SaveGate, SavePreview,
     TableEditor, paste_byte_limit,
 };
-pub use run::{QueryRun, RunEvent, RunListener, RunOutcome, TransactionStateTag, TruncationTag};
+pub use run::{CompiledUnit, QueryRun, RunEvent, RunListener, RunOutcome, TransactionStateTag, TruncationTag};
 pub use safe_mode_gate::RunGate;
 pub use saved_queries::{
     KeywordCheckTag, SavedQueriesInfo, SavedQueryDraft, SavedQueryFolderInfo, SavedQueryInfo, SavedQueryStore,
@@ -244,9 +276,10 @@ pub use script::{
 };
 pub use server_settings::{ServerSettingInfo, ServerSettingMeasureTag, ServerSettingText, ServerSettingsSupport};
 pub use session::{
-    ColumnSort, DatabaseLayoutTag, DatabaseSession, FailureCauseTag, PageResume, RowEstimate, ServerIdentity,
-    ServerKind, SessionHealthTag, TableInfoRecord, TablePageRead,
+    ColumnSort, ConnectionWarningTag, DatabaseLayoutTag, DatabaseSession, FailureCauseTag, PageResume, RowEstimate,
+    ServerIdentity, ServerKind, SessionHealthTag, TableInfoRecord, TablePageRead,
 };
+pub use session_loss::{SessionLoss, SessionStateTag};
 pub use snippet::{SnippetFieldInfo, SnippetRange, SnippetText, read_snippet};
 pub use sql_import::{
     SqlImportEndTag, SqlImportErrorPolicyTag, SqlImportFailureRecord, SqlImportFaultTag, SqlImportOptionsArg,
@@ -274,6 +307,16 @@ pub use sync::{
     LocalUseInfo, TeamDeclinedArg, TeamFolderArg, TeamImportedEditArg, TeamLibraryImportArg, TeamLibraryItemInfo,
     TeamLibraryItemRef, TeamLibraryKindTag, TeamLibraryOwnerArg, TeamLibraryTeamInfo, TeamPublishInfo, TeamQueryArg,
     TeamScopeStatusInfo, UnsentTeamEditInfo, UnsentTeamEditTag,
+};
+pub use sync::{
+    QueryCopyInfo, QueryMoveInfo, QueryMoveKeepTag, QueryMoveSeenArg, QueryMoveStateTag, QueryMoveStatusInfo,
+    QueryPlaceTag, RefusedQueryMoveInfo, TeamFolderEditArg, TeamQueryEditArg,
+};
+pub use sync::{
+    TeamAccessTag, TeamConnectionShownInfo, TeamConversionInfo, TeamConversionPhaseTag, TeamEncryptionBlockerTag,
+    TeamEncryptionReadinessInfo, TeamEncryptionTag, TeamItemDecisionArg, TeamMemberShownInfo, TeamNamedItemInfo,
+    TeamPersonAtRiskInfo, TeamRestartPreviewInfo, TeamRiskDeviceInfo, TeamRiskReasonTag, TeamUndecidedItemInfo,
+    TeamUndecidedReasonTag,
 };
 pub use syntax::SqlGrammarTag;
 pub use table_folders::{TableFolderItemRecord, TableFolderRecord, TableFolderStore, TableRefRecord};

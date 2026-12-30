@@ -31,6 +31,7 @@ pub enum ForeignAppTag {
     BeekeeperStudio,
     Navicat,
     Dbx,
+    MySqlWorkbench,
 }
 
 impl From<ForeignApp> for ForeignAppTag {
@@ -43,6 +44,7 @@ impl From<ForeignApp> for ForeignAppTag {
             ForeignApp::BeekeeperStudio => Self::BeekeeperStudio,
             ForeignApp::Navicat => Self::Navicat,
             ForeignApp::Dbx => Self::Dbx,
+            ForeignApp::MySqlWorkbench => Self::MySqlWorkbench,
         }
     }
 }
@@ -57,6 +59,7 @@ impl From<ForeignAppTag> for ForeignApp {
             ForeignAppTag::BeekeeperStudio => Self::BeekeeperStudio,
             ForeignAppTag::Navicat => Self::Navicat,
             ForeignAppTag::Dbx => Self::Dbx,
+            ForeignAppTag::MySqlWorkbench => Self::MySqlWorkbench,
         }
     }
 }
@@ -254,7 +257,7 @@ pub enum RowNoteInfo {
     ClientCertificateMissing { path: String },
     ClientKeyMissing { path: String },
     TlsModeChanged { from: ForeignSslModeTag, to: TlsModeTag },
-    TlsSettingsNotRead,
+    TlsSettingsNotRead { mode: TlsModeTag },
     TlsFromDriverDefault { mode: ForeignSslModeTag },
     TlsNotKept { from: ForeignSslModeTag },
     CaFileNotKept { path: String, reason: TlsFileReasonTag },
@@ -265,6 +268,7 @@ pub enum RowNoteInfo {
     JumpHostPasswordNotKept { host: String },
     JumpHostKeyNotKept { host: String, path: String },
     FieldsNotKept { fields: Vec<String> },
+    SshConfigFileNotKept { path: String },
 }
 
 impl From<&RowNote> for RowNoteInfo {
@@ -280,7 +284,7 @@ impl From<&RowNote> for RowNoteInfo {
                 from: from.into(),
                 to: to.into(),
             },
-            RowNote::TlsSettingsNotRead => Self::TlsSettingsNotRead,
+            RowNote::TlsSettingsNotRead { mode } => Self::TlsSettingsNotRead { mode: mode.into() },
             RowNote::TlsFromDriverDefault { mode } => Self::TlsFromDriverDefault { mode: mode.into() },
             RowNote::TlsNotKept { from } => Self::TlsNotKept { from: from.into() },
             RowNote::CaFileNotKept { path, reason } => Self::CaFileNotKept {
@@ -294,6 +298,7 @@ impl From<&RowNote> for RowNoteInfo {
             RowNote::JumpHostPasswordNotKept { host } => Self::JumpHostPasswordNotKept { host },
             RowNote::JumpHostKeyNotKept { host, path } => Self::JumpHostKeyNotKept { host, path },
             RowNote::FieldsNotKept { fields } => Self::FieldsNotKept { fields },
+            RowNote::SshConfigFileNotKept { path } => Self::SshConfigFileNotKept { path },
         }
     }
 }
@@ -485,6 +490,11 @@ impl ForeignImportReview {
 
     pub fn passwords(&self) -> PasswordOutcomeTag {
         self.review.passwords().into()
+    }
+
+    // One of the app's stores, or a connection in it, could not be read, so the list lacks some.
+    pub fn connections_missing(&self) -> bool {
+        self.review.connections_missing()
     }
 
     pub fn connections(&self) -> Vec<ForeignConnectionRow> {

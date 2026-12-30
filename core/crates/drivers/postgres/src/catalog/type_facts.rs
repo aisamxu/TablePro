@@ -4,6 +4,8 @@ use tablepro_core::column::{
     TimeRange,
 };
 
+use tablepro_core::value::IntervalText;
+
 use super::pg_typmod::{bit_length, character_length, fractional_digits, numeric_precision_scale};
 use crate::codec::{decodes_natively, oid};
 
@@ -91,6 +93,11 @@ impl TypeFacts {
         match self.name.as_str() {
             // PostGIS types are extension types with no fixed OID.
             "geometry" | "geography" => ColumnKind::Spatial,
+            // Text that ignores case. It binds under a cast to its own
+            // type, whose `=` and LIKE a cast to text would lose.
+            "citext" => ColumnKind::Text {
+                length: TextLength::Unbounded,
+            },
             _ => ColumnKind::Other,
         }
     }
@@ -162,7 +169,7 @@ fn builtin_kind(type_oid: u32, typmod: i32) -> Option<ColumnKind> {
             fractional_digits: fractional_digits(typmod),
             zone: TemporalZone::Offset,
         },
-        oid::INTERVAL => ColumnKind::Interval,
+        oid::INTERVAL => ColumnKind::Interval(IntervalText::Iso),
         oid::BIT | oid::VARBIT => ColumnKind::BitString {
             length: bit_length(typmod),
             varying: type_oid == oid::VARBIT,
@@ -243,6 +250,19 @@ mod tests {
 
         assert_eq!(range.kind(), ColumnKind::Other);
         assert_eq!(range.read_form(), ReadForm::ServerText);
+    }
+
+    #[test]
+    fn pg_citext_is_text_the_server_casts() {
+        let citext = base(80_001, -1, "citext");
+
+        assert_eq!(
+            citext.kind(),
+            ColumnKind::Text {
+                length: TextLength::Unbounded
+            }
+        );
+        assert_eq!(citext.read_form(), ReadForm::ServerText);
     }
 
     #[test]

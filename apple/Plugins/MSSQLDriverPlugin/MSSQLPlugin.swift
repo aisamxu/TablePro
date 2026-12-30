@@ -31,6 +31,7 @@ private extension MSSQLRawResult {
         let affectedRows = affectedRows
         let isTruncated = isTruncated
         let note = resultSetsNotShownNote
+        let variantTypes = variantTypes
         var source = (consume self).rows
         var rows: [[PluginCellValue]] = []
         rows.reserveCapacity(source.count)
@@ -38,7 +39,7 @@ private extension MSSQLRawResult {
             rows.append(source[index].map(\.asPluginCell))
             source[index] = []
         }
-        return PluginQueryResult(
+        var result = PluginQueryResult(
             columns: columns.map { $0.name },
             columnTypeNames: columns.map { $0.type.canonicalName },
             rows: rows,
@@ -47,6 +48,8 @@ private extension MSSQLRawResult {
             isTruncated: isTruncated,
             statusMessage: note
         )
+        result.valueTypes = variantTypes.isEmpty ? nil : variantTypes
+        return result
     }
 
     /// A statement run on its own returns one result, so T-SQL written without semicolons, where several statements
@@ -406,6 +409,11 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         )
         let conn: FreeTDSConnection
         do {
+            let server = try await MSSQLBrowser.standard.endpoint(
+                host: config.host,
+                port: config.port,
+                withinMilliseconds: deadline.remainingMilliseconds
+            )
             let kerberosCachePath = try await acquireKerberosTicketIfNeeded(
                 authMethod: authMethod,
                 deadline: deadline
@@ -417,14 +425,15 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                 }
             }
             let kerberosServicePrincipal = try await resolveKerberosServicePrincipal(
+                of: server,
                 authMethod: authMethod,
                 deadline: deadline
             )
             let fedAuthToken = try await resolveEntraTokenIfNeeded(authMethod: authMethod)
             let remainingMilliseconds = try remainingConnectTimeout(deadline, authMethod: authMethod)
             var options = MSSQLConnectionOptions(
-                host: config.host,
-                port: config.port,
+                host: server.host,
+                port: server.port,
                 user: config.username,
                 password: config.password,
                 database: config.database,
@@ -441,6 +450,8 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             conn = FreeTDSConnection(options: options, connectTimeoutMilliseconds: remainingMilliseconds)
             connectionOwnsKerberosCache = true
             try await conn.connect()
+        } catch let error as MSSQLInstanceLookupError {
+            throw MSSQLPluginError.connectionFailed(error.localizedDescription)
         } catch let error as MSSQLCoreError {
             switch error {
             case let .tlsHandshakeFailed(kind, serverMessage):
@@ -455,12 +466,11 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         }
         self.freeTDSConn = conn
 
-        if let result = try? await executeInternal("SELECT SCHEMA_NAME()"),
-           let serverSchema = result.rows.first?.first?.asText,
-           !serverSchema.isEmpty {
+        let answer = await readSessionAnswer()
+        if let serverSchema = answer[safe: 3]?.asText, !serverSchema.isEmpty {
             currentSchemaName = serverSchema
         } else {
-            Self.logger.warning("SELECT SCHEMA_NAME() returned no value; keeping \(self.currentSchemaName, privacy: .private(mask: .hash))")
+            Self.logger.warning("SCHEMA_NAME() returned no value; keeping \(self.currentSchemaName, privacy: .private(mask: .hash))")
         }
 
         let formSchema = config.additionalFields["mssqlSchema"]
@@ -468,19 +478,19 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             currentSchemaName = formSchema
         }
 
-        await readServerProduct()
+        recordServerProduct(answer)
     }
 
-    // A server that refuses SERVERPROPERTY still answers `@@VERSION`, which the version gates need.
-    private func readServerProduct() async {
-        let row: [PluginCellValue]
-        if let product = try? await executeInternal(MSSQLServerProduct.query).rows.first {
-            row = product
-        } else if let banner = try? await executeInternal("SELECT @@VERSION").rows.first {
-            row = banner
-        } else {
-            return
-        }
+    // The columns of `MSSQLServerProduct.query`. A server that refuses SERVERPROPERTY still answers `@@VERSION`, which
+    // the version gates need, and the schema.
+    private func readSessionAnswer() async -> [PluginCellValue] {
+        if let answer = try? await executeInternal(MSSQLServerProduct.query).rows.first { return answer }
+        let banner = try? await executeInternal(MSSQLSchemaQueries.serverVersion).rows.first?.first
+        let schema = try? await executeInternal(MSSQLSchemaQueries.currentSchema).rows.first?.first
+        return [banner ?? .null, .null, .null, schema ?? .null]
+    }
+
+    private func recordServerProduct(_ row: [PluginCellValue]) {
         guard let banner = row.first?.asText else { return }
         let reported = MSSQLServerBanner.displayText(from: banner)
         _serverVersion = reported
@@ -495,14 +505,15 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     }
 
     private func resolveKerberosServicePrincipal(
+        of server: (host: String, port: Int),
         authMethod: MSSQLAuthMethod,
         deadline: MSSQLConnectDeadline
     ) async throws -> String? {
         guard authMethod == .windows else { return nil }
         let tunneledHost = config.tunneledServerName
-        let host = tunneledHost ?? config.host
+        let host = tunneledHost ?? server.host
         let port = tunneledHost == nil
-            ? config.port
+            ? server.port
             : config.additionalFields["preTunnelPort"].flatMap { Int($0) } ?? config.port
         let fallback = tunneledHost == nil ? nil : MSSQLKerberosSPN.unrealmed(host: host, port: port)
         let timeoutMilliseconds = try remainingConnectTimeout(deadline, authMethod: authMethod)
@@ -592,7 +603,7 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     // MARK: - Transaction Management
 
     func beginTransaction() async throws {
-        _ = try await execute(query: "BEGIN TRANSACTION")
+        _ = try await execute(query: MSSQLSessionTransaction.begin)
     }
 
     // executeInternal rather than execute, so the app's query cancellation and history never see the probe.
@@ -765,7 +776,7 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     }
 
     private func sinkedResult(_ readout: MSSQLSinkReadout, executionTime: TimeInterval) -> PluginSinkedResult {
-        PluginSinkedResult(
+        var result = PluginSinkedResult(
             columns: readout.columns.map(\.name),
             columnTypeNames: readout.columns.map { $0.type.canonicalName },
             rowsAffected: readout.rowsAffected,
@@ -773,6 +784,8 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
             isTruncated: readout.isTruncated,
             statusMessage: mssqlResultSetsNotShownNote(readout.resultSetsNotShown)
         )
+        result.valueTypes = readout.variantTypes.isEmpty ? nil : readout.variantTypes
+        return result
     }
 
     // The statement the row path runs: the query as written, or sp_executesql when parameters ride with it, as
@@ -852,6 +865,10 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     }
 
     func streamRows(query: String) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        streamRows(query: query, context: PluginStatementContext())
+    }
+
+    func streamRows(query: String, context: PluginStatementContext) -> AsyncThrowingStream<PluginStreamElement, Error> {
         guard let conn = freeTDSConn else {
             return AsyncThrowingStream { $0.finish(throwing: MSSQLPluginError.notConnected) }
         }
@@ -866,6 +883,7 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                         do {
                             try await conn.streamQuery(
                                 query,
+                                addsVariantTypes: context.addsValueTypeColumns,
                                 isAborted: { abort.isAborted },
                                 continuation: coreContinuation
                             )
@@ -880,12 +898,14 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                     for try await element in coreStream {
                         let delivered: Bool
                         switch element {
-                        case .header(let columns):
-                            delivered = await PluginRowStream.deliver(.header(PluginStreamHeader(
+                        case .header(let columns, let variantTypes):
+                            var header = PluginStreamHeader(
                                 columns: columns.map { $0.name },
                                 columnTypeNames: columns.map { $0.type.canonicalName },
                                 estimatedRowCount: nil
-                            )), to: continuation)
+                            )
+                            header.valueTypeColumns = variantTypes.isEmpty ? nil : variantTypes
+                            delivered = await PluginRowStream.deliver(.header(header), to: continuation)
                         case .rows(let batch):
                             let pluginRows: [PluginRow] = batch.map { row in
                                 row.map { $0.asPluginCell }
@@ -917,11 +937,18 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
     }
 
     func executeParameterized(query: String, parameters: [PluginCellValue]) async throws -> PluginQueryResult {
-        let statement = MSSQLParameterBatch.spExecuteSql(query: query, parameters: parameters.map(Self.parameter))
-        guard !parameters.isEmpty, !statement.isEmpty else {
-            return try await execute(query: query)
-        }
-        return try await execute(query: statement.executeSqlText)
+        try await executeParameterized(query: query, parameters: parameters, context: PluginStatementContext())
+    }
+
+    func executeParameterized(
+        query: String,
+        parameters: [PluginCellValue],
+        context: PluginStatementContext
+    ) async throws -> PluginQueryResult {
+        let statement = try MSSQLParameterBatch.spExecuteSql(
+            query: query, parameters: parameters.map(Self.parameter), typeNames: context.parameterTypeNames
+        )
+        return try await execute(query: statement.isEmpty ? query : statement.executeSqlText)
     }
 
     func fetchApproximateRowCount(table: String, schema: String?) async throws -> Int? {
@@ -1001,6 +1028,8 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
         offset: Int,
         columnKinds: [String: PluginColumnKind]
     ) -> String? {
+        // Nil hands the page back to the app, which refuses a pattern this server has no operator for.
+        guard !filters.contains(where: { $0.column != Self.rawConditionColumn && $0.op == "REGEX" }) else { return nil }
         let whereClause = mssqlWhereClause(filters: filters, logicMode: logicMode, columnKinds: columnKinds)
         let orderBy = PluginSQLFilter.buildOrderByClause(
             sortColumns: sortColumns, columns: columns, quoteIdentifier: mssqlQuoteIdentifier
@@ -1042,9 +1071,7 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
                 kind: columnKinds[filter.column],
                 quoteIdentifier: mssqlQuoteIdentifier,
                 escapeTypedValue: mssqlEscapeValue,
-                regexCondition: { quoted, value in
-                    "\(quoted) LIKE \(MSSQLStringLiteral.quoted("%\(value)%"))"
-                }
+                regexCondition: { _, _ in nil }
             )
         }
         guard !conditions.isEmpty else { return "" }
@@ -1081,6 +1108,15 @@ final class MSSQLPluginDriver: PluginDatabaseDriver, @unchecked Sendable {
 
     func escapeStringLiteral(_ value: String) -> String {
         MSSQLStringLiteral.escaped(value)
+    }
+
+    func literal(for value: PluginCellValue, valueType: String) -> String? {
+        MSSQLStatementGenerator.literal(for: value, valueType: valueType)
+    }
+
+    func valueTypeExpression(forColumn column: String, typeName: String) -> String? {
+        guard MSSQLVariantValue.isVariant(typeName: typeName) else { return nil }
+        return MSSQLVariantType.propertiesExpression(ofColumn: quoteIdentifier(column))
     }
 
     var exportCatalog: MSSQLExportCatalog {

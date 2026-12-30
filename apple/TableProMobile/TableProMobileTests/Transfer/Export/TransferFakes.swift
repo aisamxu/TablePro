@@ -22,11 +22,13 @@ final class RecordingTransferDriver: DatabaseDriver, ExportRowStreaming, Catalog
     private let lock = NSLock()
     private var sent: [String] = []
     private var readOnlyFlags: [Bool] = []
+    private var typedReads: [String] = []
     private var stalledReads: [CheckedContinuation<Void, any Error>] = []
     private var stalledStops: [CheckedContinuation<Void, Never>] = []
     private var stallObservers: [CheckedContinuation<Void, Never>] = []
     private var interruptCount = 0
     var scriptedRows: [String: (header: PluginStreamHeader, rows: [PluginRow])] = [:]
+    var shownColumns: [String: [ColumnInfo]] = [:]
     var transactionState: DriverTransactionState = .idle
     var supportsSchemas = false
     var currentSchema: String?
@@ -38,6 +40,8 @@ final class RecordingTransferDriver: DatabaseDriver, ExportRowStreaming, Catalog
     private(set) var disconnected = false
 
     var executed: [String] { lock.withLock { sent } }
+    // The reads, also in `executed`, that asked for the types of their values.
+    var typedExportReads: [String] { lock.withLock { typedReads } }
     var exportReadOnlyFlags: [Bool] { lock.withLock { readOnlyFlags } }
     var interrupts: Int { lock.withLock { interruptCount } }
     var isDisconnected: Bool { lock.withLock { disconnected } }
@@ -59,6 +63,11 @@ final class RecordingTransferDriver: DatabaseDriver, ExportRowStreaming, Catalog
             }
             continuation.finish()
         }
+    }
+
+    func exportRowsWithValueTypes(query: String, readOnly: Bool) -> AsyncThrowingStream<PluginStreamElement, Error> {
+        lock.withLock { typedReads.append(query) }
+        return exportRows(query: query, readOnly: readOnly)
     }
 
     func catalogQuery(_ sql: String, parameters: [PluginCellValue]) async throws -> PluginQueryResult {
@@ -132,7 +141,7 @@ final class RecordingTransferDriver: DatabaseDriver, ExportRowStreaming, Catalog
         }
     }
     func fetchTables(schema: String?) async throws -> [TableInfo] { [] }
-    func fetchColumns(table: String, schema: String?) async throws -> [ColumnInfo] { [] }
+    func fetchColumns(table: String, schema: String?) async throws -> [ColumnInfo] { shownColumns[table] ?? [] }
     func fetchIndexes(table: String, schema: String?) async throws -> [IndexInfo] { [] }
     func fetchForeignKeys(table: String, schema: String?) async throws -> [ForeignKeyInfo] { [] }
     func fetchDatabases() async throws -> [String] { [] }

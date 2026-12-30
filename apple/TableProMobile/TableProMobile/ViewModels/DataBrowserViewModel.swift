@@ -2,7 +2,7 @@ import Foundation
 import os
 import TableProDatabase
 import TableProModels
-import TableProOracleCore
+import TableProPluginKit
 import TableProQuery
 
 @MainActor
@@ -62,6 +62,8 @@ final class DataBrowserViewModel {
     @ObservationIgnored private var loadGeneration = 0
     @ObservationIgnored private var hasSeededFilters = false
     @ObservationIgnored private var foreignKeysRead = false
+    // A page names some columns, so one dropped elsewhere fails it until the next load reads the columns again.
+    @ObservationIgnored private var columnsMayBeStale = false
     // Bumped when what the count counts changes; a page turn, a sort or a page size change leaves it.
     @ObservationIgnored private var countEpoch = 0
     @ObservationIgnored private var countingEpoch: Int?
@@ -86,11 +88,16 @@ final class DataBrowserViewModel {
 
     var hasActiveSearch: Bool { !activeSearchText.isEmpty }
     var hasActiveFilters: Bool { filters.contains { $0.isEnabled && $0.isValid } }
+    var emptyRowsState: EmptyRowsState {
+        .resolve(searchText: activeSearchText, hasActiveFilters: hasActiveFilters)
+    }
     var activeFilterCount: Int { filters.filter { $0.isEnabled && $0.isValid }.count }
     var hasPrimaryKeys: Bool { columnDetails.contains(where: \.isPrimaryKey) }
 
     var canLocateRows: Bool {
-        RowLocator.canLocate(identity: rowIdentity, columns: columns, columnDetails: columnDetails)
+        RowLocator.canLocate(
+            identity: rowIdentity, columns: columns, columnDetails: columnDetails, databaseType: databaseType
+        )
     }
 
     private var rowIdentity: RowIdentity { RowLocator.identity(of: session?.driver) }
@@ -102,20 +109,31 @@ final class DataBrowserViewModel {
     var canGoToPreviousPage: Bool { pagination.currentPage > 0 && !isLoading }
     var canGoToNextPage: Bool { pagination.hasNextPage && !isLoading && !isPastTheEnd }
 
+    // Changes with each page that finished loading. Nil while one is read and after one failed.
+    var settledPage: Int? {
+        isLoading || isPageLoading || loadError != nil ? nil : window.clears
+    }
+
     // An empty page after the first: Next or Go to Page went past the last row before the count said where it was.
     var isPastTheEnd: Bool { buffer.isEmpty && pagination.currentPage > 0 }
 
+    var pageRange: PageNumberRange {
+        PageNumberRange(totalRows: pagination.totalRows, pageSize: pagination.pageSize)
+    }
+
+    // A memory trim drops rows from the head of the page, so this is the first row still held.
+    var firstRowNumber: Int { pagination.currentOffset + window.firstAbsoluteIndex + 1 }
+
     var paginationLabel: String {
         guard !buffer.isEmpty else { return "" }
-        // A memory trim drops rows from the head of the page, so the range starts at the first row still held.
-        let start = pagination.currentOffset + window.firstAbsoluteIndex + 1
+        let start = firstRowNumber
         let end = start + buffer.count - 1
         guard let total = pagination.totalRows else { return "\(start)-\(end)" }
         return Self.pageRangeLabel(start: start, end: end, total: total)
     }
 
     nonisolated static func pageRangeLabel(start: Int, end: Int, total: Int, bundle: Bundle = .main) -> String {
-        String(format: String(localized: "%1$lld-%2$lld of %3$lld", bundle: bundle), start, end, total)
+        String.localizedStringWithFormat(String(localized: "%1$lld-%2$lld of %3$lld", bundle: bundle), start, end, total)
     }
 
     // MARK: - Attach
@@ -170,7 +188,8 @@ final class DataBrowserViewModel {
 
     // MARK: - Load
 
-    func load(isInitial: Bool = false) async {
+    // `keepsRows` is for reading the same page again, so the rows on screen stay until the new ones arrive.
+    func load(isInitial: Bool = false, keepsRows: Bool = false) async {
         loadGeneration += 1
         let generation = loadGeneration
         selection.clearRows()
@@ -180,14 +199,14 @@ final class DataBrowserViewModel {
                 category: .config,
                 title: String(localized: "Not Connected"),
                 message: String(localized: "No active database session."),
-                recovery: String(localized: "Go back and reconnect to the database."),
+                recovery: String(localized: "Reconnect and try again."),
                 underlying: nil
             )
             finishLoad()
             return
         }
 
-        if isInitial || buffer.isEmpty {
+        if (isInitial && !keepsRows) || buffer.isEmpty {
             isLoading = true
         } else {
             isPageLoading = true
@@ -200,7 +219,9 @@ final class DataBrowserViewModel {
                 if let reader = TableBrowseMode.keyContentsReader(of: session.driver) {
                     await loadKeyContents(reader: reader, key: table.name, generation: generation)
                 } else {
-                    await loadRows(session: session, table: table, isInitial: isInitial, generation: generation)
+                    await loadRows(
+                        session: session, table: table, isInitial: isInitial, keepsRows: keepsRows, generation: generation
+                    )
                 }
             }
         } catch {
@@ -232,16 +253,21 @@ final class DataBrowserViewModel {
         singleRowMatch = loadError == nil && buffer.count == 1 ? .found : .inactive
     }
 
-    private func loadRows(session: ConnectionSession, table: TableInfo, isInitial: Bool, generation: Int) async {
+    private func loadRows(
+        session: ConnectionSession, table: TableInfo, isInitial: Bool, keepsRows: Bool, generation: Int
+    ) async {
         do {
-            if columnDetails.isEmpty || isInitial {
+            if columnDetails.isEmpty || isInitial || columnsMayBeStale {
                 let fetched = try await session.driver.fetchColumns(table: table.name, schema: schema, database: database)
                 guard isCurrent(generation) else { return }
                 columnDetails = fetched
+                columnsMayBeStale = false
             }
 
             // A full value read by key would return another row's value where the key is not unique.
-            let pkColumns = rowIdentity == .keyColumns ? columnDetails.filter(\.isPrimaryKey).map(\.name) : []
+            let readsByKey = rowIdentity == .keyColumns
+                && RowLocator.keyIdentifiesRows(columnDetails, databaseType: databaseType)
+            let pkColumns = readsByKey ? columnDetails.filter(\.isPrimaryKey).map(\.name) : []
             let lazyContext = pkColumns.isEmpty ? nil : LazyContext(table: table.name, primaryKeyColumns: pkColumns)
             let driver = session.driver
             let builder = driver as? any DriverQueryBuilding
@@ -250,7 +276,7 @@ final class DataBrowserViewModel {
             } ?? buildSelectQuery(table: table)
 
             await loadPage(
-                options: pageOptions(lazyContext: lazyContext), startedAt: Date(), generation: generation
+                options: pageOptions(lazyContext: lazyContext), startedAt: Date(), keepsRows: keepsRows, generation: generation
             ) { options in
                 builder?.pageRows(query, options: options) ?? driver.executeStreaming(query: query, options: options)
             }
@@ -258,6 +284,7 @@ final class DataBrowserViewModel {
 
             if case .error(let err) = phase {
                 loadError = err
+                columnsMayBeStale = true
                 return
             }
             settleTotalRowsFromShortPage()
@@ -354,8 +381,7 @@ final class DataBrowserViewModel {
                 table: table.name, schema: schema, database: database, type: databaseType,
                 searchText: activeSearchText, searchColumns: searchableColumns(),
                 filters: filters, logicMode: filterLogicMode, columns: columnDetails,
-                session: session?.driver.settledLexicalFacts,
-                oracleRelease: oracleRelease,
+                driver: session?.driver,
                 sortState: activeSort,
                 limit: pagination.pageSize, offset: pagination.currentOffset
             )
@@ -364,8 +390,7 @@ final class DataBrowserViewModel {
             return SQLBuilder.buildFilteredSelect(
                 table: table.name, schema: schema, database: database, type: databaseType,
                 filters: filters, logicMode: filterLogicMode, columns: columnDetails,
-                session: session?.driver.settledLexicalFacts,
-                oracleRelease: oracleRelease,
+                driver: session?.driver,
                 sortState: activeSort,
                 limit: pagination.pageSize, offset: pagination.currentOffset
             )
@@ -385,22 +410,29 @@ final class DataBrowserViewModel {
         )
     }
 
-    // The whole key orders the page, after the user's sort as its tiebreak. PostgreSQL and ClickHouse return an
-    // unpredictable subset for LIMIT and OFFSET without an order, so Next Page repeats and skips rows; a ClickHouse key
+    // Rows that tie on the user's sort come back in any order, so Next Page would repeat some and skip others. The key
+    // after it settles them, in the last column's direction, which lets an index that carries the key serve the page.
+    private func effectiveSortState() -> SortState {
+        let keyColumns = columnDetails.filter(\.isPrimaryKey).map(\.name)
+        guard let last = sortState.columns.last else { return unsortedPageOrder(keyColumns: keyColumns) }
+        let sorted = Set(sortState.columns.map { CatalogName($0.name) })
+        let tiebreak = keyColumns.filter { !sorted.contains(CatalogName($0)) }
+        return SortState(columns: sortState.columns + tiebreak.map { SortColumn(name: $0, ascending: last.ascending) })
+    }
+
+    // PostgreSQL and ClickHouse return an unpredictable subset for LIMIT and OFFSET without an order; a ClickHouse key
     // need not be unique, so rows that share one can still trade places. SQL Server's `OFFSET FETCH` needs an ORDER BY,
     // so a keyless table there sorts by its first column, and so does a keyless Oracle table whose first column Oracle
     // can sort: ORDER BY a LOB or XMLTYPE fails on every release. Redshift keys are not enforced and its sort is a full
     // sort, so it pages as it scans.
-    private func effectiveSortState() -> SortState {
-        guard Self.keyOrderedPaging.contains(databaseType) else { return sortState }
-        var keyColumns = columnDetails.filter(\.isPrimaryKey).map(\.name)
-        if keyColumns.isEmpty, !sortState.isSorting, let first = columnDetails.first,
+    private func unsortedPageOrder(keyColumns: [String]) -> SortState {
+        guard Self.keyOrderedPaging.contains(databaseType) else { return SortState() }
+        var order = keyColumns
+        if order.isEmpty, let first = columnDetails.first,
            databaseType == .mssql || (databaseType == .oracle && OracleScalarType.contains(first.typeName)) {
-            keyColumns = [first.name]
+            order = [first.name]
         }
-        let tiebreak = keyColumns.filter { key in !sortState.columns.contains { $0.name == key } }
-        guard !tiebreak.isEmpty else { return sortState }
-        return SortState(columns: sortState.columns + tiebreak.map { SortColumn(name: $0, ascending: true) })
+        return SortState(columns: order.map { SortColumn(name: $0, ascending: true) })
     }
 
     private static let keyOrderedPaging: Set<DatabaseType> = [.postgresql, .clickhouse, .mssql, .oracle]
@@ -418,7 +450,12 @@ final class DataBrowserViewModel {
     }
 
     private func searchableColumns() -> [ColumnInfo] {
-        columns.filter { !Cell.holdsBytes(typeName: $0.typeName) }
+        // Before a page has landed only the catalog has the columns.
+        (columns.isEmpty ? columnDetails : columns).filter { column in
+            // MySQL refuses to cast a VECTOR to text, which would fail the whole search.
+            let isMySQLVector = SQLBuilder.speaksMySQLDialect(databaseType) && column.typeName.uppercased().hasPrefix("VECTOR")
+            return !isMySQLVector && !Cell.holdsBytes(typeName: column.typeName)
+        }
     }
 
     private func fetchTotalRows(session: ConnectionSession, table: TableInfo) async {
@@ -440,13 +477,13 @@ final class DataBrowserViewModel {
                     table: table.name, schema: schema, database: database, type: databaseType,
                     searchText: activeSearchText, searchColumns: searchableColumns(),
                     filters: filters, logicMode: filterLogicMode, columns: columnDetails,
-                    session: session.driver.settledLexicalFacts
+                    driver: session.driver
                 )
             } else if hasActiveFilters {
                 countQuery = SQLBuilder.buildFilteredCount(
                     table: table.name, schema: schema, database: database, type: databaseType,
                     filters: filters, logicMode: filterLogicMode, columns: columnDetails,
-                    session: session.driver.settledLexicalFacts
+                    driver: session.driver
                 )
             } else {
                 countQuery = SQLBuilder.buildCount(
@@ -478,13 +515,7 @@ final class DataBrowserViewModel {
     }
 
     func goToPage(_ page: Int) async {
-        guard page >= 1 else { return }
-        if let total = pagination.totalRows {
-            let maxPage = max(1, (total + pagination.pageSize - 1) / pagination.pageSize)
-            pagination.currentPage = min(page - 1, maxPage - 1)
-        } else {
-            pagination.currentPage = page - 1
-        }
+        pagination.currentPage = pageRange.clamped(page) - 1
         await navigatePage()
     }
 
@@ -596,16 +627,55 @@ final class DataBrowserViewModel {
     func deleteRows(_ locators: [RowLocator]) async -> Int {
         var deletedCount = 0
         var reloads = false
-        for locator in locators {
-            let outcome = await deleteOne(locator)
-            reloads = reloads || outcome.reloads
-            guard outcome.deleted else { break }
-            deletedCount += 1
+        if locators.allSatisfy({ $0.keyValues == nil }) {
+            (deletedCount, reloads) = await deleteByEveryColumn(locators)
+        } else {
+            for locator in locators {
+                let outcome = await deleteOne(locator)
+                reloads = reloads || outcome.reloads
+                guard outcome.deleted else { break }
+                deletedCount += 1
+            }
         }
         if reloads {
             await load()
         }
         return deletedCount
+    }
+
+    // The plugin gets the rows together, as on the Mac: rows that hold the same values can only be deleted as one write.
+    private func deleteByEveryColumn(_ locators: [RowLocator]) async -> (deletedCount: Int, reloads: Bool) {
+        guard let table, let first = locators.first, let writer = session?.driver as? any DriverRowWriting else {
+            return (0, false)
+        }
+        var deletedCount = 0
+        do {
+            let writes = try writer.deleteWrites(
+                table: table.name, schema: schema, columns: first.columnNames(of: columns),
+                columnTypes: RowWriteBatch.columnTypes(from: columnDetails), rows: locators
+            )
+            for write in writes {
+                do {
+                    _ = try await writer.run([write])
+                } catch RowChangeRefusal.rowNotFound where write.rowIndices.count == 1 {
+                    // Another client deleted it first.
+                }
+                deletedCount += write.rowIndices.count
+            }
+            return (deletedCount, true)
+        } catch RowChangeRefusal.notApplied {
+            operationError = Self.rowNotDeleted
+            return (deletedCount, true)
+        } catch let refusal as RowChangeRefusal {
+            operationError = SharedRowKey.error(for: refusal)
+            return (deletedCount, deletedCount > 0 || refusal == .rowNotFound)
+        } catch {
+            operationError = ErrorClassifier.classify(
+                error,
+                context: ErrorContext(operation: "deleteRow", databaseType: databaseType, host: host)
+            )
+            return (deletedCount, deletedCount > 0)
+        }
     }
 
     private func deleteOne(_ locator: RowLocator) async -> (deleted: Bool, reloads: Bool) {
@@ -623,14 +693,6 @@ final class DataBrowserViewModel {
             operationError = shared
             return (false, false)
         }
-        let writer = session.driver as? any DriverRowWriting
-        if let writer, let identical = await SharedRowKey.identicalRowsError(
-            writer: writer, table: table.name, schema: schema, locator: locator,
-            columns: locator.columnNames(of: columns), type: databaseType, isUpdate: false
-        ) {
-            operationError = identical
-            return (false, false)
-        }
         do {
             guard let batch = try RowWriteBatch.delete(
                 table: table.name,
@@ -644,31 +706,18 @@ final class DataBrowserViewModel {
             ) else { return (false, false) }
             let deleted = try await batch.run()
             // SQL Server under SET NOCOUNT ON reports 0 for every delete, so a zero is checked against the table.
-            // A ClickHouse mutation reports no count, so the row is looked for by every value it held.
             var isGone = deleted > 0
             if !isGone, let keys = locator.keyValues, !keys.isEmpty {
                 isGone = try await !rowExists(
                     table: table.name, schema: schema, database: database, primaryKey: keys,
                     locator: locator.documentLocator, driver: session.driver
                 )
-            } else if !isGone, let writer {
-                isGone = try await writer.matchingRowCount(
-                    table: table.name, schema: schema, columns: locator.columnNames(of: columns), row: locator.row
-                ) == 0
             }
             guard isGone else {
                 operationError = Self.rowNotDeleted
                 return (false, true)
             }
             return (true, true)
-        } catch RowChangeRefusal.rowNotFound {
-            return (true, true)
-        } catch RowChangeRefusal.notApplied {
-            operationError = Self.rowNotDeleted
-            return (false, true)
-        } catch let refusal as RowChangeRefusal {
-            operationError = SharedRowKey.error(for: refusal)
-            return (false, false)
         } catch {
             operationError = ErrorClassifier.classify(
                 error,
@@ -702,13 +751,13 @@ final class DataBrowserViewModel {
         let searchText = hasActiveSearch ? activeSearchText : nil
         let searchColumns = searchableColumns()
         let sortState = sortState
-        return ExportSelect(relation: ExportRelation(table: name, schema: schema)) { driver in
+        return ExportSelect(relation: ExportRelation(table: name, schema: schema)) { driver, added in
             SQLBuilder.buildExportSelect(
                 table: name, schema: schema, database: database, type: type,
                 filters: filters, logicMode: logicMode, columns: columns,
-                session: driver.settledLexicalFacts,
+                driver: driver,
                 searchText: searchText, searchColumns: searchColumns,
-                sortState: sortState
+                sortState: sortState, adding: added
             )
         }
     }
@@ -730,7 +779,11 @@ final class DataBrowserViewModel {
                 ))
             }
         }
-        return .rows(try ExportRowSet(columns: columns, cells: indices.map(cells(at:))))
+        let picked = indices.map(row(at:))
+        return .rows(try ExportRowSet(
+            columns: columns, cells: picked.map(\.cells), valueTypes: picked.map(\.valueTypes),
+            generatedColumns: Set(columnDetails.filter(\.isGenerated).map { CatalogName($0.name) })
+        ))
     }
 
     // Each key's literal is written with the escaping of the connection that runs the read, so a key like `a\b` names
@@ -743,16 +796,21 @@ final class DataBrowserViewModel {
         keys: [[(column: String, value: String)]],
         columns: [ColumnInfo]
     ) -> ExportSelect {
-        ExportSelect(relation: ExportRelation(table: table, schema: schema)) { driver in
+        ExportSelect(relation: ExportRelation(table: table, schema: schema)) { driver, added in
             SQLBuilder.buildRowsSelect(
-                table: table, schema: schema, database: database, type: type, keys: keys, columns: columns, driver: driver
+                table: table, schema: schema, database: database, type: type, keys: keys, columns: columns, driver: driver,
+                adding: added
             )
         }
     }
 
     func cells(at index: Int) -> [Cell] {
+        row(at: index).cells
+    }
+
+    func row(at index: Int) -> Row {
         let rows = window.rows
-        return rows.indices.contains(index) ? rows[index].cells : []
+        return rows.indices.contains(index) ? rows[index] : Row(cells: [])
     }
 
     func rowLocator(forRowAt index: Int) -> RowLocator? {
@@ -760,8 +818,21 @@ final class DataBrowserViewModel {
         guard rows.indices.contains(index) else { return nil }
         return RowLocator.locate(
             cells: rows[index].cells, columns: columns, columnDetails: columnDetails, identity: rowIdentity,
-            documentLocator: rows[index].locator
+            databaseType: databaseType, documentLocator: rows[index].locator
         )
+    }
+
+    // Where an open row is on the page that replaced the one it was opened from. A table without a key gives it no
+    // locator, so there it is found by its values. The same key in another schema or database names another row.
+    func index(ofRowIn detail: RowDetailViewModel) -> Int? {
+        guard detail.schema == schema, detail.database == database else { return nil }
+        let rows = window.rows
+        if let locator = detail.currentLocator {
+            return rows.indices.first { rowLocator(forRowAt: $0)?.locatesSameRow(as: locator) == true }
+        }
+        guard detail.rows.indices.contains(detail.currentIndex) else { return nil }
+        let values = detail.rows[detail.currentIndex].legacyValues
+        return rows.firstIndex { $0.legacyValues == values }
     }
 
     // MARK: - Lazy Cell Loading
@@ -832,7 +903,11 @@ final class DataBrowserViewModel {
                 oracleRelease: SQLBuilder.oracleRelease(of: driver)
             )
         default:
-            query = "SELECT \(column) FROM \(table) WHERE \(predicate) LIMIT 1"
+            let floats = FilterColumnKind.cutFloatNames(
+                columnDetails.filter { $0.name == ref.column }, databaseType: databaseType
+            )
+            let items = [column] + SQLBuilder.wholeFloatItems(floats, for: databaseType)
+            query = "SELECT \(items.joined(separator: ", ")) FROM \(table) WHERE \(predicate) LIMIT 1"
         }
 
         let result = try await driver.execute(query: query)
@@ -930,12 +1005,17 @@ final class DataBrowserViewModel {
     private func loadPage(
         options: StreamOptions,
         startedAt start: Date,
+        keepsRows: Bool = false,
         generation: Int,
         stream makeStream: @escaping @Sendable (StreamOptions) -> AsyncThrowingStream<StreamElement, Error>
     ) async {
         fetchTask?.cancel()
         phase = .loading
-        buffer.reset()
+        if keepsRows {
+            buffer.beginReplacing()
+        } else {
+            buffer.reset()
+        }
         pageEndedOnItsOwn = false
         pageWasTrimmed = false
         // The notice belongs to the page that was trimmed, not to the empty result of a later load.
@@ -950,6 +1030,8 @@ final class DataBrowserViewModel {
                 }
                 guard self.isCurrent(generation) else { return }
                 self.buffer.flush()
+                // Stopped before a row came, it says nothing about the rows on screen.
+                if !Task.isCancelled { self.buffer.finishReplacing() }
                 self.executionTime = Date().timeIntervalSince(start)
                 self.pageEndedOnItsOwn = !Task.isCancelled && self.buffer.truncation == nil && !self.pageWasTrimmed
                 if let reason = self.buffer.truncation {

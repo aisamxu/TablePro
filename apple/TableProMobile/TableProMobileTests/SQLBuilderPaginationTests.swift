@@ -1,7 +1,6 @@
 import Foundation
 import TableProDatabase
 import TableProModels
-import TableProOracleCore
 import Testing
 
 @testable import TableProMobile
@@ -18,6 +17,12 @@ struct SQLBuilderPaginationTests {
     ]
     private static let byID = SortState(columns: [SortColumn(name: "ID", ascending: true)])
     private static let idFilter = [TableFilter(columnName: "ID", filterOperator: .equal, value: "5")]
+
+    private static func driver(_ release: OracleServerRelease) -> MockDatabaseDriver {
+        let driver = MockDatabaseDriver()
+        driver.oracleServerRelease = release
+        return driver
+    }
 
     @Test("SQL Server gets OFFSET/FETCH behind a filler ORDER BY")
     func mssqlUsesOffsetFetch() {
@@ -118,13 +123,13 @@ struct SQLBuilderPaginationTests {
     func oracleFilteredPage() {
         let firstOn11 = SQLBuilder.buildFilteredSelect(
             table: "EMP", schema: nil, type: .oracle, filters: Self.idFilter, logicMode: .and,
-            columns: Self.empColumns, oracleRelease: Self.oracle11, limit: 10, offset: 0
+            columns: Self.empColumns, driver: Self.driver(Self.oracle11), limit: 10, offset: 0
         )
         #expect(firstOn11 == "SELECT * FROM (SELECT * FROM \"EMP\" WHERE \"ID\" = 5) WHERE ROWNUM <= 10")
 
         let laterOn12 = SQLBuilder.buildFilteredSelect(
             table: "EMP", schema: nil, type: .oracle, filters: Self.idFilter, logicMode: .and,
-            columns: Self.empColumns, oracleRelease: Self.oracle12, sortState: Self.byID, limit: 10, offset: 20
+            columns: Self.empColumns, driver: Self.driver(Self.oracle12), sortState: Self.byID, limit: 10, offset: 20
         )
         #expect(laterOn12 == "SELECT * FROM \"EMP\" WHERE \"ID\" = 5 ORDER BY \"ID\" ASC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY")
     }
@@ -133,7 +138,7 @@ struct SQLBuilderPaginationTests {
     func oracleSearchPage() {
         let laterOn11 = SQLBuilder.buildSearchSelect(
             table: "EMP", schema: nil, type: .oracle, searchText: "", searchColumns: [],
-            filters: Self.idFilter, columns: Self.empColumns, oracleRelease: Self.oracle11,
+            filters: Self.idFilter, columns: Self.empColumns, driver: Self.driver(Self.oracle11),
             limit: 10, offset: 20
         )
         #expect(laterOn11 == """
@@ -144,7 +149,7 @@ struct SQLBuilderPaginationTests {
 
         let firstOn23 = SQLBuilder.buildSearchSelect(
             table: "EMP", schema: nil, type: .oracle, searchText: "", searchColumns: [],
-            filters: Self.idFilter, columns: Self.empColumns, oracleRelease: Self.oracle23,
+            filters: Self.idFilter, columns: Self.empColumns, driver: Self.driver(Self.oracle23),
             limit: 10, offset: 0
         )
         #expect(firstOn23 == "SELECT * FROM \"EMP\" WHERE (\"ID\" = 5) FETCH FIRST 10 ROWS ONLY")

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::sql_syntax::script::mysql_empty_exponent::{self, Part};
 use crate::sql_syntax::script::script_rules::{
-    BackslashPolicy, BracketIdentifier, DollarQuote, HashComment, QuoteKind, QuoteRule, ScriptSyntax,
+    BackslashPolicy, BracketIdentifier, DollarQuote, HashComment, NumberEnd, QuoteKind, QuoteRule, ScriptSyntax,
 };
 use crate::sql_syntax::script::server_reading::{
     CommentRead, EmptyExponents, NameQuotes, ServerReading, dollar_tag_end, is_tsql_sign, read_at,
@@ -142,6 +142,9 @@ impl<'a> Lexer<'a> {
         {
             return self.plain(ScriptTokenKind::Word, end);
         }
+        if let Some(token) = self.oracle_wide_form(start) {
+            return token;
+        }
         if let Some(len) = self.sign_at(start) {
             return self.plain(ScriptTokenKind::Punct, start + len);
         }
@@ -167,8 +170,15 @@ impl<'a> Lexer<'a> {
             b';' if delimiter.is_none() => self.plain(ScriptTokenKind::Semicolon, start + 1),
             b'(' => self.plain(ScriptTokenKind::OpenParen, start + 1),
             b')' => self.plain(ScriptTokenKind::CloseParen, start + 1),
-            b if b.is_ascii_digit() => self.plain(ScriptTokenKind::Number, self.number_end(start, delimiter)),
-            b'.' if next.is_some_and(|b| b.is_ascii_digit()) && !self.follows_dot(start) => {
+            b'@' if self.syntax.user_variables => self.user_variable(start, delimiter),
+            b if b.is_ascii_digit() => match self.digit_led_name_end(start, delimiter) {
+                Some(end) => self.plain(ScriptTokenKind::Word, end),
+                None => self.plain(ScriptTokenKind::Number, self.number_end(start, delimiter)),
+            },
+            b'.' if next.is_some_and(|b| b.is_ascii_digit())
+                && !self.follows_dot(start)
+                && !self.qualifies_a_name(start) =>
+            {
                 self.plain(ScriptTokenKind::Number, self.number_end(start, delimiter))
             }
             b if self.is_word_start(b) => self.word(start, delimiter),
@@ -549,6 +559,32 @@ impl<'a> Lexer<'a> {
         Some(self.unterminated(start, OpenConstruct::DollarQuoted))
     }
 
+    /// After `@` MySQL reads a quoted name, a second `@` that opens a
+    /// system variable, or a run of ASCII letters, digits, `.`, `_` and
+    /// `$` (`MY_LEX_USER_END` and `MY_LEX_HOSTNAME` in `sql/sql_lex.cc`).
+    /// The run is one word read in one pass, so its dots never qualify a
+    /// name. A client DELIMITER ends it, as the client splits first.
+    fn user_variable(&self, start: usize, delimiter: Option<&str>) -> LexedToken {
+        let delimiter = delimiter.filter(|delimiter| !delimiter.is_empty());
+        let opens_system_variable = start
+            .checked_sub(1)
+            .is_some_and(|before| self.bytes.get(before) == Some(&b'@'));
+        let mut end = start + 1;
+        while !opens_system_variable
+            && let Some(&b) = self.bytes.get(end)
+            && (b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+            && !delimiter.is_some_and(|delimiter| self.bytes[end..].starts_with(delimiter.as_bytes()))
+        {
+            end += 1;
+        }
+        let kind = if end > start + 1 {
+            ScriptTokenKind::Word
+        } else {
+            ScriptTokenKind::Punct
+        };
+        self.plain(kind, end)
+    }
+
     fn tagged_opener_end(&self, start: usize) -> Option<usize> {
         let mut index = start + 1;
         let first = *self.bytes.get(index)?;
@@ -609,6 +645,11 @@ impl<'a> Lexer<'a> {
 
     fn word(&self, start: usize, delimiter: Option<&str>) -> LexedToken {
         let end = self.word_end(start + 1, delimiter);
+        if self.syntax.alternative_quotes
+            && let Some(token) = self.alternative_quote(start, end)
+        {
+            return token;
+        }
         let is_escape_prefix = self.syntax.escape_string_prefix
             && end == start + 1
             && matches!(self.bytes[start], b'e' | b'E')
@@ -617,6 +658,44 @@ impl<'a> Lexer<'a> {
             return self.escape_string(start);
         }
         self.plain(ScriptTokenKind::Word, end)
+    }
+
+    // `q'[...]'` and `nq'{...}'`. A blank or a quote is no delimiter (ORA-00911), so there the prefix stays a name.
+    fn alternative_quote(&self, start: usize, prefix_end: usize) -> Option<LexedToken> {
+        let prefix = self.text.get(start..prefix_end)?;
+        if !(prefix.eq_ignore_ascii_case("q") || prefix.eq_ignore_ascii_case("nq")) {
+            return None;
+        }
+        let quoted = self.text.get(prefix_end..)?.strip_prefix('\'')?;
+        let (closer, content) = alternative_closer(quoted)?;
+        let from = self.text.len() - content.len();
+        Some(match content.find(&format!("{closer}'")) {
+            Some(offset) => self.plain(ScriptTokenKind::StringLiteral, from + offset + closer.len_utf8() + 1),
+            None => self.unterminated(start, OpenConstruct::StringLiteral),
+        })
+    }
+
+    fn oracle_wide_form(&self, start: usize) -> Option<LexedToken> {
+        if !self.syntax.oracle_wide_forms {
+            return None;
+        }
+        let rest = self.text.get(start..)?;
+        if rest.starts_with("\u{ff0d}-") {
+            return Some(self.line_comment(start));
+        }
+        if rest.starts_with("\u{ff0f}*") {
+            let content = start + "\u{ff0f}*".len();
+            return Some(match self.text[content..].find("*/") {
+                Some(offset) => self.plain(ScriptTokenKind::BlockComment, content + offset + 2),
+                None => self.unterminated(start, OpenConstruct::BlockComment),
+            });
+        }
+        let kind = match rest.chars().next()? {
+            '\u{ff08}' => ScriptTokenKind::OpenParen,
+            '\u{ff09}' => ScriptTokenKind::CloseParen,
+            _ => return None,
+        };
+        Some(self.plain(kind, start + '\u{ff08}'.len_utf8()))
     }
 
     fn word_end(&self, from: usize, delimiter: Option<&str>) -> usize {
@@ -643,7 +722,7 @@ impl<'a> Lexer<'a> {
     /// malformed `1abc`) stay part of it, as they did before. An exponent
     /// needs a digit.
     fn number_end(&self, start: usize, delimiter: Option<&str>) -> usize {
-        if self.syntax.numbers_end_before_words {
+        if self.syntax.number_end == NumberEnd::TSql {
             return self.tsql_number_end(start);
         }
         let digit_at = |at: usize| self.bytes.get(at).is_some_and(u8::is_ascii_digit);
@@ -671,6 +750,9 @@ impl<'a> Lexer<'a> {
             if digit_at(end + 1 + sign) {
                 end = digits_end(end + 1 + sign);
             }
+        }
+        if self.syntax.number_end == NumberEnd::TypeSuffix {
+            return end + usize::from(matches!(self.bytes.get(end), Some(b'f' | b'F' | b'd' | b'D')));
         }
         if self.syntax.ascii_words {
             return end
@@ -734,6 +816,63 @@ impl<'a> Lexer<'a> {
         at.checked_sub(1).and_then(|before| self.bytes.get(before)) == Some(&b'.')
     }
 
+    // The `.` at `dot` comes right after a bare name, so MySQL reads what follows it as a name, digits and all:
+    // `t.2fa`. After a quoted name MySQL starts afresh, so `` `t`.5 `` is a number.
+    fn qualifies_a_name(&self, dot: usize) -> bool {
+        self.syntax.digit_led_names
+            && dot
+                .checked_sub(1)
+                .and_then(|before| self.bytes.get(before))
+                .is_some_and(|&b| self.is_word_part(b))
+    }
+
+    // Where a MySQL name that starts with a digit ends, from `MY_LEX_NUMBER_IDENT` in `sql/sql_lex.cc`: digits glued to
+    // a name character are a name, unless they make `0x` hex, `0b` bits or an exponent with its digits.
+    fn digit_led_name_end(&self, start: usize, delimiter: Option<&str>) -> Option<usize> {
+        if !self.syntax.digit_led_names {
+            return None;
+        }
+        let name_end = || self.word_end(start, delimiter);
+        if start
+            .checked_sub(1)
+            .is_some_and(|dot| self.qualifies_a_name(dot) && self.follows_dot(start))
+        {
+            return Some(name_end());
+        }
+        let digits = |from: usize, is: fn(&u8) -> bool| {
+            from + self
+                .bytes
+                .get(from..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|b| is(b))
+                .count()
+        };
+        // A MySQL DELIMITER such as `$$` ends the number, not the name.
+        let name_byte = |at: usize| self.word_end(at, delimiter) > at;
+        if let Some(&marker @ (b'x' | b'b')) = self.bytes.get(start + 1)
+            && self.bytes[start] == b'0'
+        {
+            let end = if marker == b'x' {
+                digits(start + 2, u8::is_ascii_hexdigit)
+            } else {
+                digits(start + 2, |b: &u8| matches!(*b, b'0' | b'1'))
+            };
+            return (end == start + 2 || name_byte(end)).then(name_end);
+        }
+        let end = digits(start, u8::is_ascii_digit);
+        if !name_byte(end) {
+            return None;
+        }
+        if matches!(self.bytes.get(end), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(self.bytes.get(end + 1), Some(b'+' | b'-')));
+            if self.bytes.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        Some(name_end())
+    }
+
     fn is_word_start(&self, b: u8) -> bool {
         b.is_ascii_alphabetic()
             || b == b'_'
@@ -767,10 +906,31 @@ impl<'a> Lexer<'a> {
         if self.syntax.ascii_words {
             return clickhouse_space_len(self.bytes, at);
         }
+        if self.syntax.oracle_wide_forms {
+            return match self.bytes.get(at..)? {
+                [0, ..] => Some(1),
+                [0xE3, 0x80, 0x80, ..] => Some(3),
+                _ => None,
+            };
+        }
         let spaces = self.unicode_spaces.as_ref()?;
         let len = unicode_spaces::space_len(self.bytes, at)?;
         spaces.borrow_mut().blanks(self.bytes, at).then_some(len)
     }
+}
+
+// What ends an alternative-quoted string whose text after `q'` is `quoted`, and the text after its delimiter.
+pub(crate) fn alternative_closer(quoted: &str) -> Option<(char, &str)> {
+    let delimiter = quoted.chars().next()?;
+    let closer = match delimiter {
+        '\'' | ' ' | '\t' | '\n' | '\r' => return None,
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        same => same,
+    };
+    Some((closer, &quoted[delimiter.len_utf8()..]))
 }
 
 pub(crate) fn unquoted_name(text: &str) -> &str {

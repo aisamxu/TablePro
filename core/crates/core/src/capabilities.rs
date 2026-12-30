@@ -3,6 +3,7 @@ use crate::config_error::ConfigError;
 use crate::file_format::FileFormat;
 use crate::local_socket::{LocalSocket, is_local_socket_host};
 use crate::meta::ObjectKind;
+use crate::network_endpoint::NetworkEndpoint;
 use crate::network_options::{NetworkOption, NetworkOptions};
 use crate::tls_capabilities::TlsCapabilities;
 use crate::tls_mode::TlsMode;
@@ -126,6 +127,11 @@ impl DriverCapabilities {
         self.file_format().is_some()
     }
 
+    /// Whether the password of a connection to a file is the file's key.
+    pub fn opens_encrypted_files(&self) -> bool {
+        self.file_format().is_some_and(|format| format.opens_encrypted_files)
+    }
+
     /// The engine's database files, for an engine that opens one.
     pub fn file_format(&self) -> Option<&FileFormat> {
         match &self.endpoint {
@@ -171,6 +177,16 @@ impl DriverCapabilities {
             NetworkOption::LocalSocket(socket) => Some(*socket),
             _ => None,
         })
+    }
+
+    /// The server a host and port name to this engine.
+    pub fn network_endpoint(&self, host: &str, port: u16) -> Result<NetworkEndpoint, ConfigError> {
+        match self.default_port() {
+            Some(default_port) if self.offers(NetworkOption::NamedInstance) => {
+                NetworkEndpoint::with_instance(host, port, default_port)
+            }
+            _ => NetworkEndpoint::new(host, port),
+        }
     }
 
     // The socket is this machine's, so a tunnel never reaches it, and TLS there is the engine's to take.
@@ -225,6 +241,8 @@ mod tests {
             suffixes: &["sqlite3"],
             mime_types: &[],
             empty_file_is_database: true,
+            opens_encrypted_files: false,
+            backs_up_to_file: false,
         };
         let file = DriverCapabilities {
             endpoint: EndpointKind::File(format),

@@ -169,12 +169,20 @@ final class MaskingExportDataSource: PluginExportDataSource, @unchecked Sendable
         try await base.fetchIndexDDL(table: table, databaseName: databaseName)
     }
 
+    func fetchForeignKeyDDL(table: String, databaseName: String) async throws -> [String]? {
+        try await base.fetchForeignKeyDDL(table: table, databaseName: databaseName)
+    }
+
     func fetchCommentDDL(table: String, databaseName: String) async throws -> [String] {
         try await base.fetchCommentDDL(table: table, databaseName: databaseName)
     }
 
     func fetchObjectDDL(_ object: PluginExportTable) async throws -> String {
         try await base.fetchObjectDDL(object)
+    }
+
+    func fetchSequence(_ object: PluginExportTable) async throws -> PluginSequenceInfo? {
+        try await base.fetchSequence(object)
     }
 
     func scriptText(for ddl: String) -> String {
@@ -269,6 +277,15 @@ enum ExportDocumentMasking {
             return replacing(field, with: masked)
         }
         return PluginExportDocument(fields: fields, bsonSizeUpperBound: sizeBound)
+    }
+
+    static func maskedFields(in document: PluginExportDocument, shape: TableRows.RowShape) -> Set<String> {
+        Set(document.fields.compactMap { field in
+            let columnStyle = shape.columns.firstIndex(of: field.name).flatMap { shape.masks.styles[$0] }
+            let style = columnStyle
+                ?? shape.exportPolicy.style(table: shape.exportTable, column: field.name, typeName: field.typeName)
+            return style == nil ? nil : field.name
+        })
     }
 
     private static func enlargedBound(_ bound: Int?, for value: PluginCellValue) -> Int? {

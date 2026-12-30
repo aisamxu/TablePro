@@ -77,15 +77,16 @@ async fn establish(
         return Err(ConnectError::Cancelled);
     }
 
-    let established = match request.connect_timeout {
+    let opened = match request.connect_timeout {
         Some(budget) => {
             within_budget(budget, &cancel, |attempt| {
                 open(&services, &request, liveness, interaction, attempt)
             })
-            .await?
+            .await
         }
-        None => open(&services, &request, liveness, interaction, cancel.clone()).await?,
+        None => open(&services, &request, liveness, interaction, cancel.clone()).await,
     };
+    let established = opened?;
 
     let deadline = deadlines.deadline(OperationKind::Metadata);
     match first_catalog(&*established.connection, deadline, &cancel).await {
@@ -170,7 +171,8 @@ async fn open(
         .driver
         .connect(options, cancel.clone())
         .await
-        .map_err(|error| stage_error(&cancel, error))?;
+        // Before the connection's own timeout is told, which also ends a sign-in the host is slow to answer.
+        .map_err(|error| stage_error(&cancel, error).explaining_host(request.target.supabase_direct_host()))?;
     let established = EstablishedConnection {
         connection,
         ssh_session,
@@ -282,6 +284,9 @@ fn validate(request: &ConnectRequest) -> Result<(), ConnectError> {
             capabilities
                 .check_socket_host(endpoint.host(), ssh.is_some(), tls.mode)
                 .map_err(DriverError::from)?;
+            if ssh.is_some() && endpoint.instance_to_find().is_some() {
+                return refuse(ConfigError::NamedInstanceOverSsh.into());
+            }
             match (&capabilities.tls, request.target.transport_class()) {
                 (Some(caps), Some(route)) => tls.validate(caps, route).map_err(DriverError::from)?,
                 _ if tls.mode != TlsMode::Disable => return refuse(ConfigError::UnsupportedTlsMode.into()),
@@ -336,7 +341,7 @@ mod tests {
         ConnectEnvironment, Credentials, DriverCapabilities, FileEndpoint, LivenessPolicy, NetworkEndpoint, TlsConfig,
         TransportKind, WorkspaceSettings,
     };
-    use tablepro_ssh::{SshRuntimeCell, SshServices};
+    use tablepro_ssh::{SshAuth, SshConfig, SshDestination, SshRuntimeCell, SshServices};
     use tablepro_test_support::{ConnectionScript, FakeDriver, FakeReply};
     use uuid::Uuid;
 
@@ -438,6 +443,30 @@ mod tests {
         assert!(matches!(driver.requests()[0].target, ConnectTarget::File(_)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_named_instance_with_no_port_is_refused_before_a_tunnel_opens() {
+        let driver = Arc::new(FakeDriver::connecting(&FakeDriver::NETWORK_CAPABILITIES, cataloguing()));
+        let mut target = network(password(), TlsConfig::verify_full(), Some("shop"));
+        if let RequestTarget::Network { endpoint, ssh, .. } = &mut target {
+            *endpoint = NetworkEndpoint::with_instance("sql01\\SALES", 1433, 1433).unwrap();
+            *ssh = Some(SshConfig {
+                destination: SshDestination::new("bastion", None, None).unwrap(),
+                jump_hosts: Vec::new(),
+                auth: SshAuth::Agent,
+            });
+        }
+
+        let refused = establish(request(driver.clone(), target), CancellationToken::new()).await;
+
+        assert!(matches!(
+            refused.err(),
+            Some(ConnectError::Driver(DriverError::Config(
+                ConfigError::NamedInstanceOverSsh
+            )))
+        ));
+        assert!(driver.requests().is_empty());
+    }
+
     fn within(budget: u64, driver: Arc<FakeDriver>) -> ConnectRequest {
         ConnectRequest {
             connect_timeout: Some(Duration::from_secs(budget)),
@@ -465,6 +494,61 @@ mod tests {
         let sent = driver.requests()[0].liveness;
         assert_eq!(sent.connect_timeout, Duration::from_secs(5));
         assert_eq!(sent.login_timeout, Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_supabase_direct_host_is_named_and_a_refused_password_is_not() {
+        let direct = "db.abcdefghijklmnopqrst.supabase.co";
+        let unreachable = DriverError::Transport(TransportError::Unreachable {
+            endpoint: NetworkEndpoint::new(direct, 5432).unwrap(),
+            detail: "network is unreachable".to_owned(),
+        });
+        let outcome = async |host: &str, error: &DriverError| {
+            let driver = Arc::new(FakeDriver::new(
+                &FakeDriver::NETWORK_CAPABILITIES,
+                [FakeReply::err(error.clone())],
+            ));
+            let mut target = network(password(), TlsConfig::verify_full(), Some("postgres"));
+            if let RequestTarget::Network { endpoint, .. } = &mut target {
+                *endpoint = NetworkEndpoint::new(host, 5432).unwrap();
+            }
+            establish(request(driver, target), CancellationToken::new())
+                .await
+                .unwrap_err()
+        };
+
+        assert_eq!(
+            outcome(direct, &unreachable).await,
+            ConnectError::SupabaseDirectHost {
+                host: direct.to_owned(),
+                source: Box::new(unreachable.clone()),
+            }
+        );
+        assert_eq!(
+            outcome("aws-0-eu-central-1.pooler.supabase.com", &unreachable).await,
+            ConnectError::Driver(unreachable)
+        );
+        let refused = DriverError::auth(None);
+        assert_eq!(outcome(direct, &refused).await, ConnectError::Driver(refused));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_supabase_direct_host_slow_to_sign_in_keeps_the_timeout() {
+        let driver = Arc::new(FakeDriver::new(
+            &FakeDriver::NETWORK_CAPABILITIES,
+            [FakeReply::UntilStopped],
+        ));
+        let mut slow = within(5, driver);
+        if let RequestTarget::Network { endpoint, .. } = &mut slow.target {
+            *endpoint = NetworkEndpoint::new("db.abcdefghijklmnopqrst.supabase.co", 5432).unwrap();
+        }
+
+        assert_eq!(
+            establish(slow, CancellationToken::new()).await.unwrap_err(),
+            ConnectError::Driver(DriverError::Transport(TransportError::Timeout {
+                phase: TimeoutPhase::Connect
+            }))
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -70,6 +70,20 @@ internal enum DatabaseTreeMenuSpec {
         }
     }
 
+    // The sidebar's Actions menu: the selected row's own commands, then those of the section headers, which refuse selection.
+    internal static func actionSections(
+        for context: DatabaseTreeMenuContext,
+        headers: [SidebarObjectKind]
+    ) -> [DatabaseTreeMenuSection] {
+        var headerItems: [DatabaseTreeMenuItem] = []
+        for kind in headers {
+            headerItems += newTypeItems(kind: kind, database: nil, schema: nil, context: context)
+            headerItems += showAllItems(kind: kind, context: context)
+        }
+        let row = context.clicked == nil ? [] : sections(for: context)
+        return row + [DatabaseTreeMenuSection(headerItems)]
+    }
+
     // MARK: - Objects
 
     // Only what runs on the session that holds it: every other command reads or writes through a pooled connection.
@@ -90,7 +104,7 @@ internal enum DatabaseTreeMenuSpec {
     ) -> [DatabaseTreeMenuSection] {
         let targets = SidebarMenuTarget
             .resolve(clicked: ref, selection: Array(context.selectedTables))
-            .filter { $0.database == ref.database }
+            .filter { CatalogName.same($0.database, ref.database) }
         return [
             DatabaseTreeMenuSection(openItems(ref, context: context)),
             DatabaseTreeMenuSection(
@@ -152,13 +166,14 @@ internal enum DatabaseTreeMenuSpec {
         targets: [DatabaseTreeTableRef],
         context: DatabaseTreeMenuContext
     ) -> [DatabaseTreeMenuItem] {
-        let sameScope = targets.filter { $0.qualifyingSchema == ref.qualifyingSchema }
-        let names = Set(sameScope.map(\.table.name))
+        // By bytes: a server keeps apart two spellings of a schema or table String equates.
+        let sameScope = targets.filter { CatalogName.same($0.qualifyingSchema, ref.qualifyingSchema) }
+        let names = Set(sameScope.map { CatalogName($0.table.name) })
         guard !isInAttachedDatabase(ref, context: context) else {
             return maintenanceItems(ref, context: context)
         }
         var items: [DatabaseTreeMenuItem] = [
-            .command(String(localized: "Export…"), .exportTables(names: names, ref: ref))
+            .command(String(localized: "Export…"), .exportTables(targets: Set(targets), ref: ref))
         ]
         if !context.isReadOnly,
            SidebarContextMenuLogic.importVisible(clickedTable: ref.table, supportsImport: context.supportsImport) {
@@ -169,7 +184,7 @@ internal enum DatabaseTreeMenuSpec {
         }
         // One Copy To: the object copy needs a SQL source, and the row transfer reads any other engine's rows.
         if context.canCopyObjects {
-            let copyable = copySelections(for: sameScope)
+            let copyable = ObjectCopySidebarSelection.copyable(sameScope)
             if !copyable.isEmpty {
                 items.append(.command(String(localized: "Copy To…"), .copyObjectsTo(objects: copyable, ref: ref)))
             }
@@ -302,6 +317,11 @@ internal enum DatabaseTreeMenuSpec {
             DatabaseTreeMenuSection(copies),
             DatabaseTreeMenuSection([.command(String(localized: "Show DDL"), .showObjectSource(ref.objectRef))])
         ]
+        if context.canRunRoutine {
+            sections.insert(
+                DatabaseTreeMenuSection([.command(String(localized: "Run Routine…"), .runRoutine(ref))]), at: 0
+            )
+        }
         if context.canDebugRoutine {
             sections.append(DatabaseTreeMenuSection([.command(String(localized: "Debug…"), .debugRoutine(ref))]))
         }
@@ -389,20 +409,20 @@ internal enum DatabaseTreeMenuSpec {
         _ kind: SidebarObjectKind,
         context: DatabaseTreeMenuContext
     ) -> [DatabaseTreeMenuSection] {
-        var items: [DatabaseTreeMenuItem] = []
-        if kind == .table, context.canShowAllTables {
-            let title = context.objectKindTitles[kind] ?? kind.pluralDisplayName
-            items.append(.command(
-                String(format: String(localized: "Show All %@"), title),
-                .showAllTablesMetadata
-            ))
-        }
-        items.append(.command(String(localized: "Refresh"), .refreshObjectKind(kind)))
-        return [
+        [
             DatabaseTreeMenuSection(newTypeItems(kind: kind, database: nil, schema: nil, context: context)),
-            DatabaseTreeMenuSection(items),
+            DatabaseTreeMenuSection(
+                showAllItems(kind: kind, context: context)
+                    + [.command(String(localized: "Refresh"), .refreshObjectKind(kind))]
+            ),
             DatabaseTreeMenuSection(context.offersBrowsedFolders ? newFolderItems(kind: kind, container: .browsed) : [])
         ]
+    }
+
+    private static func showAllItems(kind: SidebarObjectKind, context: DatabaseTreeMenuContext) -> [DatabaseTreeMenuItem] {
+        guard kind == .table, context.canShowAllTables else { return [] }
+        let title = context.objectKindTitles[kind] ?? kind.pluralDisplayName
+        return [.command(String(format: String(localized: "Show All %@"), title), .showAllTablesMetadata)]
     }
 
     private static func hierarchicalSchemaSections(
@@ -559,22 +579,6 @@ internal enum DatabaseTreeMenuSpec {
             items.append(.command(String(localized: "Duplicate Database…"), .duplicateDatabase(clicked)))
         }
         return items
-    }
-
-    private static func copySelections(for targets: [DatabaseTreeTableRef]) -> [ObjectCopySelection] {
-        targets.compactMap { target in
-            guard let kind = copyKind(for: target.table.type) else { return nil }
-            return ObjectCopySelection(kind: kind, name: target.table.name, schema: target.qualifyingSchema)
-        }
-    }
-
-    private static func copyKind(for type: TableInfo.TableType) -> CompareObjectKind? {
-        switch type {
-        case .table, .partitionedTable: return .table
-        case .view: return .view
-        case .materializedView: return .materializedView
-        case .foreignTable, .systemTable, .externalTable, .sequence: return nil
-        }
     }
 
     private static func isActive(_ container: DatabaseContainerRef, context: DatabaseTreeMenuContext) -> Bool {

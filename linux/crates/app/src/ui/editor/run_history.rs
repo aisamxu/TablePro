@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use tablepro_session::ConnectionMetadata;
 use tablepro_storage::query_history::{NewEntry, Outcome, RunDetails, RunSource};
 
-use super::run_log::RunLog;
+use super::run_log::{RunLog, TimeLimit};
 
 /// The history line for one press of Run: the SQL that was sent, which
 /// is the selection when there was one, the database it went to, and
@@ -14,13 +14,12 @@ pub fn history_entry(
     executed_at: SystemTime,
     log: &RunLog,
     database: Option<String>,
+    source: RunSource,
 ) -> NewEntry {
     let outcome = if let Some(message) = log.first_failure() {
         Outcome::Error(message.to_owned())
-    } else if log.timed_out() {
-        Outcome::Error(crate::i18n::gettext(
-            "The statement ran past the time limit set in Preferences.",
-        ))
+    } else if let Some(limit) = log.timed_out() {
+        Outcome::Error(timed_out_text(limit))
     } else if log.was_stopped() {
         Outcome::Cancelled
     } else {
@@ -42,9 +41,17 @@ pub fn history_entry(
         outcome,
         details: RunDetails {
             database,
-            source: Some(RunSource::Editor),
+            source: Some(source),
             ..RunDetails::default()
         },
+    }
+}
+
+fn timed_out_text(limit: TimeLimit) -> String {
+    match limit {
+        TimeLimit::Connection => crate::i18n::gettext("The statement ran past this connection’s Custom Query Timeout."),
+        TimeLimit::Preferences => crate::i18n::gettext("The statement ran past the query timeout in Preferences."),
+        TimeLimit::Other => crate::i18n::gettext("The statement ran past its time limit."),
     }
 }
 
@@ -82,7 +89,14 @@ mod tests {
         let log = log_of(vec![EntryKind::Command { rows_affected: Some(3) }], Verdict::Completed);
         let metadata = metadata();
 
-        let entry = history_entry("SELECT 2".to_owned(), &metadata, SystemTime::now(), &log, None);
+        let entry = history_entry(
+            "SELECT 2".to_owned(),
+            &metadata,
+            SystemTime::now(),
+            &log,
+            None,
+            RunSource::Editor,
+        );
 
         assert_eq!(entry.query, "SELECT 2");
         assert_eq!(entry.connection_id, metadata.id);
@@ -102,12 +116,65 @@ mod tests {
             SystemTime::now(),
             &log,
             Some("analytics".to_owned()),
+            RunSource::Editor,
         );
-        let file = history_entry("SELECT 1".to_owned(), &metadata, SystemTime::now(), &log, None);
+        let file = history_entry(
+            "SELECT 1".to_owned(),
+            &metadata,
+            SystemTime::now(),
+            &log,
+            None,
+            RunSource::Editor,
+        );
+        let explained = history_entry(
+            "SELECT 1".to_owned(),
+            &metadata,
+            SystemTime::now(),
+            &log,
+            None,
+            RunSource::Explain,
+        );
 
         assert_eq!(moved.details.database.as_deref(), Some("analytics"));
         assert_eq!(moved.details.source, Some(RunSource::Editor));
         assert_eq!(file.details.database, None);
+        assert_eq!(explained.details.source, Some(RunSource::Explain));
+    }
+
+    #[test]
+    fn a_timeout_is_remembered_with_the_limit_it_ran_past() {
+        let remembered = |limit| {
+            let log = log_of(
+                vec![EntryKind::TimedOut {
+                    limit,
+                    server_cancelled: true,
+                }],
+                Verdict::Stopped,
+            );
+            history_entry(
+                String::new(),
+                &metadata(),
+                SystemTime::now(),
+                &log,
+                None,
+                RunSource::Editor,
+            )
+            .outcome
+        };
+
+        for (limit, text) in [
+            (
+                TimeLimit::Connection,
+                "The statement ran past this connection’s Custom Query Timeout.",
+            ),
+            (
+                TimeLimit::Preferences,
+                "The statement ran past the query timeout in Preferences.",
+            ),
+            (TimeLimit::Other, "The statement ran past its time limit."),
+        ] {
+            assert_eq!(remembered(limit), Outcome::Error(text.to_owned()));
+        }
     }
 
     #[test]
@@ -124,17 +191,41 @@ mod tests {
 
         let metadata = metadata();
         assert_eq!(
-            history_entry(String::new(), &metadata, SystemTime::now(), &failed, None).outcome,
+            history_entry(
+                String::new(),
+                &metadata,
+                SystemTime::now(),
+                &failed,
+                None,
+                RunSource::Editor
+            )
+            .outcome,
             Outcome::Error("boom".to_owned())
         );
         assert_eq!(
-            history_entry(String::new(), &metadata, SystemTime::now(), &stopped, None).outcome,
+            history_entry(
+                String::new(),
+                &metadata,
+                SystemTime::now(),
+                &stopped,
+                None,
+                RunSource::Editor
+            )
+            .outcome,
             Outcome::Cancelled
         );
         let mut never_sent = RunLog::new(vec![tablepro_core::UserSql::new("SELECT 2")], Vec::new());
         never_sent.apply(RunEvent::Finished);
         assert_eq!(
-            history_entry(String::new(), &metadata, SystemTime::now(), &never_sent, None).outcome,
+            history_entry(
+                String::new(),
+                &metadata,
+                SystemTime::now(),
+                &never_sent,
+                None,
+                RunSource::Editor
+            )
+            .outcome,
             Outcome::Cancelled,
             "a run stopped before it began is remembered as a success"
         );

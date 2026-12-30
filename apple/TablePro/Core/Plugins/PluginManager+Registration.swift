@@ -164,7 +164,7 @@ extension PluginManager {
 
     func isDriverInstalled(for databaseType: DatabaseType) -> Bool {
         let typeId = databaseType.pluginTypeId
-        return driverPlugins[typeId] != nil || lazyDriverURLs[typeId] != nil
+        return driverPlugins[typeId] != nil || compiledDriver(servingTypeId: typeId) != nil || lazyDriverURLs[typeId] != nil
     }
 
     func sqlDialect(for databaseType: DatabaseType) -> SQLDialectDescriptor? {
@@ -401,13 +401,30 @@ extension PluginManager {
     }
 
     func tableEntityName(for databaseType: DatabaseType) -> String {
-        PluginMetadataRegistry.shared.snapshot(for: databaseType)?
-            .schema.tableEntityName ?? "Tables"
+        Self.localizedEntityName(PluginMetadataRegistry.shared.snapshot(for: databaseType)?
+            .schema.tableEntityName ?? "Tables")
     }
 
     func containerEntityName(for databaseType: DatabaseType) -> String {
+        Self.localizedEntityName(declaredContainerEntityName(for: databaseType))
+    }
+
+    func declaredContainerEntityName(for databaseType: DatabaseType) -> String {
         PluginMetadataRegistry.shared.snapshot(for: databaseType)?
             .schema.containerEntityName ?? "Database"
+    }
+
+    // A plugin declares its names in English. The everyday words follow the app's language; an engine's own term,
+    // such as Keyspace, stays as its documentation writes it.
+    static func localizedEntityName(_ declared: String) -> String {
+        switch declared {
+        case "Tables":    return String(localized: "Tables")
+        case "Database":  return String(localized: "Database")
+        case "Databases": return String(localized: "Databases")
+        case "Schema":    return String(localized: "Schema")
+        case "Schemas":   return String(localized: "Schemas")
+        default:          return declared
+        }
     }
 
     func defaultUnixSocketPath(for databaseType: DatabaseType) -> String? {
@@ -421,16 +438,20 @@ extension PluginManager {
     }
 
     func containerEntityNamePlural(for databaseType: DatabaseType) -> String {
-        containerEntityName(for: databaseType) + "s"
+        Self.localizedEntityName(declaredContainerEntityName(for: databaseType) + "s")
     }
 
     func schemaEntityName(for databaseType: DatabaseType) -> String {
+        Self.localizedEntityName(declaredSchemaEntityName(for: databaseType))
+    }
+
+    private func declaredSchemaEntityName(for databaseType: DatabaseType) -> String {
         PluginMetadataRegistry.shared.snapshot(for: databaseType)?
             .schema.schemaEntityName ?? "Schema"
     }
 
     func schemaEntityNamePlural(for databaseType: DatabaseType) -> String {
-        schemaEntityName(for: databaseType) + "s"
+        Self.localizedEntityName(declaredSchemaEntityName(for: databaseType) + "s")
     }
 
     func supportsCascadeDrop(for databaseType: DatabaseType) -> Bool {
@@ -477,6 +498,14 @@ extension PluginManager {
 
     func supportsMatchAnyFilters(for databaseType: DatabaseType) -> Bool {
         PluginMetadataRegistry.shared.snapshot(for: databaseType)?.capabilities.supportsMatchAnyFilters ?? true
+    }
+
+    func supportsRegexFilters(for databaseType: DatabaseType) -> Bool {
+        PluginMetadataRegistry.shared.snapshot(for: databaseType)?.supportsRegexFilters ?? true
+    }
+
+    func hostWritesRegexFilters(for databaseType: DatabaseType) -> Bool {
+        PluginMetadataRegistry.shared.snapshot(for: databaseType)?.hostWritesRegexFilters ?? true
     }
 
     func supportsRawFilter(for databaseType: DatabaseType) -> Bool {
@@ -555,6 +584,11 @@ extension PluginManager {
     }
 
     /// Whether this type can run its statements on an SSH server against a live database file.
+    func takesFileEncryptionKey(for databaseType: DatabaseType) -> Bool {
+        PluginMetadataRegistry.shared.snapshot(for: databaseType)?
+            .capabilities.takesFileEncryptionKey ?? false
+    }
+
     func supportsRemoteDatabaseSession(for databaseType: DatabaseType) -> Bool {
         PluginMetadataRegistry.shared.snapshot(for: databaseType)?
             .capabilities.supportsRemoteDatabaseSession ?? false
@@ -671,6 +705,11 @@ extension PluginManager {
     func supportsPrincipalConnectionLimit(for databaseType: DatabaseType) -> Bool {
         PluginMetadataRegistry.shared.snapshot(for: databaseType)?
             .capabilities.supportsPrincipalConnectionLimit ?? true
+    }
+
+    func supportsPrincipalPassword(for databaseType: DatabaseType) -> Bool {
+        PluginMetadataRegistry.shared.snapshot(for: databaseType)?
+            .capabilities.supportsPrincipalPassword ?? true
     }
 
     func supportsRoleLogin(for databaseType: DatabaseType) -> Bool {

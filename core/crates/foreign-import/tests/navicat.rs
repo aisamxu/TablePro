@@ -10,7 +10,7 @@ use secrecy::ExposeSecret;
 use tablepro_foreign_import::{
     CollectedConnection, CollectedImport, ForeignApp, ForeignAppDirs, ForeignHost, ForeignImportError, ForeignImporter,
     ForeignPlatform, ForeignSshAuth, ForeignSslMode, ImportRequest, Inventory, PasswordOutcome, PasswordSource,
-    PlainHost, SavedQuerySupport,
+    PlainHost, SavedQuerySupport, TLS_SETTINGS_UNREAD,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -193,6 +193,20 @@ fn malformed_xml_is_a_parse_error() {
 }
 
 #[test]
+fn an_export_nested_past_the_stack_is_refused() {
+    let nested = format!(
+        "{}{}",
+        "<Connections>".repeat(200_000),
+        "</Connections>".repeat(200_000)
+    );
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = folder.path().join("deep.ncx");
+    std::fs::write(&file, nested).expect("a file");
+    let outcome = import_of(file, ForeignPlatform::current(), &request(true, false));
+    assert!(matches!(outcome, Err(ForeignImportError::Parse { .. })));
+}
+
+#[test]
 fn an_export_with_a_document_type_is_refused() {
     let outcome = import("doctype.ncx", &request(true, false));
     assert!(matches!(outcome, Err(ForeignImportError::Parse { .. })));
@@ -306,6 +320,22 @@ fn verify_full_is_verify_identity_with_the_client_certificate() {
     assert_eq!(ssl.ca_certificate_path, None);
     assert_eq!(ssl.client_certificate_path.as_deref(), Some("/certs/client.pem"));
     assert_eq!(ssl.client_key_path.as_deref(), Some("/certs/client.key"));
+}
+
+#[test]
+fn an_unknown_ssl_mode_is_marked_and_keeps_its_ca_path() {
+    let export = std::fs::read_to_string(fixture("connections.ncx")).expect("the fixture");
+    let folder = tempfile::tempdir().expect("a temp dir");
+    let file = folder.path().join("newer.ncx");
+    std::fs::write(&file, export.replace("VERIFY-CA", "VERIFY-PINNED")).expect("a file");
+
+    let import = import_of(file, ForeignPlatform::current(), &request(false, false)).expect("an import");
+
+    let settings = &connection(&import, "One").settings;
+    let ssl = settings.ssl.as_ref().expect("ssl");
+    assert_eq!(ssl.mode, ForeignSslMode::VerifyIdentity);
+    assert_eq!(ssl.ca_certificate_path.as_deref(), Some("/certs/ca.pem"));
+    assert!(settings.additional_fields.contains_key(TLS_SETTINGS_UNREAD));
 }
 
 #[test]

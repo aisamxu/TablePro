@@ -48,6 +48,7 @@ impl TeamFlows for FakeKeyFlows {
         let mut model = self.lock();
         let held = team(&mut model, id)?;
         Ok(TeamKeys {
+            needs_update: false,
             team: id,
             version: held.version,
             state: match (held.ended, held.stopped_cause) {
@@ -68,6 +69,7 @@ impl TeamFlows for FakeKeyFlows {
                     account: *account,
                     role: *role,
                     status: *status,
+                    holder: *status == MemberKeyStatus::Holder,
                 })
                 .collect(),
             // This fake holds one version at a time, so a holder held the version any report names.
@@ -125,6 +127,7 @@ impl TeamFlows for FakeKeyFlows {
             MemberKeyStatus::Alert => Err(SyncError::NotAllowed {
                 what: "confirm a member under an alert",
             }),
+            MemberKeyStatus::UpdateNeeded => Err(SyncError::Keys(KeysError::Suite { found: String::new() })),
             MemberKeyStatus::AwaitingConfirmation | MemberKeyStatus::Holder => {
                 *status = MemberKeyStatus::Holder;
                 Ok(())
@@ -311,6 +314,10 @@ impl TeamFlows for FakeKeyFlows {
             kv,
             &json!({"secret": secret.expose_secret(), "dest": dest, "since": since}),
         ))
+    }
+
+    async fn team_opens(&self, id: TeamId) -> Result<bool, SyncError> {
+        Ok(team(&mut self.lock(), id)?.holder)
     }
 
     async fn open_team_envelope(

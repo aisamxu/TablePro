@@ -29,11 +29,42 @@ internal static class TeamText
             TeamPublishOutcome.Queued queued => Strings.Sentences(
                 queued.Code is { } code ? SyncText.Code(code) : null,
                 Strings.Get("TeamPublishQueued")),
-            TeamPublishOutcome.Failed failed => SyncText.Code(failed.Code),
+            TeamPublishOutcome.Waiting waiting => Strings.Sentences(
+                Problem(waiting.Code),
+                TeamProblems.SaysWhereEditsStay(waiting.Code) ? null : Strings.Get("TeamPublishKept")),
+            TeamPublishOutcome.NeedsEncryption needs => Strings.Get(
+                needs.CanTurnOn ? "Error_sync_team_library_encryption_off" : "TeamPublishAskOwnerToEncrypt"),
+            TeamPublishOutcome.Failed failed => Problem(failed.Code),
             TeamPublishOutcome.NotWritable => Strings.Get("TeamNotWritable"),
             _ => Strings.Get("TeamSignedOut"),
         };
     }
+
+    // Null for a deletion that went through, whose rows are gone, and for one that shows as a conflict.
+    public static (string Message, bool IsFailure)? Deletion(TeamPublishOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        return outcome switch
+        {
+            TeamPublishOutcome.Published or TeamPublishOutcome.PublishedWithoutPasswords or TeamPublishOutcome.Unchanged
+                or TeamPublishOutcome.Conflicts or TeamPublishOutcome.Cancelled => null,
+            TeamPublishOutcome.Queued queued => (Strings.Sentences(
+                queued.Code is { } code ? SyncText.Code(code) : null,
+                Strings.Get("TeamDeleteQueued")), false),
+            TeamPublishOutcome.Waiting => (Outcome(outcome), false),
+            TeamPublishOutcome.NotWritable => (Strings.Get("TeamDeleteNotWritable"), true),
+            TeamPublishOutcome.SignedOut => (Strings.Get("TeamDeleteSignedOut"), true),
+            _ => (Outcome(outcome), true),
+        };
+    }
+
+    // A code as a team's problem, which some codes word differently elsewhere.
+    public static string Problem(string code) =>
+        TeamProblems.TextKey(code) is { } key ? Strings.Get(key) : SyncText.Code(code);
+
+    // An encryption call's failure, whose codes say what a team waits for and not what a publish left out.
+    public static string Failure(CoreError error) =>
+        TeamProblems.TextKey(error.Code) is { } key ? Strings.Get(key) : Strings.Error(error);
 
     public static string Unsent(UnsentTeamEdit edit)
     {
@@ -82,6 +113,13 @@ internal static class TeamText
             Strings.Get("TeamSecret_" + field),
         _ => Strings.Get("TeamSecret_other"),
     };
+
+    // The owner's first publish to an encrypted team makes its keys first.
+    public static bool CreatesKeys(TeamView team)
+    {
+        ArgumentNullException.ThrowIfNull(team);
+        return team is { Access: TeamAccess.NoTeamKey, Role: TeamRole.Owner };
+    }
 
     public static string KeyStatus(TeamKeyStatus status) => Strings.Get("TeamKeyStatus_" + status);
 

@@ -49,6 +49,7 @@ nonisolated final class SQLExportGroupReads {
         commentedObjects: [PluginExportTable],
         indexedObjects: [PluginExportTable],
         everyObject: [PluginExportTable] = [],
+        sequenceReaders: [PluginExportTable]? = nil,
         rowLimit: Int = PluginRowLimits.emergencyMax
     ) {
         self.dataSource = dataSource
@@ -68,7 +69,7 @@ nonisolated final class SQLExportGroupReads {
         commentDDLReads = GroupRead(kind: .commentDDL, objects: commentedObjects, twins: twins) {
             try await dataSource.fetchAllCommentDDL(databaseName: $0)
         }
-        sequenceReads = GroupRead(kind: .dependentSequences, objects: tables, twins: twins) {
+        sequenceReads = GroupRead(kind: .dependentSequences, objects: sequenceReaders ?? tables, twins: twins) {
             try await dataSource.fetchAllDependentSequences(databaseName: $0)
         }
         typeReads = GroupRead(kind: .dependentTypes, objects: tables, twins: twins) {
@@ -158,7 +159,9 @@ nonisolated final class SQLExportGroupReads {
         }
         do {
             let fetched = try await read.fetch(databaseName)
-            let complete = fetched.values.reduce(0) { $0 + $1.count } < rowLimit ? fetched : nil
+            // Every table has columns, so a group with none is a source that answers only for one table.
+            let answersNothing = read.kind == .columns && fetched.isEmpty
+            let complete = !answersNothing && fetched.values.reduce(0) { $0 + $1.count } < rowLimit ? fetched : nil
             read.answers.updateValue(complete, forKey: key)
             return complete
         } catch {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
-use tablepro_core::meta::{ObjectInfo, TableRef};
+use tablepro_core::meta::{ObjectInfo, SchemaInfo, TableRef};
 use tablepro_session::runtime::Tasks;
 
 use super::object_key::ObjectKey;
@@ -13,11 +13,13 @@ use super::sidebar_affordances::SidebarAffordances;
 use super::sidebar_event::SidebarEvent;
 use super::sidebar_index::SidebarIndex;
 use super::sidebar_menu::{
-    DROP_DATABASE, DROP_SCHEMA, DROP_TABLE, EDIT_STRUCTURE, IMPORT_CSV, NEW_SCHEMA, NEW_TABLE, OPEN_IN_NEW_TAB,
-    SHOW_CREATE_TABLE, SHOW_DEFINITION, SHOW_DIAGRAM, SHOW_SCHEMA_DIAGRAM, TRUNCATE_TABLE, offers, schema_drop,
+    CANCEL_CATALOG_CHANGE, DROP_DATABASE, DROP_SCHEMA, DROP_TABLE, EDIT_STRUCTURE, IMPORT_CSV, NEW_SCHEMA, NEW_TABLE,
+    OPEN_IN_NEW_TAB, SHOW_CREATE_TABLE, SHOW_DEFINITION, SHOW_DIAGRAM, SHOW_SCHEMA_DIAGRAM, TRUNCATE_TABLE, offers,
+    schema_drop,
 };
 use super::sidebar_model::{RowsAsked, RowsWorkedOut, Search, SidebarModel};
 use super::tree_node::TreeNode;
+use crate::workspace::{PendingCatalogHandle, PendingCatalogKind};
 
 /// What a session's sidebar lists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,7 +58,15 @@ struct SidebarInner {
     key_search: RefCell<String>,
     /// Asks the workspace for a new listing of keys.
     relist: RefCell<Option<Box<dyn Fn()>>>,
+    /// What waits for Save, which the rows mark.
+    catalog: RefCell<PendingCatalogHandle>,
+    /// The database the connection names, if it does.
+    own_database: RefCell<Option<String>>,
+    /// The server's databases, on a connection whose row lists them.
+    databases: RefCell<Arc<[SchemaInfo]>>,
     observers: RefCell<Vec<(u64, RowsObserver)>>,
+    pending_observers: RefCell<Vec<(u64, RowsObserver)>>,
+    databases_observers: RefCell<Vec<(u64, RowsObserver)>>,
     next_observer: Cell<u64>,
 }
 
@@ -79,7 +89,12 @@ impl SidebarView {
             holds: Cell::new(Holds::Tables),
             key_search: RefCell::new(String::new()),
             relist: RefCell::new(None),
+            catalog: RefCell::new(PendingCatalogHandle::new()),
+            own_database: RefCell::new(None),
+            databases: RefCell::new(Arc::from([])),
             observers: RefCell::new(Vec::new()),
+            pending_observers: RefCell::new(Vec::new()),
+            databases_observers: RefCell::new(Vec::new()),
             next_observer: Cell::new(0),
         });
         install_actions(&inner);
@@ -115,6 +130,66 @@ impl SidebarView {
 
     pub(crate) fn holds(&self) -> Holds {
         self.inner.holds.get()
+    }
+
+    /// Whether the connection's row lists the server's databases: the
+    /// catalog describes only its own, and it is not a key-value engine,
+    /// whose numbered databases hold no schemas or tables.
+    pub(crate) fn nests_databases(&self) -> bool {
+        self.affordances().opens_databases && self.holds() != Holds::Keys
+    }
+
+    pub(crate) fn own_database(&self) -> Option<String> {
+        self.inner.own_database.borrow().clone()
+    }
+
+    pub(crate) fn set_own_database(&self, database: Option<String>) {
+        let normalized = database.filter(|name| !name.is_empty());
+        if *self.inner.own_database.borrow() != normalized {
+            self.inner.own_database.replace(normalized);
+            self.notify_databases_changed();
+        }
+    }
+
+    pub(crate) fn databases(&self) -> Arc<[SchemaInfo]> {
+        self.inner.databases.borrow().clone()
+    }
+
+    pub(crate) fn set_databases(&self, databases: Arc<[SchemaInfo]>) {
+        if *self.inner.databases.borrow() != databases {
+            self.inner.databases.replace(databases);
+            self.notify_databases_changed();
+        }
+    }
+
+    pub(crate) fn connect_databases_changed(&self, observer: impl Fn() + 'static) -> RowsObserverId {
+        let id = self.inner.next_observer.get();
+        self.inner.next_observer.set(id + 1);
+        self.inner
+            .databases_observers
+            .borrow_mut()
+            .push((id, Rc::new(observer)));
+        RowsObserverId(id)
+    }
+
+    pub(crate) fn disconnect_databases_changed(&self, id: RowsObserverId) {
+        self.inner
+            .databases_observers
+            .borrow_mut()
+            .retain(|(observer, _)| *observer != id.0);
+    }
+
+    fn notify_databases_changed(&self) {
+        let observers: Vec<RowsObserver> = self
+            .inner
+            .databases_observers
+            .borrow()
+            .iter()
+            .map(|(_, observer)| observer.clone())
+            .collect();
+        for observer in observers {
+            observer();
+        }
     }
 
     /// Name what the list holds as a document engine's collections.
@@ -231,9 +306,53 @@ impl SidebarView {
             .retain(|(observer, _)| *observer != id.0);
     }
 
+    pub(crate) fn set_catalog(&self, catalog: PendingCatalogHandle) {
+        self.inner.catalog.replace(catalog);
+    }
+
+    pub(crate) fn pending_for(&self, table: &TableRef) -> Option<PendingCatalogKind> {
+        self.inner.catalog.borrow().pending_for(table)
+    }
+
+    /// Whether the drop of the schema, or of the database it is, waits for
+    /// Save.
+    pub(crate) fn schema_waits(&self, schema: &str) -> bool {
+        let database = self.affordances().lists_databases;
+        self.inner.catalog.borrow().container_waits(schema, database)
+    }
+
+    pub(crate) fn connect_pending_changed(&self, observer: impl Fn() + 'static) -> RowsObserverId {
+        let id = self.inner.next_observer.get();
+        self.inner.next_observer.set(id + 1);
+        self.inner.pending_observers.borrow_mut().push((id, Rc::new(observer)));
+        RowsObserverId(id)
+    }
+
+    pub(crate) fn disconnect_pending_changed(&self, id: RowsObserverId) {
+        self.inner
+            .pending_observers
+            .borrow_mut()
+            .retain(|(observer, _)| *observer != id.0);
+    }
+
+    pub(crate) fn notify_pending_changed(&self) {
+        let observers: Vec<RowsObserver> = self
+            .inner
+            .pending_observers
+            .borrow()
+            .iter()
+            .map(|(_, observer)| observer.clone())
+            .collect();
+        for observer in observers {
+            observer();
+        }
+    }
+
     /// Let go of the tree and the workspace, which outlive nothing here.
     pub(crate) fn shutdown(&self) {
         self.inner.observers.take();
+        self.inner.pending_observers.take();
+        self.inner.databases_observers.take();
         self.inner.relist.take();
     }
 }
@@ -269,6 +388,12 @@ impl SidebarInner {
             IMPORT_CSV => SidebarEvent::ImportCsv(table),
             TRUNCATE_TABLE => SidebarEvent::TruncateTable(table),
             DROP_TABLE => SidebarEvent::DropTable(table),
+            CANCEL_CATALOG_CHANGE => {
+                if self.catalog.borrow().pending_for(&table).is_none() {
+                    return;
+                }
+                SidebarEvent::CancelCatalogChange(table)
+            }
             SHOW_DIAGRAM => SidebarEvent::ShowDiagram(table.schema),
             _ => return,
         };
@@ -394,6 +519,7 @@ fn install_actions(inner: &Rc<SidebarInner>) {
         IMPORT_CSV,
         TRUNCATE_TABLE,
         DROP_TABLE,
+        CANCEL_CATALOG_CHANGE,
         SHOW_DEFINITION,
     ] {
         let action = gio::SimpleAction::new(name, Some(&ObjectKey::variant_type()));

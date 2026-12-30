@@ -163,7 +163,9 @@ struct PluginBackedDriverTests {
         }
         #expect(count == 2)
         let columns = [ColumnInfo(name: "id", typeName: "UInt64"), ColumnInfo(name: "name", typeName: "String")]
-        #expect(RowLocator.locate(cells: row.cells, columns: columns, columnDetails: columns, identity: .everyColumn) == nil)
+        #expect(RowLocator.locate(
+            cells: row.cells, columns: columns, columnDetails: columns, identity: .everyColumn, databaseType: .clickhouse
+        ) == nil)
     }
 
     // The Mac writes such a plugin's rows with its own SQL; on iOS that is SQLBuilder, reached only by a non-writer.
@@ -225,6 +227,7 @@ struct PluginBackedDriverTests {
             table: "events",
             schema: nil,
             columns: ["id", "name", "note"],
+            columnTypes: [:],
             originalRow: ["1", "signup", nil],
             documentLocator: nil,
             changes: [(column: "name", value: "purchase")]

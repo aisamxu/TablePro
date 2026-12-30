@@ -20,8 +20,8 @@ enum RowWriteKind: String, Codable, Sendable, Equatable {
     case update
     case delete
 
-    /// What taking this write back is: an insert becomes a delete, a delete becomes an insert, and
-    /// an update stays an update with its two images the other way round.
+    // What taking this write back is: an insert becomes a delete, a delete becomes an insert, and
+    // an update stays an update with its two images the other way round.
     var inverted: RowWriteKind {
         switch self {
         case .insert: return .delete
@@ -31,7 +31,7 @@ enum RowWriteKind: String, Codable, Sendable, Equatable {
     }
 }
 
-/// Where a row lives, independently of the tab that was showing it.
+// Where a row lives, independently of the tab that was showing it.
 struct DataWriteTarget: Codable, Sendable, Hashable {
     let database: String
     let schema: String?
@@ -43,25 +43,25 @@ struct DataWriteTarget: Codable, Sendable, Hashable {
     }
 }
 
-/// One row the save is about to write, with everything a later rewind would need.
+// One row the save is about to write, with everything a later rewind would need.
 struct RowWriteOperation: Codable, Sendable, Equatable {
     let kind: RowWriteKind
     let target: DataWriteTarget
     let columns: [String]
     let primaryKeyColumns: [String]
-    /// The row as it stood before the write. Absent for an insert, which had no before.
+    // The row as it stood before the write. Absent for an insert, which had no before.
     let preImage: [PluginCellValue]?
-    /// The row as it should stand after the write. Absent for a delete, which has no after.
-    let postImage: [PluginCellValue]?
-    /// The columns this write actually set. A rewind compares only these, so a trigger touching
-    /// some other column does not read as a conflict.
+    // The row as it should stand after the write. Absent for a delete, which has no after.
+    var postImage: [PluginCellValue]?
+    // The columns this write actually set. A rewind compares only these, so a trigger touching
+    // some other column does not read as a conflict.
     let writtenColumns: [String]
-    /// Why this row cannot be rewound, or nil when it can.
+    // Why this row cannot be rewound, or nil when it can.
     var refusal: RewindRefusal?
-    /// The columns the row had no field for before the write, on an engine that tells a missing
-    /// field from NULL. Nil in a record saved before that was captured.
+    // The columns the row had no field for before the write, on an engine that tells a missing
+    // field from NULL. Nil in a record saved before that was captured.
     var preImageAbsentColumns: Set<Int>?
-    /// The same for the row as the write left it.
+    // The same for the row as the write left it.
     var postImageAbsentColumns: Set<Int>?
     // What the driver found the row by when it was read, for an update or a delete. A rewind writes to that row and
     // no other. Nil in a record saved before it was kept, and on an engine that keeps none.
@@ -70,13 +70,16 @@ struct RowWriteOperation: Codable, Sendable, Equatable {
     var order: Int?
     // Only for an update written in two or more steps. An older build ignores it and rewinds the net images.
     var steps: [RowWriteStep]?
+    // By column index, the types the pre-image's values held where the column names none; see
+    // `PluginQueryResult.valueTypes`. Nil in a record saved before they were kept.
+    var valueTypes: [Int: String]?
 
     var isReversible: Bool { refusal == nil }
 
-    /// The fields to leave missing when the row is put back as it was before the write.
-    ///
-    /// A record saved before absence was captured holds NULL for both, and the app of that time
-    /// put every NULL back as a missing field, so that is what it still means.
+    // The fields to leave missing when the row is put back as it was before the write.
+    //
+    // A record saved before absence was captured holds NULL for both, and the app of that time
+    // put every NULL back as a missing field, so that is what it still means.
     var absentColumnsBeforeWrite: Set<Int> {
         preImageAbsentColumns ?? Self.nullColumns(of: preImage)
     }
@@ -175,6 +178,8 @@ struct RowLookup: Sendable {
     let check: ParameterizedStatement?
     // By position in the query's columns: what the one row found must still hold, or another writer changed it.
     let heldValues: [Int: PluginCellValue]
+    // The columns' types, when `heldValues` were read by a table tab.
+    var heldTypeNames: [String] = []
 
     init(
         query: ParameterizedStatement,
@@ -202,7 +207,21 @@ struct RowLookup: Sendable {
     }
 }
 
-/// One statement, and how many rows it is allowed to touch.
+// One change as the save writes it: a step of a row edited in several, and the values of a new row as they are sent.
+struct RowWriteSource: Sendable, Equatable {
+    let change: RowChange
+    // Nil for an update or a delete, and for a new row written from its edited cells alone.
+    let insertedValues: [PluginCellValue]?
+}
+
+// The table the rows of a plan belong to, in the order its change set holds the columns.
+struct RowWriteTable: Sendable, Equatable {
+    let target: DataWriteTarget
+    let columns: [String]
+    let primaryKeyColumns: [String]
+}
+
+// One statement, and how many rows it is allowed to touch.
 struct DataWriteStep: Sendable {
     enum Kind: Sendable, Equatable {
         case rowWrite
@@ -212,14 +231,14 @@ struct DataWriteStep: Sendable {
 
     let kind: Kind
     let statement: ParameterizedStatement
-    /// The most rows this statement may legitimately touch, or nil when the engine's count for it
-    /// carries no meaning: DDL, a session setting, or a statement a plugin wrote itself for a table
-    /// with a primary key without saying how many rows it matches.
+    // The most rows this statement may legitimately touch, or nil when the engine's count for it
+    // carries no meaning: DDL, a session setting, or a statement a plugin wrote itself for a table
+    // with a primary key without saying how many rows it matches.
     let expectedRowCount: Int?
     let tableName: String?
-    /// Whether this statement finds its rows by matching every column, because the table declares no
-    /// primary key. Such a match can silently find nothing, so unlike a keyed write it is held to
-    /// the count it expected rather than only to an upper bound.
+    // Whether this statement finds its rows by matching every column, because the table declares no
+    // primary key. Such a match can silently find nothing, so unlike a keyed write it is held to
+    // the count it expected rather than only to an upper bound.
     let matchesRowsWithoutKey: Bool
     // The statement refuses a SQLite key that matches more than one row, so a short count is a failed save.
     let refusesSharedKey: Bool
@@ -228,6 +247,8 @@ struct DataWriteStep: Sendable {
     let lookup: RowLookup?
     // The driver vouched for `expectedRowCount` as the rows the statement matches, whatever engine it runs on.
     let countsMatchedRows: Bool
+    // The changes this statement writes, kept from its build so Review Changes never pairs a row with other SQL.
+    let rows: [RowWriteSource]
 
     init(
         kind: Kind,
@@ -238,7 +259,8 @@ struct DataWriteStep: Sendable {
         refusesSharedKey: Bool = false,
         rowKind: RowWriteKind? = nil,
         lookup: RowLookup? = nil,
-        countsMatchedRows: Bool = false
+        countsMatchedRows: Bool = false,
+        rows: [RowWriteSource] = []
     ) {
         self.kind = kind
         self.statement = statement
@@ -249,6 +271,7 @@ struct DataWriteStep: Sendable {
         self.rowKind = rowKind
         self.lookup = lookup
         self.countsMatchedRows = countsMatchedRows
+        self.rows = rows
     }
 }
 
@@ -268,7 +291,8 @@ extension DataWriteStep {
                     tableName: tableName,
                     matchesRowsWithoutKey: primaryKeyColumns.isEmpty && $0.kind != .insert,
                     refusesSharedKey: $0.refusesSharedKey,
-                    rowKind: $0.kind
+                    rowKind: $0.kind,
+                    rows: $0.rows
                 )
             }
         case .driverWritten(let statements):
@@ -282,48 +306,62 @@ extension DataWriteStep {
                     matchesRowsWithoutKey: $0.keylessRowCount != nil,
                     rowKind: $0.kind,
                     lookup: $0.lookup,
-                    countsMatchedRows: $0.matchedRowCount != nil
+                    countsMatchedRows: $0.matchedRowCount != nil,
+                    rows: $0.rows
                 )
             }
         }
     }
 }
 
-/// The statements a change set produces, beside the record of the rows behind them.
+// The statements a change set produces, beside the record of the rows behind them.
 struct RowWriteBuild: Sendable {
     let steps: [DataWriteStep]
     let operations: [RowWriteOperation]
+    let table: RowWriteTable
 }
 
 struct DataWritePlan: Sendable {
     let scope: DatabaseScope
     let databaseType: DatabaseType
     let steps: [DataWriteStep]
-    /// The rows this plan writes, in the order the user changed them. Built from the change set
-    /// rather than from the statements, so it is complete even for a driver that writes its own.
+    // The rows this plan writes, in the order the user changed them. Built from the change set
+    // rather than from the statements, so it is complete even for a driver that writes its own.
     let rowOperations: [RowWriteOperation]
-    /// Statements that must run before the transaction opens, never inside it.
-    ///
-    /// SQLite, libSQL and Cloudflare D1 disable foreign keys with `PRAGMA foreign_keys = OFF`,
-    /// which SQLite documents as a no-op inside a transaction. Run there, "Ignore foreign key
-    /// checks" silently does nothing. MySQL's session variable would work either side, so outside
-    /// is the placement that is correct for every engine rather than most of them.
+    // Statements that must run before the transaction opens, never inside it.
+    //
+    // SQLite, libSQL and Cloudflare D1 disable foreign keys with `PRAGMA foreign_keys = OFF`,
+    // which SQLite documents as a no-op inside a transaction. Run there, "Ignore foreign key
+    // checks" silently does nothing. MySQL's session variable would work either side, so outside
+    // is the placement that is correct for every engine rather than most of them.
     let prologue: [String]
 
-    /// Statements that must run after the transaction, never inside it. They run on the way out of
-    /// both a commit and a rollback, because leaving foreign keys disabled is worse than the
-    /// failure that got there.
+    // Statements that must run after the transaction, never inside it. They run on the way out of
+    // both a commit and a rollback, because leaving foreign keys disabled is worse than the
+    // failure that got there.
     let epilogue: [String]
 
-    /// Whether the steps depend on the prologue having run. Turning foreign keys off is a courtesy a failure can skip;
-    /// SQL Server's `IDENTITY_INSERT` is not, since every restoring INSERT then fails, so the run stops first.
+    // Whether the steps depend on the prologue having run. Turning foreign keys off is a courtesy a failure can skip;
+    // SQL Server's `IDENTITY_INSERT` is not, since every restoring INSERT then fails, so the run stops first.
     let prologueIsRequired: Bool
 
     // Rows written through a view land in its table, which cascade preview, rewind and other tabs reason about.
     var viewTarget: PluginViewWriteTarget?
 
+    // Nil when the plan writes no rows.
+    var rowTable: RowWriteTable?
+
+    // The types of the columns the rows were read with, a view's own where they are written through one.
+    var columnTypeNames: [String: String] = [:]
+
+    // Runs inside the transaction, before the first step.
+    var valueTypeReads: ValueTypeReads?
+
     // The session's literal rules for the shown values; the MySQL family is shown in its own set instead.
     var sessionLexicalState: PluginSessionLexicalState?
+
+    // Nil when nothing is kept for a restore.
+    var storedRowRead: StoredRowRead?
 
     init(
         scope: DatabaseScope,
@@ -360,12 +398,15 @@ struct DataWritePlan: Sendable {
             && prologue.isEmpty
     }
 
-    // What the Preview SQL sheet, the Safe Mode confirmation and the authorization gate show: `WHERE "id" = ?`
+    // What the Review Changes sheet, the Safe Mode confirmation and the authorization gate show: `WHERE "id" = ?`
     // names no row at all.
     var displayStatements: [String] {
-        prologue
-            + steps.flatMap { SQLParameterInliner.inline($0, databaseType: databaseType, session: sessionLexicalState) }
-            + epilogue
+        prologue + stepDisplayStatements.flatMap { $0 } + epilogue
+    }
+
+    // One entry per step, which is what lets Review Changes show a row beside its own statements.
+    var stepDisplayStatements: [[String]] {
+        steps.map { SQLParameterInliner.inline($0, databaseType: databaseType, session: sessionLexicalState) }
     }
 
     var displaySQL: String {
@@ -399,6 +440,34 @@ extension RowWriteOperation {
                     && RowMatchPolicy.holdsUnreadableText(image[index], databaseType: databaseType)
             }
         }
+    }
+
+    // A restore writes a value from its text, so a sql_variant integer would come back as a string, and a key the
+    // integer 1 is read as the same text as the key N'1'.
+    func lacksValueType(databaseType: DatabaseType, columnTypeNames: [String: String]?) -> Bool {
+        guard let columnTypeNames else { return false }
+        let typed = typedColumns(databaseType: databaseType, columnTypeNames: columnTypeNames)
+        guard !typed.isEmpty else { return false }
+        if primaryKeyColumns.contains(where: { columns.firstIndex(of: $0).map(typed.contains) == true }) { return true }
+        // Only the first step's old value was read.
+        let writtenTwice = (steps ?? []).flatMap(\.columns).reduce(into: [Int: Int]()) { $0[$1, default: 0] += 1 }
+        if typed.contains(where: { writtenTwice[$0, default: 0] > 1 }) { return true }
+        return valuesToRestore(in: typed).contains { valueTypes?[$0] == nil }
+    }
+
+    // The columns among `typed` that a rewind writes a value back into, so it needs the type that value held.
+    func valuesToRestore(in typed: Set<Int>) -> Set<Int> {
+        guard kind != .insert, let preImage else { return [] }
+        let written = Set(writtenColumns.compactMap { columns.firstIndex(of: $0) })
+        return typed.intersection(written).filter { preImage.indices.contains($0) && !preImage[$0].isNull }
+    }
+
+    func typedColumns(databaseType: DatabaseType, columnTypeNames: [String: String]) -> Set<Int> {
+        Set(columns.indices.filter {
+            PluginMetadataRegistry.shared.holdsTypedValues(
+                typeName: columnTypeNames[columns[$0]], databaseType: databaseType
+            )
+        })
     }
 
     // An edit that keeps its key is rewound by that key over the columns it wrote; nil is the whole row.

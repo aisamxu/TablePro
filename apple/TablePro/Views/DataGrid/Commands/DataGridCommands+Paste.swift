@@ -9,8 +9,8 @@ import TableProPluginKit
 // The clipboard read as cells: the fields the grid's own copy carries, or the text split into lines and fields.
 // Only the grid's copy marks a field NULL; text reads the word NULL as a typed cell does.
 struct DataGridCellPasteBlock: Equatable {
-    // Splitting costs a pass over the whole string and validation asks on every Command-V, so past this the
-    // clipboard is not a cell block and goes to row paste.
+    // Splitting costs a pass over the whole string and validation asks on every Command-V, so past this text from
+    // elsewhere is not a cell block and goes to row paste. The grid's own copy carries its fields and is never split.
     static let maxLength = 1_000_000
 
     let lines: [[String?]]
@@ -30,18 +30,18 @@ struct DataGridCellPasteBlock: Equatable {
     @MainActor
     static func fromClipboard() -> DataGridCellPasteBlock? {
         let clipboard = ClipboardService.shared
-        guard !clipboard.hasGridRows, let text = clipboard.readText(), !text.isEmpty,
-              (text as NSString).length <= maxLength else { return nil }
+        guard !clipboard.hasGridRows, let text = clipboard.readText(), !text.isEmpty else { return nil }
         if let copied = clipboard.readGridCells(), copied.text == text {
             return DataGridCellPasteBlock(lines: copied.fields, isGridCopy: true, expressionFields: copied.expressionFields ?? [:])
         }
-        return DataGridCellPasteBlock(lines: pastedLines(text).map { $0.components(separatedBy: "\t") }, isGridCopy: false)
+        guard (text as NSString).length <= maxLength else { return nil }
+        return DataGridCellPasteBlock(lines: pastedLines(text), isGridCopy: false)
     }
 
-    // A CRLF copy folds to LF; empty lines at the end are a spreadsheet's trailing breaks, not rows.
-    static func pastedLines(_ text: String) -> [String] {
-        var lines = text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal).components(separatedBy: .newlines)
-        while lines.count > 1, lines.last?.isEmpty == true {
+    // Empty lines at the end are a spreadsheet's trailing breaks, not rows.
+    private static func pastedLines(_ text: String) -> [[String]] {
+        var lines = TabSeparatedText.lines(in: text)
+        while lines.count > 1, lines.last == [""] {
             lines.removeLast()
         }
         return lines

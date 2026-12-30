@@ -49,6 +49,32 @@ public sealed class TabRecoveryTests
     }
 
     [Fact]
+    public async Task ARecoveredChangeTheReadAfterASavePutsBackIsAskedAboutBeforeTheReloadGoesOn()
+    {
+        var tab = Restored(new SavedEdits { Rows = [new SavedRowEdit { Key = Key("r9c0"), Cells = Name("waited") }] });
+        await tab.ShowAsync();
+        Assert.Equal(1, tab.WaitingChanges);
+        tab.CommitEdit(0, 1, "changed");
+        _view.ReloadAnswer = SaveBeforeClose.Save;
+        // The page read after the first save holds the row that waited.
+        Editor.Outcome = () =>
+        {
+            Editor.Values = (row, column) => column == 0
+                ? new StoredValue(ValueKind.Integer, row == 2 ? "r9c0" : FakeTableEditor.Stored(row, column))
+                : new StoredValue(ValueKind.Text, FakeTableEditor.Stored(row, column));
+            return new RowSaveOutcome.Saved(1);
+        };
+
+        await tab.SortAsync(new GridSort(1, SortDirection.Ascending));
+
+        Assert.Equal(2, _view.ReloadsAsked.Count);
+        Assert.Equal(2, Editor.Saves.Count);
+        Assert.Equal(0, tab.WaitingChanges);
+        Assert.False(tab.HasUnsavedChanges);
+        Assert.NotNull(_session.Queries[^1].Sort);
+    }
+
+    [Fact]
     public async Task ATabWhosePageMovedFindsItsRowsByKey()
     {
         // The page reads the rows the other way round: its key cells hold 2, 1 and 0.
@@ -133,6 +159,29 @@ public sealed class TabRecoveryTests
         Assert.Equal(new CellEdit.Text("y"), tab.Edits.GetCell(3, 1));
         Assert.Equal((2, 0, false), _view.Recovered[^1]);
         Assert.Null(tab.Snapshot().Edits);
+    }
+
+    // A copied row holds an array no one can type, so the core decides about it; a row the server has stays locked there.
+    [Fact]
+    public async Task ACopiedRowComesBackWithTheCellsNoOneCanType()
+    {
+        Editor.Columns =
+        [
+            .. Editor.Columns,
+            Editor.Columns[1] with { Name = "Tags", Editable = false, EditableInNewRow = false },
+        ];
+        var tags = new Dictionary<string, SavedCell> { ["Tags"] = new SavedCell { Kind = "Text", Text = "[\"a\"]" } };
+        var tab = Restored(new SavedEdits
+        {
+            Rows = [new SavedRowEdit { Cells = tags }, new SavedRowEdit { Key = Key("r1c0"), Cells = tags }],
+        });
+
+        await tab.ShowAsync();
+
+        Assert.Equal(new CellEdit.Text("[\"a\"]"), tab.Edits!.GetCell(3, 2));
+        Assert.Null(tab.Edits.GetCell(1, 2));
+        Assert.Equal([(1, 1, false)], _view.Recovered);
+        Assert.IsType<EditRefusal.CellLocked>(tab.CommitEdit(3, 2, "[]"));
     }
 
     [Fact]

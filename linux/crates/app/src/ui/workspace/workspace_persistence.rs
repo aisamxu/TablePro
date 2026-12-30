@@ -223,7 +223,7 @@ fn tab_record(tab: &WorkspaceTab) -> Option<TabRecord> {
         WorkspaceTab::Key(slot) => Some(TabRecord::Key {
             key: slot.tab.key().to_owned(),
         }),
-        WorkspaceTab::Terminal(_) => None,
+        WorkspaceTab::Processes(_) | WorkspaceTab::Terminal(_) => None,
     }
 }
 
@@ -390,6 +390,7 @@ mod tests {
                 hold: Rc::new(tablepro_session::runtime::CountingHold::new()),
                 close_timeout: Duration::from_secs(5),
                 snippets: crate::test_support::builtin_snippets_only(),
+                explain_variant: None,
             });
             let page = self.view.append(&editor);
             let id = Uuid::new_v4();

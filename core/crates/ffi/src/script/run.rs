@@ -8,6 +8,7 @@ use tablepro_core::script_run::{
     BatchReporter, RUN_ROW_LIMIT, ReportFlow, RunBatch, ScriptBatchReport, ScriptResultStore,
     ScriptRun as CoreScriptRun, run_batches,
 };
+use tablepro_core::sql_syntax::SqlGrammar;
 use tablepro_core::value::Value;
 use tablepro_core::{ByteLimit, EditorSession, EditorSessionState, RowLimit};
 use tablepro_session::runtime::{Tasks, catch_panic};
@@ -19,6 +20,7 @@ use crate::error::CoreError;
 use crate::results::{ResultSet, ResultStore};
 use crate::run::{RunListener, TransactionStateTag};
 use crate::runtime::on_runtime;
+use crate::session_loss::EditorHold;
 
 /// The app's handle on a running script. Dropping it stops the run.
 #[derive(uniffi::Object)]
@@ -129,7 +131,12 @@ impl ScriptResultStore for ScriptStore {
     }
 }
 
-fn build_run(batches: Vec<ScriptBatch>, policy: BatchErrorPolicyTag, settings: &RunSettings) -> CoreScriptRun {
+fn build_run(
+    batches: Vec<ScriptBatch>,
+    policy: BatchErrorPolicyTag,
+    grammar: SqlGrammar,
+    settings: &RunSettings,
+) -> CoreScriptRun {
     CoreScriptRun {
         batches: batches
             .into_iter()
@@ -141,6 +148,7 @@ fn build_run(batches: Vec<ScriptBatch>, policy: BatchErrorPolicyTag, settings: &
             })
             .collect(),
         policy: policy.into(),
+        grammar,
         statement_timeout: settings.timeout_ms.map(Duration::from_millis),
         row_limit: settings
             .row_limit
@@ -151,6 +159,7 @@ fn build_run(batches: Vec<ScriptBatch>, policy: BatchErrorPolicyTag, settings: &
             .byte_limit
             .and_then(ByteLimit::new)
             .unwrap_or(ByteLimit::EDITOR_DEFAULT),
+        explain: None,
     }
 }
 
@@ -159,11 +168,12 @@ pub(crate) fn run_script(
     tasks: Tasks,
     batches: Vec<ScriptBatch>,
     policy: BatchErrorPolicyTag,
+    (grammar, hold): (SqlGrammar, Arc<EditorHold>),
     settings: RunSettings,
     listener: Box<dyn RunListener>,
 ) -> Arc<ScriptRun> {
     let state = Arc::new(ScriptState::new(listener));
-    let run = build_run(batches, policy, &settings);
+    let run = build_run(batches, policy, grammar, &settings);
     let task_state = state.clone();
     drop(tasks.spawn_task(async move {
         let store: Arc<dyn ScriptResultStore> = Arc::new(ScriptStore {
@@ -178,23 +188,25 @@ pub(crate) fn run_script(
             &task_state.cancel,
             &store,
             &mut reporter,
-            None,
+            hold.held(),
         ))
         .await;
         let (summary, finished) = match ran {
             Ok(after) => {
+                hold.after_script(&after.held);
                 let lost = editor.state() == EditorSessionState::Lost;
-                let transaction = transaction_tag(after.transaction);
+                let transaction = transaction_tag(after.held.transaction);
+                let loss_told = after.loss_told;
                 (
                     ScriptRunSummary {
                         transaction,
                         lost,
-                        rolled_back: after.rollback_told,
+                        loss_told,
                     },
                     ScriptRunEvent::Finished {
                         transaction,
                         lost,
-                        rolled_back: after.rollback_told,
+                        loss_told,
                     },
                 )
             }
@@ -204,12 +216,12 @@ pub(crate) fn run_script(
                     ScriptRunSummary {
                         transaction: TransactionStateTag::Unknown,
                         lost: false,
-                        rolled_back: false,
+                        loss_told: false,
                     },
                     ScriptRunEvent::Finished {
                         transaction: TransactionStateTag::Unknown,
                         lost: false,
-                        rolled_back: false,
+                        loss_told: false,
                     },
                 )
             }

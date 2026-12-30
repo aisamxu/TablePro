@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use tablepro_keys::KeysError;
 use tablepro_keys::body::{KeyBody, KeyObject};
-use tablepro_keys::encoding::{KeyPurpose, TeamId, Version};
+use tablepro_keys::encoding::{KeyPurpose, TeamId, Version, WrapPurpose};
 use tablepro_keys::record_id::{KeyKind, KeyRecordId};
-use tablepro_keys::wrap::Recipient;
+use tablepro_keys::wrap::{Recipient, device_target};
 
 use super::book::{Progress, TeamBook, TeamEvent, record_signed};
-use super::roster;
 use super::service_facts::{FactsCache, ServiceFacts};
+use super::{roster, secrets};
 use crate::api::error::SyncError;
 use crate::api::ids::{EpochId, ScopeName};
 use crate::api::key_flows::{ArrivalOrder, KeyApplied, KeyArrival, KeyNoticeKind, RefusedObject, Roster};
@@ -326,7 +326,24 @@ impl KeyService {
             scope,
             cache,
         };
-        book.advance(&mut facts).await
+        let mut progress = Progress::default();
+        if book.row().is_none() {
+            book.join(&mut facts, &mut progress).await?;
+        }
+        // One it joined can be out of reach too, and a version above that one start over, which Advancing judges.
+        while secrets::out_of_reach(self, book, &mut facts).await? {
+            let held = book.row().map(|row| row.version);
+            let Some(rejoined) = book.rejoin(&mut facts).await? else {
+                break;
+            };
+            merge(&mut progress, rejoined);
+            if book.row().map(|row| row.version) == held {
+                return Ok(progress);
+            }
+        }
+        let step = book.advance(&mut facts).await?;
+        merge(&mut progress, step);
+        Ok(progress)
     }
 
     async fn take_object(
@@ -669,6 +686,8 @@ impl KeyService {
     // Any holder rotates while the team is due, unless a removal review still has to choose whom the rotation leaves
     // out: this device's own account rotation that has not written this team yet, or another member's, which that
     // member's app writes. A team the flow already wrote waits for nothing, whatever other team keeps the flow open.
+    // The device that rotated its own account and has no flow left for the team knows of no review, so it rotates. One
+    // that cannot open the version in force leaves the team to an owner or admin, who reads its report (0100).
     async fn may_rotate_unprompted(&self, team: TeamId, roster: &Roster) -> Result<bool, SyncError> {
         let mut txn = self.begin().await?;
         let pending = txn.scan(&RowRange::Table(Table::KeyPending)).await?;
@@ -685,6 +704,10 @@ impl KeyService {
         if book.row().is_none_or(|row| row.state != KeyVersionState::Ok) {
             return Ok(false);
         }
+        let mut others = roster.clone();
+        if self.rotated_here(&mut *txn).await? {
+            others.members.retain(|member| member.account != self.account());
+        }
         let mut cache = FactsCache::default();
         let mut facts = ServiceFacts {
             service: self,
@@ -692,10 +715,28 @@ impl KeyService {
             scope: ScopeName::Team(team),
             cache: &mut cache,
         };
-        if roster::rotation_left_to_a_member(&book, &mut facts, roster).await? {
+        if roster::rotation_left_to_a_member(&book, &mut facts, &others).await? {
             return Ok(false);
         }
-        book.own_holds(&mut facts).await
+        Ok(book.own_holds(&mut facts).await? && !secrets::out_of_reach(self, &book, &mut facts).await?)
+    }
+
+    // The device that rotated the account wrapped the new keys to itself, under its own DSK. Every other device has that
+    // wrap from the one that rotated or approved it, so a certificate a server hides changes nothing here.
+    pub(crate) async fn rotated_here(&self, txn: &mut dyn StateTxn) -> Result<bool, SyncError> {
+        let (Some(own), Some(device)) = (self.own_account(txn).await?, self.device_keys().await?.current) else {
+            return Ok(false);
+        };
+        let target = device_target(self.account(), WrapPurpose::Account, own.av, device.key_device);
+        let id = KeyRecordId::Wrap(target).to_wire();
+        let wrap = self
+            .applied_object(txn, ScopeName::Personal, KeyKind::Wrap, &id)
+            .await?
+            .and_then(|object| object.wrap());
+        let (dek, dsk) = (device.dek.public()?, device.dsk.public()?);
+        Ok(wrap.is_some_and(|wrap| {
+            wrap.wrapper.key_device == device.key_device && wrap.verify(self.origin(), &dek, &dsk).is_ok()
+        }))
     }
 
     pub(super) async fn roster_of(&self, txn: &mut dyn StateTxn, team: TeamId) -> Result<Roster, SyncError> {

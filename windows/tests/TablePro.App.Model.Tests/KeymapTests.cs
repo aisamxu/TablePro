@@ -114,6 +114,19 @@ public sealed class KeymapTests
             },
             ["newConnection", "focusSidebarSearch"]
         },
+        {
+            "mysqlworkbench",
+            new()
+            {
+                ["executeQuery"] = "ctrl+enter",
+                ["executeAllStatements"] = "ctrl+shift+enter",
+                ["newConnection"] = "ctrl+u",
+                // Its Ctrl+B beautifies a query, so Objects keeps no key.
+                ["formatQuery"] = "ctrl+b",
+                ["toggleTableBrowser"] = string.Empty,
+            },
+            ["toggleTableBrowser"]
+        },
     };
 
     [Fact]
@@ -128,6 +141,8 @@ public sealed class KeymapTests
         Assert.Equal("ctrl+shift+f", Keys(keymap, "formatQuery"));
         Assert.Equal("ctrl+shift+f", Keys(keymap, "toggleFilters"));
         Assert.Equal("f5", Keys(keymap, "refresh"));
+        Assert.Equal("f6", Keys(keymap, "focusNextPane"));
+        Assert.Equal("shift+f6", Keys(keymap, "focusPreviousPane"));
         Assert.Equal(string.Empty, Keys(keymap, "discardChanges"));
         Assert.Equal("ctrl+y", Keys(keymap, "redo"));
     }
@@ -316,6 +331,16 @@ public sealed class KeymapTests
         Assert.Equal("ctrl+shift+n", Keys(keymap, "duplicateRow"));
         Assert.Equal(string.Empty, Keys(keymap, "addRow"));
         Assert.Equal(["addRow"], keymap.Displaced);
+    }
+
+    [Fact]
+    public void ACommandTheUserPutOnF6KeepsItOverThePanes()
+    {
+        var keymap = Keymap.Resolve(null, ShortcutOverrides.None.Assigning("executeAllStatements", KeyChord.Parse("f6")));
+
+        Assert.Equal("f6", Keys(keymap, "executeAllStatements"));
+        Assert.Equal(string.Empty, Keys(keymap, "focusNextPane"));
+        Assert.Equal("shift+f6", Keys(keymap, "focusPreviousPane"));
     }
 
     [Fact]

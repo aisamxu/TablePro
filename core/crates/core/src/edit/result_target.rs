@@ -132,7 +132,8 @@ pub fn parsed_origins(statement: &SourceTable, table: &TableRef, names: &[String
 }
 
 // A driver that reads a column as the server's text, as PostgreSQL's editor does, leaves its type to the catalog; a key
-// or a copied value has to bind as that type. A value any other driver read is kept as it was stored.
+// or a copied value has to bind as that type. A value any other driver read is kept as it was stored, unless the server
+// rounded it on the way.
 pub fn value_for_column(value: &Value, read: &ColumnType, column: &ColumnType) -> Option<Value> {
     // MySQL's editor reads TIMESTAMP in the session's zone, which names no instant the column's offset binding takes.
     if matches!(
@@ -145,6 +146,9 @@ pub fn value_for_column(value: &Value, read: &ColumnType, column: &ColumnType) -
             }
         )
     ) {
+        return None;
+    }
+    if read.read_form == ReadForm::Rounded && !value.is_null() {
         return None;
     }
     let Value::Text(text) = value else {
@@ -163,7 +167,26 @@ pub fn value_for_column(value: &Value, read: &ColumnType, column: &ColumnType) -
         | ColumnKind::Bool(_)
         | ColumnKind::Uuid
         | ColumnKind::Json { .. } => parse_literal_text(text, column).ok(),
+        ColumnKind::Array { element } if text_is_exact(element) => Some(value.clone()),
+        // PostGIS writes the bytes, the reference system among them, as hex.
+        ColumnKind::Spatial if crate::hex::decode(text).is_some_and(|bytes| !bytes.is_empty()) => Some(value.clone()),
         _ => None,
+    }
+}
+
+fn text_is_exact(element: &ColumnKind) -> bool {
+    match element {
+        ColumnKind::Array { element } => text_is_exact(element),
+        ColumnKind::Text { .. }
+        | ColumnKind::Enum { .. }
+        | ColumnKind::Other
+        | ColumnKind::Bytes { .. }
+        | ColumnKind::Integer(_)
+        | ColumnKind::Decimal { .. }
+        | ColumnKind::Bool(_)
+        | ColumnKind::Uuid
+        | ColumnKind::Json { .. } => true,
+        _ => false,
     }
 }
 
@@ -432,6 +455,44 @@ mod tests {
             value_for_column(&Value::Text("05/11/2026".to_owned()), &read, &date),
             None
         );
+    }
+
+    #[test]
+    fn an_array_keeps_the_servers_text_where_no_setting_shapes_its_elements() {
+        let mut read = typed("_text", ColumnKind::Other);
+        read.read_form = ReadForm::ServerText;
+        let array = |element: ColumnKind| {
+            typed(
+                "x[]",
+                ColumnKind::Array {
+                    element: Box::new(element),
+                },
+            )
+        };
+        let sent = Value::Text("{a,\"b c\",NULL}".to_owned());
+
+        assert_eq!(value_for_column(&sent, &read, &array(text().kind)), Some(sent.clone()));
+        assert_eq!(value_for_column(&sent, &read, &array(ColumnKind::Date)), None);
+        assert_eq!(value_for_column(&sent, &read, &array(ColumnKind::Composite)), None);
+
+        let shape = typed("geometry", ColumnKind::Spatial);
+        let bytes = Value::Text("0101000020E6100000".to_owned());
+        assert_eq!(value_for_column(&bytes, &read, &shape), Some(bytes.clone()));
+        assert_eq!(value_for_column(&Value::Text("(1,2)".to_owned()), &read, &shape), None);
+    }
+
+    #[test]
+    fn a_number_the_server_rounded_names_no_stored_value() {
+        let stored = typed("float", ColumnKind::Float(crate::column::FloatWidth::F32));
+        let read = ColumnType {
+            read_form: ReadForm::Rounded,
+            ..stored.clone()
+        };
+        let value = Value::Float32(16_777_200.0);
+
+        assert_eq!(value_for_column(&value, &read, &stored), None);
+        assert_eq!(value_for_column(&value, &stored, &stored), Some(value));
+        assert_eq!(value_for_column(&Value::Null, &read, &stored), Some(Value::Null));
     }
 
     #[test]

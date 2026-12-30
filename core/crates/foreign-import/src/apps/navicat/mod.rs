@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::{AppReader, check_cancel};
 use crate::apps::resolve_key_path;
+use crate::apps::xml::parse;
 use crate::collect::assemble;
 use crate::{
     CollectedImport, ForeignApp, ForeignConnection, ForeignConnectionRecord, ForeignCredentials, ForeignImportError,
@@ -81,11 +82,6 @@ impl AppReader for Navicat {
     }
 }
 
-// The default options refuse a document type, so no entity of any kind is expanded.
-fn parse(text: &str) -> Result<Document<'_>, ForeignImportError> {
-    Document::parse(text).map_err(|error| ForeignImportError::parse(error.to_string()))
-}
-
 // Every `Connection` element at any depth, as the XPath `//Connection` selects.
 fn connection_elements<'a, 'input>(document: &'a Document<'input>) -> impl Iterator<Item = Node<'a, 'input>> {
     document.descendants().filter(|node| {
@@ -105,6 +101,8 @@ fn connection(element: Node<'_, '_>) -> ForeignConnection {
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or_else(|| engine::default_port(&engine))
     };
+    let mut additional_fields = BTreeMap::new();
+    let ssl = ssl(element, &mut additional_fields);
     ForeignConnection {
         name: non_empty(attribute(element, "ConnectionName"))
             .unwrap_or("Navicat")
@@ -122,9 +120,9 @@ fn connection(element: Node<'_, '_>) -> ForeignConnection {
             attribute(element, "UserName").to_owned()
         },
         ssh: ssh(element),
-        ssl: ssl(element),
+        ssl,
         color: None,
-        additional_fields: BTreeMap::new(),
+        additional_fields,
         engine,
     }
 }
@@ -155,13 +153,13 @@ fn ssh(element: Node<'_, '_>) -> Option<ForeignSsh> {
     })
 }
 
-fn ssl(element: Node<'_, '_>) -> Option<ForeignSsl> {
+fn ssl(element: Node<'_, '_>, fields: &mut BTreeMap<String, String>) -> Option<ForeignSsl> {
     if !is_true(attribute(element, "SSL")) {
         return None;
     }
     let path = |name: &str| non_empty(attribute(element, name)).map(str::to_owned);
     Some(ForeignSsl {
-        mode: ssl_mode(attribute(element, "SSL_PGSSLMode")),
+        mode: ssl_mode(attribute(element, "SSL_PGSSLMode"), fields),
         ca_certificate_path: path("SSL_CACert"),
         client_certificate_path: path("SSL_ClientCert"),
         client_key_path: path("SSL_ClientKey"),
@@ -219,12 +217,16 @@ fn engine_name(raw: &str) -> String {
     }
 }
 
-fn ssl_mode(raw: &str) -> ForeignSslMode {
+fn ssl_mode(raw: &str, fields: &mut BTreeMap<String, String>) -> ForeignSslMode {
     match raw.to_uppercase().as_str() {
         "VERIFY-CA" => ForeignSslMode::VerifyCa,
         "VERIFY-FULL" => ForeignSslMode::VerifyIdentity,
         "PREFER" | "ALLOW" => ForeignSslMode::Preferred,
-        _ => ForeignSslMode::Required,
+        "" | "REQUIRE" | "DISABLE" => ForeignSslMode::Required,
+        _ => {
+            fields.insert(crate::TLS_SETTINGS_UNREAD.to_owned(), "true".to_owned());
+            ForeignSslMode::VerifyIdentity
+        }
     }
 }
 

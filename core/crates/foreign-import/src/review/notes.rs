@@ -14,8 +14,8 @@ pub enum RowNote {
     ClientCertificateMissing { path: String },
     ClientKeyMissing { path: String },
     TlsModeChanged { from: ForeignSslMode, to: TlsMode },
-    // The app saved TLS settings the importer cannot read, so the row starts unchecked.
-    TlsSettingsNotRead,
+    // The app saved TLS settings the importer cannot read, so the row starts unchecked with this mode.
+    TlsSettingsNotRead { mode: TlsMode },
     // The app's SSL setting reads off, but it or its driver encrypted the connection anyway.
     TlsFromDriverDefault { mode: ForeignSslMode },
     // The engine has no TLS, so the connection opens in the clear.
@@ -25,6 +25,7 @@ pub enum RowNote {
     // A file engine opens a local file, never through a tunnel.
     SshNotKept,
     SshKeyNotKept { path: String },
+    SshConfigFileNotKept { path: String },
     // The host or user cannot be written as one hop of the jump list.
     JumpHostNotKept { host: String },
     // A hop signs in through the SSH agent or the SSH config.

@@ -182,6 +182,8 @@ fn exhaustive_connection(connection: SavedConnection) {
         tls_mode_unsettled: _,
         ssh_profile_unlinked: _,
         recorded_database: _,
+        recorded_server: _,
+        recorded_type: _,
     } = device;
     let TlsConfig {
         mode: _,
@@ -197,6 +199,7 @@ fn exhaustive_connection(connection: SavedConnection) {
         replica_set: _,
         more_hosts: _,
         channel_binding: _,
+        oracle: _,
     } = options;
     if let Some(ssh) = ssh {
         exhaustive_ssh(ssh);
@@ -324,6 +327,8 @@ fn the_connection_table_names_every_member_the_store_holds() {
             "device.tls_mode_unsettled",
             "device.ssh_profile_unlinked",
             "device.recorded_database",
+            "device.recorded_server",
+            "device.recorded_type",
             "unknown",
         ])
     );

@@ -234,6 +234,31 @@ struct PaginationCoordinatorTests {
         #expect(try await pageRead(page).sql.contains("`id` > ?"))
     }
 
+    // Rows with one name come back in any order, so without the key each page repeats some and skips others.
+    @Test("Every page of a sort on another column breaks its ties by the key, which the header does not show")
+    func sortedPagesBreakTiesByTheKey() async throws {
+        let page = makeKeyedPage(page: 3)
+        let byName = SortState(columns: [SortColumn(columnIndex: 1, direction: .descending, columnName: "name")], source: .user)
+        page.coordinator.handleSortStateChanged(byName)
+        #expect(try await pageRead(page) == SentRead(
+            sql: "SELECT * FROM `users` ORDER BY `name` DESC, `id` DESC LIMIT 10 OFFSET 0", parameters: nil
+        ))
+        page.coordinator.goToNextPage()
+        #expect(try await pageRead(page, after: 1) == SentRead(
+            sql: "SELECT * FROM `users` ORDER BY `name` DESC, `id` DESC LIMIT 10 OFFSET 10", parameters: nil
+        ))
+        #expect(page.tabManager.tabs.first { $0.id == page.tabId }?.sortState == byName)
+    }
+
+    @Test("A key read before the table's definition changed no longer breaks ties")
+    func changedDefinitionDropsTheLoadedKey() throws {
+        let page = makeKeyedPage(page: 1)
+        let tab = try #require(page.tabManager.tabs.first { $0.id == page.tabId })
+        #expect(page.coordinator.tableQueryColumns(for: tab).primaryKeys == ["id"])
+        page.coordinator.tabSessionRegistry.recordChange(.init(extent: .definition, at: .now), for: page.tabId)
+        #expect(page.coordinator.tableQueryColumns(for: tab).primaryKeys.isEmpty)
+    }
+
     @Test("Previous page reads backward from the first row")
     func previousPageReadsBackward() async throws {
         let page = makeKeyedPage(page: 4)
@@ -343,6 +368,36 @@ struct PaginationCoordinatorTests {
         #expect(read.sql.hasSuffix("LIMIT 10 OFFSET 30"))
     }
 
+    @Test("A page with a FLOAT is read with an empty parameter list, which tells the MySQL driver to expect one")
+    func floatPageIsReadWithNoParameters() async throws {
+        let page = makeKeyedPage(page: 3, pageHasLanded: false, idType: .decimal(rawType: "FLOAT"))
+        page.coordinator.goToNextPage()
+        #expect(try await pageRead(page).parameters == [])
+    }
+
+    @Test("Columns nobody read yet may hold a FLOAT, so the page is not run twice to find out")
+    func unreadColumnsMayHoldAFloat() throws {
+        let page = makeKeyedPage(page: 3)
+        let tab = try #require(page.tabManager.tabs.first { $0.id == page.tabId })
+        #expect(!page.coordinator.tableReadExpectsFloats(for: tab, sql: tab.content.query))
+        page.coordinator.setActiveTableRows(TableRows.from(queryRows: [], columns: [], columnTypes: []), for: tab.id)
+        #expect(page.coordinator.tableReadExpectsFloats(for: tab, sql: tab.content.query))
+    }
+
+    @Test("A table keyed on a FLOAT loads its large values with the page, since the key read back alone is cut")
+    func floatKeyDefersNothing() throws {
+        let page = makeKeyedPage(page: 3)
+        let tab = try #require(page.tabManager.tabs.first { $0.id == page.tabId })
+        func plan(key: ColumnType) -> UnloadedValuePlan? {
+            page.coordinator.unloadedValuePlan(for: tab, schema: SchemaColumnStore.Entry(
+                columns: ["id", "body"], primaryKeys: ["id"],
+                columnTypes: ["id": key, "body": .blob(rawType: "LONGBLOB")]
+            ))
+        }
+        #expect(plan(key: .integer(rawType: "INT")) != nil)
+        #expect(plan(key: .decimal(rawType: "FLOAT")) == nil)
+    }
+
     @Test("A masked key keeps the offset, since its cells hold the mask's text")
     func maskedKeyKeepsTheOffset() async throws {
         let page = makeKeyedPage(page: 3, masksKey: true)
@@ -450,6 +505,13 @@ private final class PageRecordingDriver: DatabaseDriver, @unchecked Sendable {
         }
         let bound = parameters.map { values in values.map { ($0 as? TypedParameterValue)?.text ?? $0 as? String } }
         lock.withLock { recorded.append(SentRead(sql: query, parameters: bound)) }
+        // A count answered with the page's rows reads as a one-row table, which has no next page.
+        if query.hasPrefix("SELECT COUNT(") {
+            return QueryResult(
+                columns: ["count"], columnTypes: [.integer(rawType: nil)], rows: [[.text("100")]],
+                rowsAffected: 0, executionTime: 0, error: nil
+            )
+        }
         return QueryResult(
             columns: ["id", "name"],
             columnTypes: [.text(rawType: nil), .text(rawType: nil)],

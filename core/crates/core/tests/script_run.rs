@@ -9,16 +9,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio_util::sync::CancellationToken;
 
 use tablepro_core::column::{ColumnType, ResultColumn};
+use tablepro_core::plan::{ExplainPlanFormat, ExplainVariant};
 use tablepro_core::script_run::{
     AfterRun, BatchReporter, RUN_ROW_LIMIT, ReportFlow, RunBatch, ScriptBatchReport, ScriptEntry, ScriptResultStore,
-    ScriptRun, run_batches,
+    ScriptRun, SessionHold, run_batches,
 };
-use tablepro_core::sql_syntax::SqlGrammar;
 use tablepro_core::sql_syntax::script::text_offsets::CharCounter;
 use tablepro_core::sql_syntax::script::{LexicalSettings, ScriptPlan};
+use tablepro_core::sql_syntax::{SessionStateKind, SqlGrammar};
 use tablepro_core::value::Value;
 use tablepro_core::{
-    ByteLimit, DriverError, EditorSession, LossPhase, ResultBatch, ResultEvent, RowLimit, TransactionState, Truncation,
+    ByteLimit, DriverError, EditorSession, LossPhase, ResultBatch, ResultEvent, RowLimit, RunEnd, ServerDiagnostics,
+    TransactionState, Truncation,
 };
 use tablepro_test_support::{FakeEditorSession, FakeRun, Replies};
 
@@ -127,10 +129,12 @@ fn script(text: &str, grammar: SqlGrammar) -> ScriptRun {
     ScriptRun {
         batches,
         policy: built.batch_error_policy(),
+        grammar,
         statement_timeout: None,
         row_limit: RowLimit::EDITOR_DEFAULT,
         run_row_limit: RUN_ROW_LIMIT,
         byte_limit: ByteLimit::EDITOR_DEFAULT,
+        explain: None,
     }
 }
 
@@ -145,7 +149,15 @@ async fn run(editor: &Arc<FakeEditorSession>, spec: &ScriptRun, cancel: &Cancell
     let dyn_store: Arc<dyn ScriptResultStore> = store.clone();
     let editor_dyn: Arc<dyn EditorSession> = editor.clone();
     let mut reporter = Collect::default();
-    run_batches(&editor_dyn, spec, cancel, &dyn_store, &mut reporter, None).await;
+    run_batches(
+        &editor_dyn,
+        spec,
+        cancel,
+        &dyn_store,
+        &mut reporter,
+        SessionHold::default(),
+    )
+    .await;
     (Flat::of(&reporter.reports, spec.batches.len()), store)
 }
 
@@ -165,6 +177,51 @@ async fn pg_script_sends_one_statement_per_run() {
 
     assert_eq!(texts(&editor), ["SELECT 1", "SELECT 2", "SELECT 3"]);
     assert_eq!(log.entries.len(), 3);
+}
+
+const EXPLAIN: ExplainVariant = ExplainVariant::prefix("explain", "EXPLAIN", "EXPLAIN", ExplainPlanFormat::PLAIN_TEXT);
+
+fn refused_at(position: u32) -> Replies<FakeRun> {
+    let mut diagnostics = ServerDiagnostics::new(None, "relation \"boom\" does not exist");
+    diagnostics.position = Some(position);
+    let mut runs = Replies::default();
+    runs.always(FakeRun::failed(DriverError::Server(Box::new(diagnostics))));
+    runs
+}
+
+async fn explain_after_two_chars(runs: Replies<FakeRun>) -> (Vec<String>, Vec<ScriptEntry>) {
+    let editor = Arc::new(FakeEditorSession::new(runs));
+    let mut spec = script("  SELECT * FROM boom", SqlGrammar::PostgreSql);
+    spec.explain = Some(&EXPLAIN);
+    let (log, _) = run(&editor, &spec, &CancellationToken::new()).await;
+    (texts(&editor), log.entries)
+}
+
+#[tokio::test]
+async fn an_explained_batch_asks_for_the_plan_and_finds_its_error_in_the_buffer() {
+    let (sent, entries) = explain_after_two_chars(refused_at(23)).await;
+
+    assert_eq!(sent, ["EXPLAIN SELECT * FROM boom"]);
+    assert!(
+        matches!(
+            entries[..],
+            [ScriptEntry::Failed {
+                error_char: Some(16),
+                ..
+            }]
+        ),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_the_words_before_an_explained_statement_is_nowhere_in_the_buffer() {
+    let (_, entries) = explain_after_two_chars(refused_at(3)).await;
+
+    assert!(
+        matches!(entries[..], [ScriptEntry::Failed { error_char: None, .. }]),
+        "{entries:?}"
+    );
 }
 
 #[tokio::test]
@@ -366,7 +423,7 @@ async fn after_run(editor: &Arc<FakeEditorSession>, spec: &ScriptRun) -> (Vec<Sc
         &CancellationToken::new(),
         &store,
         &mut reporter,
-        Some(TransactionState::Idle),
+        TransactionState::Idle.into(),
     )
     .await;
     (reporter.reports, after)
@@ -396,7 +453,7 @@ async fn only_the_last_statement_lets_the_driver_ask_where_the_session_stands() 
             Some(TransactionState::InTransaction)
         ]
     );
-    assert_eq!(after.transaction, Some(TransactionState::InTransaction));
+    assert_eq!(after.held.transaction, Some(TransactionState::InTransaction));
     assert_eq!(editor.transaction_asks(), 0);
 }
 
@@ -419,7 +476,114 @@ async fn a_script_stopped_early_asks_once_where_it_left_the_session() {
 
     assert_eq!(editor.script_continues(), [true, true]);
     assert_eq!(editor.transaction_asks(), 1);
-    assert_eq!(after.transaction, Some(TransactionState::Failed));
+    assert_eq!(after.held.transaction, Some(TransactionState::Failed));
+}
+
+async fn run_holding(runs: Replies<FakeRun>, spec: &ScriptRun, held: SessionHold) -> (Vec<ScriptEntry>, AfterRun) {
+    let editor: Arc<dyn EditorSession> = Arc::new(FakeEditorSession::new(runs));
+    let store: Arc<dyn ScriptResultStore> = Arc::new(TestStore::default());
+    let mut reporter = Collect::default();
+    let after = run_batches(&editor, spec, &CancellationToken::new(), &store, &mut reporter, held).await;
+    let entries = reporter.reports.into_iter().flat_map(|report| report.entries);
+    (entries.collect(), after)
+}
+
+fn settings_held() -> SessionHold {
+    SessionHold {
+        transaction: Some(TransactionState::Idle),
+        state: [SessionStateKind::SessionSettings].into(),
+    }
+}
+
+#[tokio::test]
+async fn a_run_says_what_it_left_on_the_session() {
+    let discard = script("DISCARD ALL", SqlGrammar::PostgreSql);
+    let (_, cleared) = run_holding(answering(), &discard, settings_held()).await;
+    assert!(cleared.held.state.is_empty());
+
+    for end in [
+        RunEnd::Failed(DriverError::server("cannot run inside a transaction block")),
+        RunEnd::Cancelled,
+    ] {
+        let mut runs = Replies::default();
+        runs.always(FakeRun {
+            end: Ok(end),
+            ..FakeRun::completed(Vec::new())
+        });
+        let (entries, kept) = run_holding(runs, &discard, settings_held()).await;
+        assert_eq!(kept.held.state, settings_held().state, "{entries:?} cleared the state");
+    }
+}
+
+#[tokio::test]
+async fn a_statement_the_server_never_got_leaves_nothing() {
+    let mut busy = Replies::default();
+    busy.always(FakeRun::session_error(DriverError::EditorSessionBusy));
+    let mut spec = script("SET search_path = staging", SqlGrammar::PostgreSql);
+    let (_, after) = run_holding(busy, &spec, SessionHold::default()).await;
+    assert!(after.held.state.is_empty());
+
+    spec.batches[0].refused = true;
+    let (_, after) = run_holding(answering(), &spec, SessionHold::default()).await;
+    assert!(after.held.state.is_empty());
+}
+
+#[tokio::test]
+async fn a_loss_is_told_by_an_error_and_not_by_a_timeout() {
+    let spec = script("SELECT 1", SqlGrammar::PostgreSql);
+    let mut lost = Replies::default();
+    lost.always(FakeRun::session_error(DriverError::ConnectionLost {
+        during: LossPhase::Statement,
+    }));
+    let (entries, after) = run_holding(lost, &spec, settings_held()).await;
+    assert!(
+        matches!(&entries[..], [ScriptEntry::Failed { lost: true, session_state, .. }] if *session_state == settings_held().state),
+        "{entries:?}"
+    );
+    assert!(after.loss_told);
+
+    let mut unanswered = Replies::default();
+    unanswered.always(
+        FakeRun {
+            end: Ok(RunEnd::TimedOut {
+                server_cancelled: false,
+            }),
+            ..FakeRun::completed(Vec::new())
+        }
+        .losing_the_session(),
+    );
+    let (_, after) = run_holding(unanswered, &spec, settings_held()).await;
+    assert!(!after.loss_told);
+    assert_eq!(after.held, settings_held());
+}
+
+#[tokio::test]
+async fn a_loss_says_whether_what_was_sent_may_have_lasted() {
+    let dropped = || {
+        FakeRun::session_error(DriverError::ConnectionLost {
+            during: LossPhase::Statement,
+        })
+    };
+    let refused = || FakeRun {
+        end: Ok(RunEnd::Failed(DriverError::server("terminating connection"))),
+        ..FakeRun::completed(Vec::new())
+    };
+    let open = || SessionHold::from(TransactionState::InTransaction);
+    for (sql, held, reply, unknown) in [
+        ("COMMIT", open(), dropped(), true),
+        ("UPDATE t SET a = 1", open(), dropped(), false),
+        ("UPDATE t SET a = 1", SessionHold::default(), dropped(), true),
+        ("SELECT 1", SessionHold::default(), dropped(), false),
+        ("COMMIT", open(), refused().losing_the_session(), false),
+    ] {
+        let mut runs = Replies::default();
+        runs.always(reply);
+        let (entries, _) = run_holding(runs, &script(sql, SqlGrammar::PostgreSql), held).await;
+        assert!(
+            matches!(entries[..], [ScriptEntry::Failed { lost: true, outcome_unknown, .. }] if outcome_unknown == unknown),
+            "{sql}: {entries:?}"
+        );
+    }
 }
 
 struct StopAfterFirst {
@@ -453,7 +617,7 @@ async fn a_stop_between_two_runs_of_a_go_batch_says_the_batch_stopped() {
         &cancel,
         &store,
         &mut reporter,
-        None,
+        SessionHold::default(),
     )
     .await;
 

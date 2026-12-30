@@ -7,11 +7,14 @@ public enum FormField
 {
     Host,
     Port,
+    Database,
     File,
     SshHost,
     SshPort,
     SshKey,
     JumpHosts,
+    CaFile,
+    ClientCertificate,
     ClientKey,
     Timeout,
     ConnectTimeout,
@@ -23,6 +26,9 @@ public enum FieldProblem
     NotANumber,
     OutOfRange,
     NotAbsolute,
+
+    // A path with a lone surrogate, which the core cannot be handed (Utf8Text).
+    NotText,
 
     // The core refused the text, as a connect would.
     Invalid,
@@ -55,6 +61,13 @@ public sealed class ConnectionDraft
 
     public bool IsFileEngine { get; set; }
 
+    // The file engines the form has a key field for.
+    public bool OpensEncryptedFiles { get; set; }
+
+    public bool DatabaseRequired { get; set; }
+
+    public bool OffersOracleLogin { get; set; }
+
     public bool SupportsClientIdentity { get; set; }
 
     public ServerNameOverride ServerNameOverride { get; set; } = ServerNameOverride.Unsupported;
@@ -80,11 +93,17 @@ public sealed class ConnectionDraft
         }
     } = string.Empty;
 
+    // For Oracle, whether the database is a SID rather than a service name.
+    public bool NamesSid { get; set; }
+
+    public OracleRole OracleRole { get; set; } = OracleRole.Normal;
+    public OracleEncryption OracleEncryption { get; set; } = OracleEncryption.Accepted;
+
     public string UserName { get; set; } = string.Empty;
 
     public bool IntegratedAuth { get; set; }
 
-    // Left empty while editing, the stored password stays.
+    // Left empty while editing, the stored password stays. For an engine that encrypts its files, the key.
     public string Password { get; set; } = string.Empty;
 
     public bool UseSsh { get; set; }
@@ -157,6 +176,9 @@ public sealed class ConnectionDraft
 
     public bool IsNew => Id is null;
 
+    // The saved connection signed in to SSH with a password, which a save keeps while the field is empty.
+    public bool KeepsSshPassword => _savedSsh is { Auth: SshAuthMethod.Password };
+
     public bool VerifiesCertificate => TlsMode is TlsMode.VerifyCa or TlsMode.VerifyFull or TlsMode.Strict;
 
     public bool UsesClientIdentity => SupportsClientIdentity && TlsMode != TlsMode.Disable;
@@ -176,6 +198,9 @@ public sealed class ConnectionDraft
         {
             EngineId = engine.Id,
             IsFileEngine = engine.DefaultPort is null,
+            OpensEncryptedFiles = engine.OpensEncryptedFiles,
+            DatabaseRequired = engine.DatabaseRequired,
+            OffersOracleLogin = engine.OffersOracleLogin,
             SupportsClientIdentity = engine.SupportsClientIdentity,
             ServerNameOverride = engine.ServerNameOverride,
             OffersFileAccess = engine.OffersFileAccess,
@@ -213,6 +238,9 @@ public sealed class ConnectionDraft
             Id = connection.Id,
             EngineId = connection.EngineId,
             IsFileEngine = engine.DefaultPort is null,
+            OpensEncryptedFiles = engine.OpensEncryptedFiles,
+            DatabaseRequired = engine.DatabaseRequired,
+            OffersOracleLogin = engine.OffersOracleLogin,
             SupportsClientIdentity = engine.SupportsClientIdentity,
             ServerNameOverride = engine.ServerNameOverride,
             OffersFileAccess = engine.OffersFileAccess,
@@ -220,6 +248,9 @@ public sealed class ConnectionDraft
             Host = connection.Host,
             Port = connection.Port > 0 ? connection.Port.ToString(CultureInfo.InvariantCulture) : string.Empty,
             Database = connection.Database,
+            NamesSid = connection.Oracle?.NamesSid ?? false,
+            OracleRole = connection.Oracle?.Role ?? OracleRole.Normal,
+            OracleEncryption = connection.Oracle?.Encryption ?? OracleEncryption.Accepted,
             AllowsFileAccess = connection.AllowsFileAccess ?? false,
             UserName = connection.UserName,
             IntegratedAuth = connection.IntegratedAuth,
@@ -259,6 +290,9 @@ public sealed class ConnectionDraft
         ArgumentNullException.ThrowIfNull(engine);
         EngineId = url.EngineId;
         IsFileEngine = engine.DefaultPort is null;
+        OpensEncryptedFiles = engine.OpensEncryptedFiles;
+        DatabaseRequired = engine.DatabaseRequired;
+        OffersOracleLogin = engine.OffersOracleLogin;
         SupportsClientIdentity = engine.SupportsClientIdentity;
         ServerNameOverride = engine.ServerNameOverride;
         OffersFileAccess = engine.OffersFileAccess;
@@ -266,7 +300,9 @@ public sealed class ConnectionDraft
         Port = (url.Port ?? engine.DefaultPort)?.ToString(CultureInfo.InvariantCulture) ?? string.Empty;
         UserName = url.UserName;
         Password = url.Password ?? Password;
+        // A URL names a service.
         Database = url.Database;
+        NamesSid = false;
         // A mode the engine lacks, such as sslmode=prefer on SQL Server, leaves the engine's default.
         if (url.TlsMode is { } mode && engine.SupportedTlsModes.Contains(mode))
         {
@@ -311,6 +347,10 @@ public sealed class ConnectionDraft
             {
                 errors.Add(new FieldError(FormField.File, FieldProblem.Required));
             }
+            else if (!Utf8Text.CanEncode(Database))
+            {
+                errors.Add(new FieldError(FormField.File, FieldProblem.NotText));
+            }
             else if (!System.IO.Path.IsPathFullyQualified(Database))
             {
                 errors.Add(new FieldError(FormField.File, FieldProblem.NotAbsolute));
@@ -326,6 +366,11 @@ public sealed class ConnectionDraft
         }
 
         CheckPort(errors, FormField.Port, Port, required: true);
+        if (DatabaseRequired && string.IsNullOrWhiteSpace(Database))
+        {
+            errors.Add(new FieldError(FormField.Database, FieldProblem.Required));
+        }
+
         if (UseSsh)
         {
             if (string.IsNullOrWhiteSpace(SshHost))
@@ -338,16 +383,49 @@ public sealed class ConnectionDraft
             {
                 errors.Add(new FieldError(FormField.SshKey, FieldProblem.Required));
             }
+            else if (SshAuth == SshAuthMethod.PrivateKey)
+            {
+                CheckText(errors, FormField.SshKey, SshKeyPath);
+            }
+        }
+
+        if (VerifiesCertificate)
+        {
+            CheckText(errors, FormField.CaFile, CaFile);
         }
 
         if (UsesClientIdentity && (string.IsNullOrWhiteSpace(ClientCertificate) != string.IsNullOrWhiteSpace(ClientKey)))
         {
             errors.Add(new FieldError(FormField.ClientKey, FieldProblem.Required));
         }
+        else if (UsesClientIdentity)
+        {
+            CheckText(errors, FormField.ClientCertificate, ClientCertificate);
+            CheckText(errors, FormField.ClientKey, ClientKey);
+        }
 
         CheckTimeouts(errors);
         return errors;
     }
+
+    // Whether the two hold the same text and choices, so that closing one opened as the other loses nothing. The group
+    // is left out: the form lists the groups after it opens.
+    public bool HoldsTheSameAs(ConnectionDraft other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return Enumerable.SequenceEqual(Held(), other.Held());
+    }
+
+    private object?[] Held() =>
+    [
+        Name, Host, Port, Database, NamesSid, OracleRole, OracleEncryption, UserName, IntegratedAuth, Password,
+        UseSsh, SshHost, SshPort, SshUserName, SshAuth, SshKeyPath, SshPassword, JumpHosts,
+        TlsMode, CaFile, ServerName, ClientCertificate, ClientKey,
+        SafeMode, AiPolicy, ExternalAccess, LocalOnly, AllowsFileAccess, Timeout, ConnectTimeout, Color,
+    ];
+
+    // The name a save gives the connection.
+    public string SavedName => string.IsNullOrWhiteSpace(Name) ? SuggestedName() : Name.Trim();
 
     public string SuggestedName()
     {
@@ -365,7 +443,7 @@ public sealed class ConnectionDraft
     // Call after Validate found nothing.
     public SavedConnection ToConnection()
     {
-        var name = string.IsNullOrWhiteSpace(Name) ? SuggestedName() : Name.Trim();
+        var name = SavedName;
         if (IsFileEngine)
         {
             return new SavedConnection(
@@ -419,6 +497,7 @@ public sealed class ConnectionDraft
             ProjectId = ProjectId,
             LocalOnly = ChosenLocalOnly(),
             ConnectTimeoutSeconds = Seconds(ConnectTimeout),
+            Oracle = OffersOracleLogin ? new OracleLogin(NamesSid, OracleRole, OracleEncryption) : null,
         };
     }
 
@@ -465,12 +544,15 @@ public sealed class ConnectionDraft
         } != before;
     }
 
+    // The key the form gives a file: null when none was typed, which keeps a stored one, or when the engine takes none.
+    public string? Key => OpensEncryptedFiles && Password.Length > 0 ? Password : null;
+
     // A new connection saves even an empty password, for a server that takes none; an edit keeps the stored one.
     public ConnectionSecrets Secrets()
     {
         if (IsFileEngine)
         {
-            return ConnectionSecrets.None;
+            return new ConnectionSecrets(Key);
         }
 
         var password = !IntegratedAuth && (IsNew || Password.Length > 0) ? Password : null;
@@ -490,6 +572,15 @@ public sealed class ConnectionDraft
         }
 
         return Blank(JumpHosts) is { } list ? [list] : [];
+    }
+
+    // A file the core reads by a name it cannot be handed would be another file (Utf8Text).
+    private static void CheckText(List<FieldError> errors, FormField field, string path)
+    {
+        if (!Utf8Text.CanEncode(path))
+        {
+            errors.Add(new FieldError(field, FieldProblem.NotText));
+        }
     }
 
     private static void CheckPort(List<FieldError> errors, FormField field, string text, bool required)

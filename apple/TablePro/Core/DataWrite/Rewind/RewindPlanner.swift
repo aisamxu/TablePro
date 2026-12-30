@@ -85,12 +85,13 @@ struct RewindPlanner {
             }
         }
 
-        let inverse = try statements(for: restorable)
+        let (inverse, historyStatements) = try statements(for: restorable)
         return RewindPlan(
             record: record,
             rows: rows,
             statements: inverse.statements,
             lookups: inverse.lookups,
+            historyStatements: historyStatements,
             prologue: inverse.prologue,
             epilogue: inverse.epilogue
         )
@@ -211,57 +212,33 @@ struct RewindPlanner {
         return byLocator
     }
 
-    /// One query for a single-column key, one per row for a composite one.
-    ///
-    /// `OR` over equality conditions is the only shape every engine's filter builder can express,
-    /// and a composite key needs `AND` within a row, which the builder applies to the whole query.
-    ///
-    /// The recorded columns are projected by name rather than left to `SELECT *`, so a row read
-    /// back here lines up with the images stored beside it whatever the table has done since.
+    // The recorded columns are projected by name rather than left to `SELECT *`, so a row read back here lines up with
+    // the images stored beside it whatever the table has done since.
     private func readQueries(for operations: [RowWriteOperation]) -> [String] {
         guard let first = operations.first else { return [] }
-        let columns = first.columns
-        let keyColumns = first.primaryKeyColumns
-        guard !keyColumns.isEmpty else { return [] }
-
-        if keyColumns.count == 1, let keyColumn = keyColumns.first {
-            let filters = operations.flatMap { operation in
-                readImages(of: operation).compactMap { image -> TableFilter? in
-                    guard let value = keyValue(in: image, of: operation, column: keyColumn) else { return nil }
-                    return TableFilter(columnName: keyColumn, filterOperator: .equal, value: value)
-                }
-            }
-            guard !filters.isEmpty,
-                  let query = queryBuilder.buildFilteredQuery(
-                      tableName: record.target.table,
-                      schemaName: record.target.schema,
-                      filters: filters,
-                      logicMode: .or,
-                      columns: columns,
-                      selectColumns: columns,
-                      limit: filters.count
-                  ) else { return [] }
-            return [query]
+        guard !first.primaryKeyColumns.isEmpty else { return [] }
+        let keys = operations.flatMap { operation in
+            readImages(of: operation).compactMap { keyFilters(in: $0, of: operation) }
         }
+        return keyQuery.queries(keys: keys, columns: first.columns)
+    }
 
-        return operations.flatMap { operation in
-            readImages(of: operation).compactMap { image -> String? in
-                let filters = keyColumns.compactMap { column -> TableFilter? in
-                    guard let value = keyValue(in: image, of: operation, column: column) else { return nil }
-                    return TableFilter(columnName: column, filterOperator: .equal, value: value)
-                }
-                guard filters.count == keyColumns.count else { return nil }
-                return queryBuilder.buildFilteredQuery(
-                    tableName: record.target.table,
-                    schemaName: record.target.schema,
-                    filters: filters,
-                    logicMode: .and,
-                    columns: columns,
-                    selectColumns: columns,
-                    limit: 1
-                )
-            }
+    private var keyQuery: RewindKeyQuery {
+        RewindKeyQuery(
+            target: record.target, databaseType: record.databaseType,
+            columnTypeNames: record.columnTypeNames ?? [:], queryBuilder: queryBuilder
+        )
+    }
+
+    // One filter per key column, or nil when a key value has no text form.
+    private func keyFilters(in image: [PluginCellValue], of operation: RowWriteOperation) -> [TableFilter]? {
+        let filters = operation.primaryKeyColumns.compactMap { column -> TableFilter? in
+            guard let value = keyValue(in: image, of: operation, column: column),
+                  let matched = factory.rowMatchPolicy.matchedValue(.text(value), for: column).asText
+            else { return nil }
+            return TableFilter(columnName: column, filterOperator: .equal, value: matched)
         }
+        return filters.isEmpty || filters.count != operation.primaryKeyColumns.count ? nil : filters
     }
 
     // MARK: - Statements
@@ -290,8 +267,11 @@ struct RewindPlanner {
         }.map(\.entry)
     }
 
-    private func statements(for operations: [RowWriteOperation]) throws -> RestoreStatements {
+    private func statements(
+        for operations: [RowWriteOperation]
+    ) throws -> (inverse: RestoreStatements, history: [String]) {
         var statements: [ParameterizedStatement] = []
+        var history: [String] = []
         var lookups: [RowLookup?] = []
         var prologue: [String] = []
         var epilogue: [String] = []
@@ -305,6 +285,7 @@ struct RewindPlanner {
                 inverse = try inverseStatements(for: operation)
             }
             statements.append(contentsOf: inverse.statements)
+            history.append(contentsOf: inverse.statements.map { historyText(of: $0, restoring: operation) })
             // The operation's first statement to run finds the row as the save left it, so it is the one checked.
             if checked.insert(entry.operation).inserted, let lookup = heldRowLookup(for: operation, inverse) {
                 lookups.append(lookup)
@@ -314,7 +295,17 @@ struct RewindPlanner {
             prologue.append(contentsOf: inverse.prologue.filter { !prologue.contains($0) })
             epilogue.append(contentsOf: inverse.epilogue.filter { !epilogue.contains($0) })
         }
-        return RestoreStatements(statements: statements, lookups: lookups, prologue: prologue, epilogue: epilogue)
+        let inverse = RestoreStatements(statements: statements, lookups: lookups, prologue: prologue, epilogue: epilogue)
+        return (inverse, history)
+    }
+
+    // A value written as the type it held is part of the SQL, while history holds every other value as a parameter.
+    private func historyText(of statement: ParameterizedStatement, restoring operation: RowWriteOperation) -> String {
+        (operation.valueTypes ?? [:]).reduce(statement.sql) { sql, typed in
+            guard let value = operation.preImage?[safe: typed.key],
+                  let literal = factory.pluginDriver?.literal(for: value, valueType: typed.value) else { return sql }
+            return sql.replacingOccurrences(of: literal, with: "?")
+        }
     }
 
     // A statement with no lookup of its own finds the row by its key alone, so the sheet's check runs again inside the
@@ -332,26 +323,16 @@ struct RewindPlanner {
             guard let index = operation.columns.firstIndex(of: column), index < image.count else { return nil }
             held[index] = image[index]
         }
-        return RowLookup(
+        var lookup = RowLookup(
             query: ParameterizedStatement(sql: query, parameters: []), rowCount: 1, pinsRows: false, heldValues: held
         )
+        lookup.heldTypeNames = Array((record.columnTypeNames ?? [:]).values)
+        return lookup
     }
 
     private func keyedRead(of image: [PluginCellValue], for operation: RowWriteOperation) -> String? {
-        let filters = operation.primaryKeyColumns.compactMap { column -> TableFilter? in
-            guard let value = keyValue(in: image, of: operation, column: column) else { return nil }
-            return TableFilter(columnName: column, filterOperator: .equal, value: value)
-        }
-        guard !filters.isEmpty, filters.count == operation.primaryKeyColumns.count else { return nil }
-        return queryBuilder.buildFilteredQuery(
-            tableName: record.target.table,
-            schemaName: record.target.schema,
-            filters: filters,
-            logicMode: .and,
-            columns: operation.columns,
-            selectColumns: operation.columns,
-            limit: 1
-        )
+        keyFilters(in: image, of: operation)
+            .flatMap { keyQuery.query($0, logicMode: .and, columns: operation.columns, limit: 1) }
     }
 
     // Sets the step's columns back, keyed on the row as that step left it.
@@ -371,12 +352,12 @@ struct RewindPlanner {
             )
         }
         guard !cellChanges.isEmpty else { return RestoreStatements(statements: []) }
-        return try factory.lookedUpStatements(
-            for: [RowChange(
-                rowID: .existing(0), type: .update, cellChanges: cellChanges,
-                originalRow: image.after, absentColumns: image.absentAfter
-            )]
+        var change = RowChange(
+            rowID: .existing(0), type: .update, cellChanges: cellChanges,
+            originalRow: image.after, absentColumns: image.absentAfter
         )
+        change.valueTypes = operation.valueTypes ?? [:]
+        return try factory.lookedUpStatements(for: [change])
     }
 
     private func inverseStatements(for operation: RowWriteOperation) throws -> RestoreStatements {
@@ -400,15 +381,18 @@ struct RewindPlanner {
                 )
             }
             guard !cellChanges.isEmpty else { return RestoreStatements(statements: []) }
-            return try factory.lookedUpStatements(
-                for: [RowChange(
-                    rowID: .existing(0), type: .update, cellChanges: cellChanges,
-                    originalRow: postImage, absentColumns: absentAfter
-                )]
+            var change = RowChange(
+                rowID: .existing(0), type: .update, cellChanges: cellChanges,
+                originalRow: postImage, absentColumns: absentAfter
             )
+            change.valueTypes = operation.valueTypes ?? [:]
+            return try factory.lookedUpStatements(for: [change])
         case .delete:
             guard let preImage = operation.preImage else { return RestoreStatements(statements: []) }
-            return try factory.restoreStatements(rows: [preImage], absentCells: [0: operation.absentColumnsBeforeWrite])
+            return try factory.restoreStatements(
+                rows: [preImage], absentCells: [0: operation.absentColumnsBeforeWrite],
+                valueTypes: [0: operation.valueTypes ?? [:]]
+            )
         case .insert:
             guard let postImage = operation.postImage else { return RestoreStatements(statements: []) }
             return try factory.lookedUpStatements(

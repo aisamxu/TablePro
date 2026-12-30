@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.XamlTypeInfo;
+using TablePro.Graphics;
 using Windows.Graphics;
 
 namespace TablePro.Testing;
@@ -17,8 +18,11 @@ internal static class WinUiApp
 
     public static Window Window { get; private set; } = null!;
 
-    // An exception XAML raised on the UI thread during the test, which would otherwise end the process.
-    public static Exception? Unhandled { get; set; }
+    // What XAML raised on the UI thread during the test, which would otherwise end the process.
+    public static List<string> Unhandled { get; } = [];
+
+    // Where the first exception of a test leaves a minidump; none is written with no folder.
+    public static string? DumpFolder { get; set; } = Environment.GetEnvironmentVariable("TABLEPRO_CRASH_DUMPS");
 
     public static async Task RunAsync(Func<Task> body)
     {
@@ -31,11 +35,12 @@ internal static class WinUiApp
         {
             try
             {
-                Unhandled = null;
+                Unhandled.Clear();
                 await body();
-                if (Unhandled is { } error)
+                if (Unhandled.Count > 0)
                 {
-                    throw new InvalidOperationException("XAML raised an unhandled exception", error);
+                    throw new InvalidOperationException(
+                        $"XAML raised unhandled exceptions: {Unhandled.Count}\n{string.Join("\n\n", Unhandled)}");
                 }
                 done.SetResult();
             }
@@ -73,6 +78,7 @@ internal static class WinUiApp
                 Application.Start(callback =>
                 {
                     var queue = DispatcherQueue.GetForCurrentThread();
+                    queue.WatchShutdown();
                     SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
                     _ = new TestApp(window =>
                     {
@@ -127,7 +133,12 @@ internal sealed partial class TestApp : Application, IXamlMetadataProvider
         UnhandledException += (_, e) =>
         {
             e.Handled = true;
-            WinUiApp.Unhandled ??= e.Exception;
+            // The managed stack below ends at the message loop when WinUI raises the exception in native code.
+            var dump = WinUiApp.Unhandled.Count == 0 ? CrashDump.Write(WinUiApp.DumpFolder) : null;
+            // An exception from XAML itself has no stack of its own; this one says what ran when XAML raised it.
+            WinUiApp.Unhandled.Add(
+                $"{e.Message}\n0x{e.Exception.HResult:X8} {e.Exception}\nRaised at:\n{Environment.StackTrace}"
+                + (dump is null ? string.Empty : $"\n{dump}"));
         };
     }
 

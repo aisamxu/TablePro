@@ -24,6 +24,9 @@ internal static partial class Mapping
             ? new HostKeyFailure(key.Host, key.Algorithm, key.Fingerprint, key.KnownHosts, key.Line, key.TrustAllowed)
             : null)
     {
+        Redirect = info.Redirect is { } target
+            ? target.Host.Contains(':') ? $"[{target.Host}]:{target.Port}" : $"{target.Host}:{target.Port}"
+            : null,
         TlsFailure = info.TlsFailure is { } failure ? TlsFailureKind(failure) : null,
         Ai = info.Ai is { } ai ? Failure(ai) : null,
         Sync = Failure(info.Sync),
@@ -84,7 +87,20 @@ internal static partial class Mapping
         SupportsIntegratedAuth = driver.SupportsIntegratedAuth,
         SupportsClientIdentity = driver.SupportsClientIdentity,
         OffersFileAccess = driver.OffersFileAccess,
+        OpensEncryptedFiles = driver.Endpoint is Native.EndpointInfo.File { OpensEncryptedFiles: true },
+        DatabaseRequired = driver.DatabaseRequired,
+        OffersOracleLogin = driver.OffersOracleLogin,
     };
+
+    public static IReadOnlyList<ConnectionWarning> Warnings(Native.ConnectionWarningTag[] warnings) =>
+        [.. warnings.Select<Native.ConnectionWarningTag, ConnectionWarning>(warning => warning switch
+        {
+            Native.ConnectionWarningTag.EncryptionKeyNotUsed => new ConnectionWarning.EncryptionKeyNotUsed(),
+            Native.ConnectionWarningTag.TlsNotUsed => new ConnectionWarning.TlsNotUsed(),
+            Native.ConnectionWarningTag.PasswordExpires expires =>
+                new ConnectionWarning.PasswordExpires(expires.Days is { } days ? checked((int)days) : null),
+            _ => throw new ArgumentOutOfRangeException(nameof(warnings), warning, "A warning the core does not know."),
+        })];
 
     public static SchemaEntry Schema(Native.SchemaEntry schema) =>
         new(schema.Name, schema.IsDefault, schema.IsSystem);
@@ -491,7 +507,24 @@ internal static partial class Mapping
         LocalOnly: connection.LocalOnly,
         ConnectTimeoutSecs: connection.ConnectTimeoutSeconds is { } connect ? checked((uint)connect) : null,
         AllowsFileAccess: connection.AllowsFileAccess,
-        EditedFrom: connection.EditedFrom);
+        EditedFrom: connection.EditedFrom,
+        Oracle: connection.Oracle is { } oracle
+            ? new Native.OracleLoginRecord(
+                oracle.NamesSid,
+                oracle.Role switch
+                {
+                    OracleRole.SysDba => Native.OracleRoleTag.SysDba,
+                    OracleRole.SysOper => Native.OracleRoleTag.SysOper,
+                    _ => Native.OracleRoleTag.Normal,
+                },
+                oracle.Encryption switch
+                {
+                    OracleEncryption.Requested => Native.OracleEncryptionTag.Requested,
+                    OracleEncryption.Required => Native.OracleEncryptionTag.Required,
+                    OracleEncryption.Rejected => Native.OracleEncryptionTag.Rejected,
+                    _ => Native.OracleEncryptionTag.Accepted,
+                })
+            : null);
 
     public static SavedConnection Connection(Native.ConnectionRecord record) => new(
         Guid.Parse(record.Id),
@@ -537,6 +570,23 @@ internal static partial class Mapping
         ProjectId = record.ProjectId is { } project ? Guid.Parse(project) : null,
         ConnectTimeoutSeconds = record.ConnectTimeoutSecs is { } connect ? checked((int)connect) : null,
         AllowsFileAccess = record.AllowsFileAccess,
+        Oracle = record.Oracle is { } oracle
+            ? new OracleLogin(
+                oracle.NamesSid,
+                oracle.Role switch
+                {
+                    Native.OracleRoleTag.SysDba => OracleRole.SysDba,
+                    Native.OracleRoleTag.SysOper => OracleRole.SysOper,
+                    _ => OracleRole.Normal,
+                },
+                oracle.Encryption switch
+                {
+                    Native.OracleEncryptionTag.Requested => OracleEncryption.Requested,
+                    Native.OracleEncryptionTag.Required => OracleEncryption.Required,
+                    Native.OracleEncryptionTag.Rejected => OracleEncryption.Rejected,
+                    _ => OracleEncryption.Accepted,
+                })
+            : null,
     };
 
     public static ConnectionGroup Group(Native.GroupRecord group) => new(
@@ -635,6 +685,8 @@ internal static partial class Mapping
     public static Native.CellEdit Edit(CellEdit edit) => edit switch
     {
         CellEdit.Text text => new Native.CellEdit.Text(text.Value),
+        CellEdit.Float number => new Native.CellEdit.Float(number.Value),
+        CellEdit.Toggle flag => new Native.CellEdit.Toggle(flag.Value),
         CellEdit.Null => new Native.CellEdit.Null(),
         _ => new Native.CellEdit.Default(),
     };
@@ -642,6 +694,8 @@ internal static partial class Mapping
     public static CellEdit Edit(Native.CellEdit edit) => edit switch
     {
         Native.CellEdit.Text text => new CellEdit.Text(text.TextValue),
+        Native.CellEdit.Float number => new CellEdit.Float(number.Value),
+        Native.CellEdit.Toggle flag => new CellEdit.Toggle(flag.Value),
         Native.CellEdit.Null => CellEdit.Null.Instance,
         _ => CellEdit.ServerDefault.Instance,
     };

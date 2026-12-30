@@ -116,13 +116,13 @@ extension DataGridViewController {
         if commands.canCopyAsInsert(scope) {
             submenu.addItem(.separator())
             submenu.addItem(menuItem(
-                String(localized: "INSERT Statement(s)"),
+                String(localized: "INSERT Statements"),
                 #selector(GridCopyCommandResponding.copyRowsAsInsertStatements(_:)),
                 context
             ))
             if commands.canCopyAsUpdate(scope) {
                 submenu.addItem(menuItem(
-                    String(localized: "UPDATE Statement(s)"),
+                    String(localized: "UPDATE Statements"),
                     #selector(GridCopyCommandResponding.copyRowsAsUpdateStatements(_:)),
                     context
                 ))
@@ -157,10 +157,11 @@ extension DataGridViewController {
         let commands = gridCommands
         let rows = model.rows
         guard let info = rows.columnForeignKeys[cell.column.name], let row = rows.row(withID: cell.rowID),
+              let reference = rows.foreignKeyReference(ofColumn: cell.column.name, in: row),
               cell.column.dataIndex < row.values.count else { return [] }
-        let hasValue = row.values[cell.column.dataIndex].asText?.isEmpty == false
-        let canChoose = commands.typingCanEdit(cell)
-            && !ForeignKeyConstraintSpan.isMultiColumn(info, among: rows.columnForeignKeys)
+        let hasValue = row.values[cell.column.dataIndex].asText?.isEmpty == false && reference.nullSibling == nil
+        // The picker writes one column of the key.
+        let canChoose = commands.typingCanEdit(cell) && info.siblings.isEmpty
         var items: [NSMenuItem] = []
         if canChoose {
             items.append(menuItem(
@@ -176,12 +177,12 @@ extension DataGridViewController {
             context
         ))
         items.append(menuItem(
-            String(format: String(localized: "Open %@"), info.referencedTable),
-            #selector(openForeignKeyFromMenu(_:)),
+            String(localized: "Go to Referenced Row"),
+            #selector(goToReferencedRow(_:)),
             context
         ))
         items.append(menuItem(
-            String(format: String(localized: "Open %@ in New Tab"), info.referencedTable),
+            String(localized: "Go to Referenced Row in New Tab"),
             #selector(openForeignKeyInNewTabFromMenu(_:)),
             context
         ))
@@ -241,7 +242,7 @@ extension DataGridViewController {
             items.append(menuItem(String(localized: "Share Result…"), #selector(shareResultFromMenu(_:)), context))
         }
         if gridCommands.offers(.clearResults) {
-            items.append(menuItem(String(localized: "Clear Results"), #selector(clearResultsFromMenu(_:)), context))
+            items.append(menuItem(String(localized: "Close All Results"), #selector(clearResultsFromMenu(_:)), context))
         }
         return items
     }
@@ -269,7 +270,6 @@ extension DataGridViewController {
         #selector(DataGridViewController.openValueEditorFromMenu(_:)),
         #selector(DataGridViewController.chooseForeignKeyRowFromMenu(_:)),
         #selector(DataGridViewController.previewForeignKeyFromMenu(_:)),
-        #selector(DataGridViewController.openForeignKeyFromMenu(_:)),
         #selector(DataGridViewController.openForeignKeyInNewTabFromMenu(_:)),
         #selector(DataGridViewController.applySetValueFromMenu(_:)),
         #selector(DataGridViewController.removeFieldFromMenu(_:)),
@@ -343,7 +343,8 @@ extension DataGridViewController {
         toggleForeignKeyPreview()
     }
 
-    @objc func openForeignKeyFromMenu(_ sender: Any?) {
+    // Navigate's item too, which acts on the active cell.
+    @objc func goToReferencedRow(_ sender: Any?) {
         openForeignKey(from: sender, intent: .follow)
     }
 
@@ -354,8 +355,9 @@ extension DataGridViewController {
     private func openForeignKey(from sender: Any?, intent: ReferenceOpenIntent) {
         guard let cell = gridCommands.focusCell(commandScope(for: sender)) else { return }
         let rows = model.rows
-        guard let info = rows.columnForeignKeys[cell.column.name],
-              let value = rows.row(withID: cell.rowID)?[cell.column.dataIndex].asText, !value.isEmpty else { return }
-        model.actions?.gridNavigateForeignKey(value: value, info: info, intent: intent)
+        guard let row = rows.row(withID: cell.rowID),
+              let reference = rows.foreignKeyReference(ofColumn: cell.column.name, in: row),
+              let value = row[cell.column.dataIndex].asText, !value.isEmpty else { return }
+        model.actions?.gridNavigateForeignKey(value: value, reference: reference, intent: intent)
     }
 }

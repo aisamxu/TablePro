@@ -44,6 +44,10 @@ public struct ColumnInfo: Sendable, Identifiable {
     public let rejectsWrittenValues: Bool
     // The labels of an enum column, where the driver read them apart from the type name.
     public let allowedValues: [String]?
+    // `SELECT *` leaves the column out, as it does a MySQL INVISIBLE one.
+    public let isInvisible: Bool
+    // A statement that names the column may not find it, so only `SELECT *` is sure to read it.
+    public let isReadOnlyByStar: Bool
 
     public var isServerOwned: Bool {
         isGenerated || rejectsWrittenValues
@@ -61,7 +65,9 @@ public struct ColumnInfo: Sendable, Identifiable {
         isAutoIncrement: Bool = false,
         isGenerated: Bool = false,
         rejectsWrittenValues: Bool = false,
-        allowedValues: [String]? = nil
+        allowedValues: [String]? = nil,
+        isInvisible: Bool = false,
+        isReadOnlyByStar: Bool = false
     ) {
         self.name = name
         self.typeName = typeName
@@ -75,6 +81,8 @@ public struct ColumnInfo: Sendable, Identifiable {
         self.isGenerated = isGenerated
         self.rejectsWrittenValues = rejectsWrittenValues
         self.allowedValues = allowedValues
+        self.isInvisible = isInvisible
+        self.isReadOnlyByStar = isReadOnlyByStar
     }
 
     public func withAllowedValues(_ values: [String]?) -> ColumnInfo {
@@ -82,7 +90,8 @@ public struct ColumnInfo: Sendable, Identifiable {
             name: name, typeName: typeName, isPrimaryKey: isPrimaryKey, isNullable: isNullable,
             defaultValue: defaultValue, comment: comment, characterMaxLength: characterMaxLength,
             ordinalPosition: ordinalPosition, isAutoIncrement: isAutoIncrement, isGenerated: isGenerated,
-            rejectsWrittenValues: rejectsWrittenValues, allowedValues: values
+            rejectsWrittenValues: rejectsWrittenValues, allowedValues: values, isInvisible: isInvisible,
+            isReadOnlyByStar: isReadOnlyByStar
         )
     }
 }
@@ -168,6 +177,27 @@ public struct TableInfo: Hashable, Sendable, Identifiable {
         self.dataSize = dataSize
         self.comment = comment
     }
+
+    // By the name's bytes: String equates two spellings of é a server keeps apart, Redis keys among them, so two
+    // such tables would be one selection and one browser.
+    public static func == (lhs: TableInfo, rhs: TableInfo) -> Bool {
+        lhs.name.utf8.elementsEqual(rhs.name.utf8)
+            && lhs.type == rhs.type
+            && lhs.rowCount == rhs.rowCount
+            && lhs.dataSize == rhs.dataSize
+            && lhs.comment == rhs.comment
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(nameBytes)
+        hasher.combine(type)
+        hasher.combine(rowCount)
+        hasher.combine(dataSize)
+        hasher.combine(comment)
+    }
+
+    /// The name's UTF-8 bytes, an identity for a list where `id`, a String, would merge two spellings of é.
+    public var nameBytes: Data { Data(name.utf8) }
 }
 
 public struct IndexInfo: Sendable {
@@ -328,7 +358,8 @@ public extension ColumnInfo {
             isAutoIncrement: plugin.isIdentity,
             isGenerated: plugin.isGenerated,
             rejectsWrittenValues: plugin.identityKind == .always,
-            allowedValues: plugin.allowedValues
+            allowedValues: plugin.allowedValues,
+            isInvisible: plugin.isInvisible ?? false
         )
     }
 }

@@ -1,4 +1,5 @@
 using TablePro.DataGrid.Model;
+using TablePro.Graphics;
 
 namespace TablePro.DataGrid;
 
@@ -145,7 +146,7 @@ public sealed partial class DataGridView
     {
         UpdateExtent();
         _scroller.UpdateLayout();
-        ScrollTo(_viewX, _viewY);
+        MoveView(_viewX, _viewY);
     }
 
     // The ScrollViewer's own offset, which lags the grid's by what the rows above grew until it takes the held one.
@@ -158,7 +159,7 @@ public sealed partial class DataGridView
         var lag = _held is { } before ? before.Kept - before.Asked : 0;
         var held = (Asked: from - lag, Kept: _viewY);
         _held = held;
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueUi(() =>
         {
             if (_held is not { } now || now != held)
             {

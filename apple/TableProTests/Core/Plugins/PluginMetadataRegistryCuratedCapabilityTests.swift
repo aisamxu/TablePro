@@ -549,6 +549,32 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
         }
     }
 
+    // The engines listed make one column read before a whole-table export, so no other engine pays for it.
+    @Test("Only MySQL and MariaDB are asked whether `SELECT *` leaves a column out")
+    func leavesColumnsOutOfStarPerEngine() {
+        let registry = PluginMetadataRegistry.shared
+        for typeId in ["MySQL", "MariaDB"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.leavesColumnsOutOfStar == true, "\(typeId)")
+        }
+        for typeId in ["TiDB", "PostgreSQL", "SQLite", "SQL Server", "Oracle"] {
+            #expect(
+                (registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.leavesColumnsOutOfStar ?? false) == false,
+                "\(typeId)"
+            )
+        }
+    }
+
+    @Test("Only the engines whose driver settles ties itself keep the key out of a sort")
+    func sortsTiesByPrimaryKeyPerEngine() {
+        let registry = PluginMetadataRegistry.shared
+        for typeId in ["DynamoDB", "SurrealDB"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.sortsTiesByPrimaryKey == false, "\(typeId)")
+        }
+        for typeId in ["MySQL", "PostgreSQL", "SQLite", "SQL Server", "Oracle", "BigQuery", "ClickHouse"] {
+            #expect(registry.snapshot(forRegisteredTypeId: typeId)?.capabilities.sortsTiesByPrimaryKey == true, "\(typeId)")
+        }
+    }
+
     @Test("MySQL, PostgreSQL and SQLite keep seeking keyed pages when their plugins register")
     func seeksKeyedPagesSurvivesRegistration() {
         let registry = PluginMetadataRegistry.shared
@@ -565,6 +591,16 @@ struct PluginMetadataRegistryCuratedCapabilityTests {
 
         #expect(built.schema.implicitSchemaName == "(default)")
         #expect(built.schema.defaultSchemaName == "(default)")
+    }
+
+    // Only its driver knows whether the database speaks GoogleSQL or PostgreSQL, so a page can match a pattern and a
+    // statement the host writes cannot.
+    @Test("Spanner keeps its driver's regex filter when its plugin registers")
+    func spannerKeepsItsRegexFilter() {
+        let built = PluginMetadataRegistry.shared.buildMetadataSnapshot(from: MockSpannerPlugin.self)
+
+        #expect(built.capabilities.regexFilters == .driver)
+        #expect(!built.hostWritesRegexFilters)
     }
 
     @Test("An engine with a named default schema declares no implicit schema")

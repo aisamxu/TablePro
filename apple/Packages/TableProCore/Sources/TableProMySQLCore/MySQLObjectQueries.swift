@@ -180,6 +180,17 @@ public enum MySQLObjectQueries {
             """
     }
 
+    // The columns of one table that a foreign key in any database points at. Folded, because the server stores the two
+    // names by `lower_case_table_names`, and one column too many only leaves that key alone.
+    public static func columnsPointedAt(schema: String, table: String) -> String {
+        """
+        SELECT DISTINCT REFERENCED_COLUMN_NAME
+        FROM information_schema.KEY_COLUMN_USAGE
+        WHERE LOWER(REFERENCED_TABLE_SCHEMA) = LOWER('\(escapeLiteral(schema))')
+          AND LOWER(REFERENCED_TABLE_NAME) = LOWER('\(escapeLiteral(table))')
+        """
+    }
+
     /// One table's partitions, subpartitions included. A subpartition arrives as its own row
     /// carrying its parent partition's name, ordered so the parent is read before its children.
     public static func partitionList(schema: String, table: String) -> String {
@@ -244,6 +255,19 @@ public enum MySQLObjectQueries {
         WHERE \(schemaMatch("SPECIFIC_SCHEMA", schema, exact: exactSchema))
           AND ORDINAL_POSITION > 0
         ORDER BY SPECIFIC_SCHEMA, ROUTINE_TYPE, SPECIFIC_NAME, ORDINAL_POSITION
+        """
+    }
+
+    /// One routine's parameters, for a form that calls it. The names compare as the server collates them, so the
+    /// reader keeps the rows whose names match exactly.
+    public static func routineParameters(schema: String, routine: String, exactSchema: Bool) -> String {
+        """
+        SELECT SPECIFIC_NAME, ROUTINE_TYPE, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER
+        FROM information_schema.PARAMETERS
+        WHERE \(schemaMatch("SPECIFIC_SCHEMA", schema, exact: exactSchema))
+          AND SPECIFIC_NAME = '\(escapeLiteral(routine))'
+          AND ORDINAL_POSITION > 0
+        ORDER BY ORDINAL_POSITION
         """
     }
 

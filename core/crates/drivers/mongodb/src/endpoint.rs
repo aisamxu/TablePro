@@ -45,6 +45,14 @@ impl ClientUse {
     }
 }
 
+/// Whether a client's end waits for the cursors and sessions still
+/// closing on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientEnd {
+    Settled,
+    Immediate,
+}
+
 /// How the client library reaches the servers.
 enum Route {
     /// The library dials the servers and sets up TLS itself.
@@ -65,6 +73,7 @@ pub(crate) struct MongoEndpoint {
     database: Option<String>,
     // A seed list's host is no server, so only one host reached in the clear is asked for TLS.
     plaintext_server: Option<String>,
+    dns_seed_list: bool,
 }
 
 impl MongoEndpoint {
@@ -148,6 +157,7 @@ impl MongoEndpoint {
             liveness,
             database,
             plaintext_server,
+            dns_seed_list: target.options.dns_seed_list,
         })
     }
 
@@ -182,19 +192,25 @@ impl MongoEndpoint {
             let client = self.build(options).await?;
             let admin = client.database("admin");
             let ping = admin.run_command(doc! { "ping": 1_i32 });
+            let dialed = self.dialed_hosts();
             let answered = tokio::select! {
                 answered = tokio::time::timeout(self.liveness.login_timeout, ping) => answered,
                 failure = watch.unreachable() => Ok(Err(failure)),
+                // The library dials the servers itself, so only the transport can say that the system keeps the app from them.
+                held_back = self.transport.held_back(&dialed) => {
+                    self.end(client, ClientEnd::Immediate).await;
+                    return Err(DriverError::Transport(held_back));
+                }
             };
             match answered {
                 Ok(Ok(_)) => Ok(client),
                 Ok(Err(error)) => {
-                    client.shutdown().immediate(true).await;
+                    self.end(client, ClientEnd::Immediate).await;
                     let failed = self.explain(&error, LossPhase::Connect).await;
                     Err(self.refused_in_the_clear(failed).await)
                 }
                 Err(_) => {
-                    client.shutdown().immediate(true).await;
+                    self.end(client, ClientEnd::Immediate).await;
                     Err(match self.relayed_failure() {
                         Some(error) => error,
                         None => DriverError::Timeout {
@@ -205,6 +221,36 @@ impl MongoEndpoint {
                 }
             }
         })
+    }
+
+    /// The servers the library dials itself: none behind a relay.
+    fn dialed_hosts(&self) -> Vec<NetworkEndpoint> {
+        if matches!(self.route, Route::Relayed(_)) {
+            return Vec::new();
+        }
+        self.template
+            .hosts
+            .iter()
+            .filter_map(|address| match address {
+                ServerAddress::Tcp { host, port } => {
+                    NetworkEndpoint::new(host.as_str(), port.unwrap_or(crate::capabilities::DEFAULT_PORT)).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ends a client. One found through a DNS seed list ends on a task of
+    /// its own: the library's shutdown waits for the task that reads the
+    /// records again, which sleeps for at least a minute and does not see
+    /// the shutdown (RUST-2562, fixed after mongodb 3.11.0).
+    pub(crate) async fn end(&self, client: Client, how: ClientEnd) {
+        let ending = async move { client.shutdown().immediate(how == ClientEnd::Immediate).await };
+        if self.dns_seed_list {
+            tokio::spawn(ending);
+        } else {
+            ending.await;
+        }
     }
 
     // A server that takes only TLS drops a connect in the clear unanswered, which a handshake of its own tells apart.
@@ -648,6 +694,76 @@ mod tests {
         );
         assert_eq!(endpoint.template.repl_set_name.as_deref(), Some("rs0"));
         assert_eq!(endpoint.template.direct_connection, Some(false));
+    }
+
+    // Servers the system keeps the app from: nothing answers, and only the transport knows why.
+    #[derive(Debug)]
+    struct HeldBack(NetworkEndpoint);
+
+    #[async_trait::async_trait]
+    impl Transport for HeldBack {
+        fn service_endpoint(&self) -> &NetworkEndpoint {
+            &self.0
+        }
+
+        fn kind(&self) -> TransportKind {
+            TransportKind::DirectTcp
+        }
+
+        fn route(&self) -> TransportRoute {
+            TransportRoute::Tcp(self.0.clone())
+        }
+
+        async fn open(&self) -> Result<Box<dyn TransportStream>, TransportError> {
+            std::future::pending().await
+        }
+
+        async fn reroute(&self, endpoint: NetworkEndpoint) -> Result<Arc<dyn Transport>, TransportError> {
+            Ok(Arc::new(Self(endpoint)))
+        }
+
+        async fn explain_closed_stream(&self) -> Option<TransportError> {
+            None
+        }
+
+        async fn held_back(&self, endpoints: &[NetworkEndpoint]) -> TransportError {
+            TransportError::LocalNetworkBlocked {
+                endpoint: endpoints.last().expect("a server to dial").clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_the_system_holds_back_says_so_and_asks_about_every_host() {
+        // The kernel accepts for a listener nobody reads, so the library waits for a hello.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let port = silent.local_addr().expect("its address").port();
+        let target = NetworkTarget {
+            transport: Arc::new(HeldBack(NetworkEndpoint::new("127.0.0.1", port).expect("an endpoint"))),
+            ..target(
+                "",
+                None,
+                NetworkOptions {
+                    replica_set: Some("rs0".to_owned()),
+                    more_hosts: vec![format!("localhost:{port}")],
+                    ..NetworkOptions::default()
+                },
+            )
+        };
+        let endpoint = MongoEndpoint::new(&target, LivenessPolicy::DESKTOP, &ConnectEnvironment::new("test"))
+            .await
+            .expect("an endpoint");
+
+        let opened = tokio::time::timeout(Duration::from_secs(5), endpoint.open(ClientUse::Own))
+            .await
+            .expect("the open ended");
+
+        assert_eq!(
+            opened.err(),
+            Some(DriverError::Transport(TransportError::LocalNetworkBlocked {
+                endpoint: NetworkEndpoint::new("localhost", port).expect("an endpoint"),
+            }))
+        );
     }
 
     #[tokio::test]
